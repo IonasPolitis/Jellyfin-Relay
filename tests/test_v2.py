@@ -4,6 +4,7 @@ import http.client
 import importlib.util
 import json
 import os
+import plistlib
 import pty
 import re
 import shutil
@@ -20,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SCRATCH = Path(__file__).resolve().parent
@@ -509,6 +511,131 @@ class MockCastReceiver:
                 pass
 
 
+class MockAirPlay1Receiver:
+    """Minimal AirPlay 1 HTTP receiver returning XML plists (supports 403 mode)."""
+
+    def __init__(self, port: int = 17000):
+        self.port = port
+        self.lock = threading.Lock()
+        self.requests: list[dict] = []
+        self.probes: list[dict] = []
+        self.reject_403 = False
+        self.rate = 1.0
+        self.position = 0.0
+        self.duration = 240.0
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _record(self, method: str, path: str, body: str):
+                with outer.lock:
+                    outer.requests.append({"method": method, "path": path, "body": body})
+
+            def _probe(self, url: str):
+                try:
+                    u = urllib.parse.urlsplit(url)
+                    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=5)
+                    conn.request("GET", u.path + (f"?{u.query}" if u.query else ""))
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    conn.close()
+                    with outer.lock:
+                        outer.probes.append({"url": url, "status": resp.status, "body": data})
+                    if resp.status == 200 and data:
+                        m_uri = parse_m3u_target(data)
+                        if m_uri:
+                            idx_url = urllib.parse.urljoin(url, m_uri)
+                            iu = urllib.parse.urlsplit(idx_url)
+                            c2 = http.client.HTTPConnection(iu.hostname, iu.port or 80, timeout=5)
+                            c2.request("GET", iu.path + (f"?{iu.query}" if iu.query else ""))
+                            r2 = c2.getresponse()
+                            d2 = r2.read()
+                            c2.close()
+                            with outer.lock:
+                                outer.probes.append({"url": idx_url, "status": r2.status, "body": d2})
+                except Exception:
+                    pass
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(ln).decode("utf-8", errors="replace") if ln > 0 else ""
+                self._record("POST", self.path, raw)
+                if outer.reject_403:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/play"):
+                    m = re.search(r"^Content-Location:\s*(\S+)", raw, re.MULTILINE)
+                    if m:
+                        threading.Thread(target=self._probe, args=(m.group(1),), daemon=True).start()
+                    with outer.lock:
+                        outer.rate = 1.0
+                        outer.position = 0.0
+                elif self.path.startswith("/rate"):
+                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    if "value" in qs:
+                        with outer.lock:
+                            outer.rate = float(qs["value"][0])
+                elif self.path.startswith("/scrub"):
+                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    if "position" in qs:
+                        with outer.lock:
+                            outer.position = float(qs["position"][0])
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                self._record("GET", self.path, "")
+                if outer.reject_403:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/playback-info"):
+                    with outer.lock:
+                        pl = {
+                            "duration": outer.duration,
+                            "position": outer.position,
+                            "rate": outer.rate,
+                            "readyToPlay": True,
+                        }
+                    body = plistlib.dumps(pl)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/x-apple-plist+xml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        class _ReuseHTTP(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self.httpd = _ReuseHTTP(("127.0.0.1", port), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def clear(self):
+        with self.lock:
+            self.requests.clear()
+            self.probes.clear()
+            self.reject_403 = False
+            self.rate = 1.0
+            self.position = 0.0
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2.0)
+
+
 def main():
     mock = None
     try:
@@ -828,8 +955,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.9'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.9",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.10'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.10",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -1764,12 +1891,12 @@ def main():
                 stop_sent_c1 = any(m["payload"].get("type") == "STOP" for m in mock_cast.messages)
             dels_c1 = [l for l in read_log() if l.startswith("DELETE /Videos/ActiveEncodings")]
             check(
-                "9c) Headless Google Cast runs CONNECT->LAUNCH(CC1AD845)->CONNECT->LOAD (TS HLS), CORS ok, clean STOP",
+                "9c) Headless Google Cast runs CONNECT->LAUNCH(CC1AD845)->CONNECT->LOAD (ts/mpeg2_ts HLS), CORS ok, clean STOP",
                 load_msg is not None and launch_ok
                 and 0 <= idx_conn_r < idx_launch < idx_conn_a < idx_load
                 and media_c1.get("contentType") == "application/x-mpegurl"
-                and media_c1.get("hlsSegmentFormat") == "TS"
-                and media_c1.get("hlsVideoSegmentFormat") == "MPEG2_TS"
+                and media_c1.get("hlsSegmentFormat") == "ts"
+                and media_c1.get("hlsVideoSegmentFormat") == "mpeg2_ts"
                 and (media_c1.get("metadata") or {}).get("title") == "Test Movie (2023)"
                 and opt_ok_c1 and seg_ok_c1
                 and stop_sent_c1 and len(dels_c1) >= 2 and not session_dirs(home_c1),
@@ -1810,10 +1937,10 @@ def main():
             with mock_cast.lock:
                 stop_sent_c2 = any(m["payload"].get("type") == "STOP" for m in mock_cast.messages)
             check(
-                "9d) Direct HDR fMP4 Cast auto-enables --mode cast, sends FMP4 + WebVTT track & CORS ok",
+                "9d) Direct HDR fMP4 Cast auto-enables --mode cast, sends lowercase fmp4 + WebVTT track & CORS ok",
                 load_hdr is not None
-                and media_c2.get("hlsSegmentFormat") == "FMP4"
-                and media_c2.get("hlsVideoSegmentFormat") == "FMP4"
+                and media_c2.get("hlsSegmentFormat") == "fmp4"
+                and media_c2.get("hlsVideoSegmentFormat") == "fmp4"
                 and load_hdr["payload"].get("activeTrackIds") == [1]
                 and len(tracks_c2) == 1
                 and tracks_c2[0].get("trackContentId", "").endswith(f"/Videos/{HDR_ID}/subtitles.vtt")
@@ -2054,6 +2181,299 @@ def main():
                 and ok_10c_tui,
                 f"rc={r_pr.returncode}, out={r_pr.stdout!r}, tui={ok_10c_tui}",
             )
+
+            # ================================================================
+            # 11) v2.10 Mode compatibility restrictions & Terminal AirPlay
+            # ================================================================
+            # 11a) Unit tests for classify_cast_model, mode_constraints & sanitize_settings_for_mode
+            s_cast_bad = jf_mod.StreamSettings(video_codec="hevc", resolution="4K",
+                                               audio_codec="opus", audio_channels="7.2")
+            legacy_dev = jf_mod.CastDevice(name="Old CC", host="192.168.1.10", model="Chromecast")
+            hd_dev = jf_mod.CastDevice(name="CC HD", host="192.168.1.11", model="Chromecast HD")
+            notes_legacy = jf_mod.sanitize_settings_for_mode(s_cast_bad, "cast", legacy_dev)
+            s_ap_bad = jf_mod.StreamSettings(audio_codec="mp3", audio_channels="2.1")
+            notes_ap = jf_mod.sanitize_settings_for_mode(s_ap_bad, "airplay")
+            s_url_ok = jf_mod.StreamSettings(audio_codec="opus", audio_channels="7.2")
+            notes_url = jf_mod.sanitize_settings_for_mode(s_url_ok, "url")
+            check(
+                "11a) Cast/AirPlay restrictions clamp unsupported codecs/channels & legacy Chromecast caps to 1080p H.264",
+                jf_mod.classify_cast_model("Chromecast") == "legacy_1080p_h264"
+                and jf_mod.classify_cast_model("Chromecast HD") == "hd_1080p"
+                and jf_mod.classify_cast_model("Chromecast Ultra") == "modern"
+                and jf_mod.classify_cast_model("") == "modern"
+                and (s_cast_bad.video_codec, s_cast_bad.resolution, s_cast_bad.dynamic_range,
+                     s_cast_bad.audio_codec, s_cast_bad.audio_channels) == ("h264", "1080p", "sdr", "aac", "5.2")
+                and len(notes_legacy) >= 4
+                and (s_ap_bad.audio_codec, s_ap_bad.audio_channels) == ("aac", "2.0")
+                and len(notes_ap) == 2
+                and (s_url_ok.audio_codec, s_url_ok.audio_channels) == ("opus", "7.2")
+                and notes_url == []
+                and jf_mod.mode_constraints("cast", hd_dev)["resolutions"] == ["720p", "1080p"],
+                f"legacy={(s_cast_bad, notes_legacy)}, ap={(s_ap_bad, notes_ap)}, url={notes_url}",
+            )
+
+            # 11b) End-to-end Jellyfin query params obey Cast & AirPlay whitelists + H.264 level
+            mock_ap = MockAirPlay1Receiver(port=17000)
+            try:
+                clear_log()
+                mock_cast.clear()
+                home_r1 = make_home()
+                p_r1 = start_relay(
+                    [URL_NO_KEY, "--api-key", "RESTR1", "--mode", "cast",
+                     "--cast-device", "127.0.0.1:18009", "--cast-prebuffer", "0",
+                     "--audio-codec", "opus", "--audio-channels", "7.2", "--port", "18097"],
+                    home_r1, port=18097,
+                )
+                try:
+                    dl = time.monotonic() + 8.0
+                    while time.monotonic() < dl:
+                        if any(f"/Videos/{ITEM_ID}/master.m3u8" in l for l in read_log()):
+                            break
+                        time.sleep(0.05)
+                    lines_r1 = [l for l in read_log() if f"/Videos/{ITEM_ID}/master.m3u8" in l]
+                finally:
+                    stop_proc(p_r1)
+
+                clear_log()
+                mock_cast.clear()
+                home_r2 = make_home()
+                p_r2 = start_relay(
+                    [URL_NO_KEY, "--api-key", "RESTR2", "--mode", "cast",
+                     "--cast-device", "127.0.0.1:18009", "--cast-prebuffer", "0",
+                     "--codec", "direct", "--audio-codec", "direct", "--port", "18098"],
+                    home_r2, port=18098,
+                )
+                try:
+                    dl = time.monotonic() + 8.0
+                    while time.monotonic() < dl:
+                        if any(f"/Videos/{ITEM_ID}/master.m3u8" in l for l in read_log()):
+                            break
+                        time.sleep(0.05)
+                    lines_r2 = [l for l in read_log() if f"/Videos/{ITEM_ID}/master.m3u8" in l]
+                finally:
+                    stop_proc(p_r2)
+
+                clear_log()
+                mock_ap.clear()
+                home_r3 = make_home()
+                p_r3 = start_relay(
+                    [URL_NO_KEY, "--api-key", "RESTR3", "--airplay-device", "127.0.0.1:17000",
+                     "--cast-prebuffer", "0", "--codec", "direct", "--audio-codec", "direct",
+                     "--port", "18099"],
+                    home_r3, port=18099,
+                )
+                try:
+                    dl = time.monotonic() + 8.0
+                    while time.monotonic() < dl:
+                        if any(f"/Videos/{ITEM_ID}/master.m3u8" in l for l in read_log()):
+                            break
+                        time.sleep(0.05)
+                    lines_r3 = [l for l in read_log() if f"/Videos/{ITEM_ID}/master.m3u8" in l]
+                finally:
+                    stop_proc(p_r3)
+
+                check(
+                    "11b) Headless Cast & AirPlay enforce safe HLS codec whitelists + H.264 profile/level",
+                    any("audioCodec=aac" in l and "audioChannels=6" in l
+                        and "h264-profile=high%2Cmain%2Cbaseline" in l and "h264-level=51" in l
+                        for l in lines_r1)
+                    and any("audioCodec=aac%2Cac3%2Ceac3" in l and "opus" not in l and "alac" not in l
+                            for l in lines_r2)
+                    and any("audioCodec=aac%2Cac3%2Ceac3%2Calac" in l and "opus" not in l
+                            for l in lines_r3),
+                    f"r1={lines_r1[:1]}, r2={lines_r2[:1]}, r3={lines_r3[:1]}",
+                )
+
+                # 11c) AirPlay target parser, TXT parsing & airplay_credentials persistence
+                ap_v4 = jf_mod.parse_airplay_target("192.168.1.20")
+                ap_v4p = jf_mod.parse_airplay_target("192.168.1.20:7010")
+                ap_v6p = jf_mod.parse_airplay_target("[::1]:17000")
+                bad_ap = 0
+                for bad in ("", "http://192.168.1.20", "192.168.1.20:99999", "bad host"):
+                    try:
+                        jf_mod.parse_airplay_target(bad)
+                    except ValueError:
+                        bad_ap += 1
+                home_ap_cred = make_home()
+                pstore = jf_mod.PresetStore(home_ap_cred / "presets.json")
+                pstore.set_airplay_credential("AA:BB:CC:DD:EE:FF", "CRED1234")
+                pstore2 = jf_mod.PresetStore(home_ap_cred / "presets.json")
+                ap_txt = jf_mod._parse_dnssd_txt(r"deviceid=AA:BB:CC:DD:EE:FF model=AppleTV6,2 srcvers=377.40.00")
+                check(
+                    "11c) AirPlay target parser, dns-sd TXT parsing & presets.json airplay_credentials persistence",
+                    (ap_v4.host, ap_v4.port) == ("192.168.1.20", 7000)
+                    and (ap_v4p.host, ap_v4p.port) == ("192.168.1.20", 7010)
+                    and (ap_v6p.host, ap_v6p.port) == ("::1", 17000)
+                    and bad_ap == 4
+                    and pstore2.get_airplay_credential("AA:BB:CC:DD:EE:FF") == "CRED1234"
+                    and ap_txt.get("model") == "AppleTV6,2",
+                    f"bad_ap={bad_ap}, cred={pstore2.get_airplay_credential('AA:BB:CC:DD:EE:FF')!r}, txt={ap_txt}",
+                )
+
+                # 11d) End-to-end headless Terminal AirPlay 1 (POST /play, manifest probe, plist poll, POST /stop)
+                clear_log()
+                mock_ap.clear()
+                home_ap1 = make_home()
+                p_ap1 = start_relay(
+                    [URL_NO_KEY, "--api-key", "APKEY1", "--airplay-device", "127.0.0.1:17000",
+                     "--port", "18100"],
+                    home_ap1, port=18100,
+                )
+                try:
+                    dl = time.monotonic() + 10.0
+                    play_req = None
+                    while time.monotonic() < dl:
+                        with mock_ap.lock:
+                            plays = [r for r in mock_ap.requests if r["path"].startswith("/play") and r["method"] == "POST"]
+                            if plays and len(mock_ap.probes) >= 2:
+                                play_req = plays[0]
+                                break
+                        time.sleep(0.05)
+                    # Let one /playback-info poll occur
+                    time.sleep(2.2)
+                    with mock_ap.lock:
+                        reqs_ap1 = list(mock_ap.requests)
+                        probes_ap1 = list(mock_ap.probes)
+                finally:
+                    stop_proc(p_ap1)
+                time.sleep(0.2)
+                with mock_ap.lock:
+                    stop_ap1 = any(r["method"] == "POST" and r["path"].startswith("/stop") for r in mock_ap.requests)
+                polled_info = any(r["method"] == "GET" and r["path"].startswith("/playback-info") for r in reqs_ap1)
+                check(
+                    "11d) Headless Terminal AirPlay 1 sends POST /play, fetches HLS, polls plist & sends POST /stop",
+                    play_req is not None
+                    and "Content-Location: http://" in play_req["body"]
+                    and f":18100{MASTER_PATH}" in play_req["body"]
+                    and len(probes_ap1) >= 2 and all(p["status"] == 200 for p in probes_ap1[:2])
+                    and polled_info and stop_ap1 and not session_dirs(home_ap1),
+                    f"play={play_req}, probes={len(probes_ap1)}, poll={polled_info}, stop={stop_ap1}, dirs={session_dirs(home_ap1)}",
+                )
+
+                # 11e) Interactive PTY TUI Terminal AirPlay remote controls
+                clear_log()
+                mock_ap.clear()
+                home_ap2 = make_home()
+                subprocess.run([sys.executable, APP, "--set-api-key", "APUI99"],
+                               env=env_for(home_ap2), capture_output=True, text=True, timeout=10, check=True)
+                ma_fd, sa_fd = pty.openpty()
+                fcntl.ioctl(sa_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 100, 0, 0))
+                p_ap2 = subprocess.Popen(
+                    [sys.executable, APP, "--mode", "airplay", "--airplay-device", "127.0.0.1:17000",
+                     "--cast-prebuffer", "0", "--port", "18101"],
+                    env=env_for(home_ap2, {"TERM": "xterm-256color"}),
+                    stdin=sa_fd, stdout=sa_fd, stderr=sa_fd, close_fds=True,
+                )
+                active_procs.append(p_ap2)
+                os.close(sa_fd)
+                ap_chunks = []
+                ap_lock = threading.Lock()
+
+                def ap_reader():
+                    while True:
+                        try:
+                            data = os.read(ma_fd, 4096)
+                            if not data:
+                                break
+                            with ap_lock:
+                                ap_chunks.append(data.decode("utf-8", errors="ignore"))
+                        except OSError:
+                            break
+
+                t_ap = threading.Thread(target=ap_reader, daemon=True)
+                t_ap.start()
+
+                def ap_screen() -> str:
+                    with ap_lock:
+                        return strip_ansi("".join(ap_chunks))
+
+                def ap_wait(subs, timeout=8.0, all_req=False) -> bool:
+                    dl = time.monotonic() + timeout
+                    while time.monotonic() < dl:
+                        txt = ap_screen()
+                        ok = all(s in txt for s in subs) if all_req else any(s in txt for s in subs)
+                        if ok:
+                            return True
+                        if p_ap2.poll() is not None:
+                            return False
+                        time.sleep(0.1)
+                    return False
+
+                def ap_wait_req(pred, timeout=5.0) -> bool:
+                    dl = time.monotonic() + timeout
+                    while time.monotonic() < dl:
+                        with mock_ap.lock:
+                            if any(pred(r) for r in mock_ap.requests):
+                                return True
+                        time.sleep(0.05)
+                    return False
+
+                try:
+                    ok_ap_home = ap_wait(["AirPlay target", "127.0.0.1:17000", "Pre-buffer delay"], 5.0, all_req=True)
+                    os.write(ma_fd, b"u")
+                    time.sleep(0.3)
+                    os.write(ma_fd, b"\r")
+                    time.sleep(0.3)
+                    os.write(ma_fd, URL_NO_KEY.encode("utf-8"))
+                    time.sleep(0.2)
+                    os.write(ma_fd, b"\r")
+                    ok_ap_loaded = ap_wait(['Loaded "Test Movie (2023)"'], 8.0)
+                    os.write(ma_fd, b"s")
+                    ok_ap_playing = ap_wait(["AIRPLAY", "PLAYING"], 10.0, all_req=True)
+                    os.write(ma_fd, b" ")
+                    ok_ap_pause = ap_wait_req(lambda r: r["path"].startswith("/rate?value=0"))
+                    os.write(ma_fd, b" ")
+                    ok_ap_resume = ap_wait_req(lambda r: r["path"].startswith("/rate?value=1"))
+                    os.write(ma_fd, b"\x1bOC")
+                    ok_ap_seek = ap_wait_req(lambda r: r["path"].startswith("/scrub?position="))
+                    os.write(ma_fd, b"q")
+                    ok_ap_stop = ap_wait_req(lambda r: r["path"] == "/stop")
+                    ok_ap_stopped = ap_wait(["Stream stopped"], 5.0)
+                    time.sleep(0.2)
+                    os.write(ma_fd, b"q")
+                    try:
+                        rc_ap2 = p_ap2.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        rc_ap2 = -999
+                    scr_ap2 = ap_screen()
+                    check(
+                        "11e) TUI Terminal AirPlay remote controls (Space pause/play, Right seek, q stop)",
+                        ok_ap_home and ok_ap_loaded and ok_ap_playing
+                        and ok_ap_pause and ok_ap_resume and ok_ap_seek
+                        and ok_ap_stop and ok_ap_stopped
+                        and rc_ap2 == 0 and "Traceback" not in scr_ap2 and not session_dirs(home_ap2),
+                        f"home={ok_ap_home}, loaded={ok_ap_loaded}, playing={ok_ap_playing}, "
+                        f"pause={ok_ap_pause}, resume={ok_ap_resume}, seek={ok_ap_seek}, "
+                        f"stop={ok_ap_stop}, stopped={ok_ap_stopped}, rc={rc_ap2}",
+                    )
+                finally:
+                    try:
+                        os.close(ma_fd)
+                    except OSError:
+                        pass
+                    t_ap.join(timeout=1.0)
+
+                # 11f) AirPlay 2 403 Forbidden graceful guidance
+                clear_log()
+                mock_ap.clear()
+                mock_ap.reject_403 = True
+                home_ap3 = make_home()
+                p_ap3 = start_relay(
+                    [URL_NO_KEY, "--api-key", "AP403", "--airplay-device", "127.0.0.1:17000",
+                     "--cast-prebuffer", "0", "--port", "18102"],
+                    home_ap3, port=18102,
+                )
+                try:
+                    time.sleep(0.6)
+                finally:
+                    _, err_ap3 = stop_proc(p_ap3)
+                check(
+                    "11f) AirPlay 2 HTTP 403 logs clear pyatv + Safari guidance without crashing",
+                    "AirPlay 2" in err_ap3 and "pip3 install pyatv" in err_ap3 and "Safari" in err_ap3,
+                    f"err={err_ap3!r}",
+                )
+            finally:
+                mock_ap.close()
 
             # 9f) Google Cast 20s pre-buffer delay gate (holds CONNECT/LAUNCH/LOAD until >=10 segs cached)
             stop_proc(mock, signal.SIGTERM)

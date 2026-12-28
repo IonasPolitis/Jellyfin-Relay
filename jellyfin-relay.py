@@ -7,6 +7,8 @@ run Tailscale: via VLC / the TV's web browser (URL mode), AirPlay, or Google Cas
   jellyfin-relay "URL" [options]          headless (no TUI)
   jellyfin-relay --mode cast "URL"        cast to a Chromecast / Google TV
   jellyfin-relay --cast-scan              scan LAN for Google Cast devices
+  jellyfin-relay --mode airplay "URL"     stream via Safari or direct AirPlay
+  jellyfin-relay --airplay-scan           scan LAN for AirPlay devices
   jellyfin-relay --search "QUERY"         search your Jellyfin library
   jellyfin-relay --tracks "URL"           list audio / subtitle tracks
   jellyfin-relay --list-presets           show saved presets & server/API status
@@ -22,6 +24,7 @@ Installed layout
 from __future__ import annotations
 
 import argparse
+import asyncio
 import atexit
 import collections
 import contextlib
@@ -30,11 +33,13 @@ import errno
 import hmac
 import html as html_lib
 import http.client
+import importlib.util
 import io
 import ipaddress
 import json
 import locale
 import os
+import plistlib
 import re
 import secrets
 import shlex
@@ -59,7 +64,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.9"
+VERSION = "2.10"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -196,6 +201,8 @@ ALLOW_LOCAL_HDR_TRANSCODE = False
 DIRECT_HLS_VIDEO_CODECS = "h264,hevc"
 DIRECT_MKV_VIDEO_CODECS = "h264,hevc,av1,vp9,mpeg4,mpeg2video,vc1"
 DIRECT_HLS_AUDIO_CODECS = "aac,ac3,eac3,opus,alac,mp3"
+DIRECT_CAST_HLS_AUDIO_CODECS = "aac,ac3,eac3"
+DIRECT_AIRPLAY_HLS_AUDIO_CODECS = "aac,ac3,eac3,alac"
 DIRECT_MKV_AUDIO_CODECS = "aac,mp3,ac3,eac3,flac,opus,dts,truehd"
 HDR_RANGE_TYPES_HEVC = (
     "SDR,HDR10,HDR10Plus,HLG,DOVI,DOVIWithHDR10,DOVIWithHDR10Plus,"
@@ -227,7 +234,7 @@ BUFFER_AHEAD_MINS = [0, 5, 15, 30, 60]
 DOWNLOAD_LIMITS_MBPS = [0, 5, 10, 15, 25, 50]
 MODES = {
     "url": "Proxy via URL (VLC / TV web browser)",
-    "airplay": "AirPlay (Safari on this Mac → TV)",
+    "airplay": "AirPlay (Terminal direct or Safari → TV)",
     "cast": "Google Cast (Chromecast / Google TV)",
 }
 SPARK_CHARS = "·▁▂▃▄▅▆▇█"
@@ -521,6 +528,86 @@ def resolve_audio_channels(audio_codec: str, audio_channels: str) -> tuple[int, 
 
 def effective_audio_bitrate(audio_codec: str, audio_bitrate: int) -> int:
     return min(audio_bitrate, AUDIO_CODEC_MAX_BITRATE.get(audio_codec, audio_bitrate))
+
+
+def classify_cast_model(model: str) -> str:
+    m = (model or "").strip().lower()
+    if not m:
+        return "modern"
+    if m == "chromecast" or re.match(r"^chromecast\s*(?:gen\s*)?[123]$", m):
+        return "legacy_1080p_h264"
+    if "chromecast hd" in m or ("hd" in m and "4k" not in m and "ultra" not in m):
+        return "hd_1080p"
+    return "modern"
+
+
+def mode_constraints(mode: str, cast_device: Optional["CastDevice"] = None) -> dict:
+    if mode == "cast":
+        tier = classify_cast_model(cast_device.model if cast_device else "")
+        return {
+            "video_codecs": ["h264"] if tier == "legacy_1080p_h264" else ["direct", "h264", "hevc"],
+            "resolutions": (["720p", "1080p"] if tier in ("legacy_1080p_h264", "hd_1080p")
+                            else ["720p", "1080p", "1440p", "4K"]),
+            "audio_codecs": ["direct", "aac", "ac3", "eac3"],
+            "audio_channels": ["2.0", "5.1", "5.2"],
+            "allow_hdr": tier != "legacy_1080p_h264",
+            "direct_hls_vcodecs": "h264" if tier == "legacy_1080p_h264" else DIRECT_HLS_VIDEO_CODECS,
+            "direct_hls_acodecs": DIRECT_CAST_HLS_AUDIO_CODECS,
+            "label": ("Google Cast (legacy 1080p)" if tier == "legacy_1080p_h264"
+                      else ("Google Cast (1080p HD)" if tier == "hd_1080p" else "Google Cast")),
+        }
+    if mode == "airplay":
+        return {
+            "video_codecs": ["direct", "h264", "hevc"],
+            "resolutions": ["720p", "1080p", "1440p", "4K"],
+            "audio_codecs": ["direct", "aac", "ac3", "eac3"],
+            "audio_channels": ["2.0", "5.1", "5.2"],
+            "allow_hdr": True,
+            "direct_hls_vcodecs": DIRECT_HLS_VIDEO_CODECS,
+            "direct_hls_acodecs": DIRECT_AIRPLAY_HLS_AUDIO_CODECS,
+            "label": "AirPlay",
+        }
+    return {
+        "video_codecs": list(CODECS),
+        "resolutions": list(RESOLUTIONS),
+        "audio_codecs": list(AUDIO_CODECS),
+        "audio_channels": list(AUDIO_CHANNELS),
+        "allow_hdr": True,
+        "direct_hls_vcodecs": DIRECT_HLS_VIDEO_CODECS,
+        "direct_hls_acodecs": DIRECT_HLS_AUDIO_CODECS,
+        "label": "URL",
+    }
+
+
+def sanitize_settings_for_mode(s: "StreamSettings", mode: str,
+                               cast_device: Optional["CastDevice"] = None) -> list[str]:
+    c = mode_constraints(mode, cast_device)
+    label = c["label"]
+    notes: list[str] = []
+    if s.video_codec not in c["video_codecs"]:
+        old = s.video_codec
+        s.video_codec = "h264"
+        if not ALLOW_LOCAL_HDR_TRANSCODE:
+            s.dynamic_range = "sdr"
+        notes.append(f"{label} does not support {CODECS.get(old, old)} — switched video codec to H.264")
+    if s.resolution not in c["resolutions"]:
+        old = s.resolution
+        s.resolution = "1080p"
+        notes.append(f"{label} max resolution is 1080p — lowered resolution {old} → 1080p")
+    if not c["allow_hdr"] and s.dynamic_range == "hdr":
+        s.dynamic_range = "sdr"
+        notes.append(f"{label} does not support HDR — switched dynamic range to SDR")
+    if s.audio_codec not in c["audio_codecs"]:
+        old = s.audio_codec
+        s.audio_codec = "aac"
+        notes.append(f"{label} HLS does not support {AUDIO_CODEC_SHORT.get(old, old)} — "
+                     "switched audio codec to AAC")
+    if s.audio_channels not in c["audio_channels"]:
+        old = s.audio_channels
+        remap = {"7.1": "5.1", "7.2": "5.2", "2.1": "2.0", "2.2": "2.0"}
+        s.audio_channels = remap.get(old, "2.0")
+        notes.append(f"{label} HLS supports 2.0/5.1/5.2 — switched audio channels {old} → {s.audio_channels}")
+    return notes
 
 
 def parse_dynamic_range(text) -> str:
@@ -817,6 +904,7 @@ class PresetStore:
         self.api_key: str = ""
         self.presets: list[Preset] = []
         self.default: Optional[str] = None
+        self.airplay_credentials: dict[str, str] = {}
         self.warnings: list[str] = []
         self.load()
 
@@ -868,6 +956,11 @@ class PresetStore:
         default = data.get("default")
         found = self.get(default) if isinstance(default, str) else None
         self.default = found.name if found else None
+        raw_ap = data.get("airplay_credentials")
+        self.airplay_credentials = (
+            {str(k): str(v) for k, v in raw_ap.items() if isinstance(k, str) and isinstance(v, str) and v}
+            if isinstance(raw_ap, dict) else {}
+        )
 
     def get(self, name) -> Optional[Preset]:
         if not isinstance(name, str):
@@ -876,12 +969,28 @@ class PresetStore:
         return next((p for p in self.presets if p.name.lower() == key), None)
 
     def save(self) -> None:
-        write_json(self.path, {
+        payload: dict = {
             "server_url": self.server_url,
             "api_key": self.api_key,
             "default": self.default,
             "presets": [p.to_dict() for p in self.presets],
-        })
+        }
+        if self.airplay_credentials:
+            payload["airplay_credentials"] = self.airplay_credentials
+        write_json(self.path, payload)
+
+    def get_airplay_credential(self, device_id: str) -> str:
+        return self.airplay_credentials.get(device_id, "")
+
+    def set_airplay_credential(self, device_id: str, cred: str) -> None:
+        key = (device_id or "").strip()
+        if not key:
+            return
+        if cred:
+            self.airplay_credentials[key] = cred
+        else:
+            self.airplay_credentials.pop(key, None)
+        self.save()
 
     def set_server_url(self, url: str) -> None:
         self.server_url = parse_server_url(url)
@@ -1453,7 +1562,8 @@ def effective_video_description(settings: StreamSettings, video: Optional[VideoI
 class JellyfinSource:
     def __init__(self, base_url: str, item_id: str, settings: StreamSettings, api_key: str,
                  media_source_id: Optional[str] = None, title: Optional[str] = None,
-                 default_audio: Optional[int] = None, info: Optional[ItemInfo] = None):
+                 default_audio: Optional[int] = None, info: Optional[ItemInfo] = None,
+                 mode: str = "url", cast_device: Optional["CastDevice"] = None):
         self.base_url = base_url.rstrip("/")
         self.item_id = item_id
         self.info = info
@@ -1461,6 +1571,8 @@ class JellyfinSource:
         self.media_source_id = media_source_id or (info.media_source_id if info else item_id)
         self.s = settings
         self.api_key = api_key
+        self.mode = mode
+        self.cast_device = cast_device
         self.title = (title or (info.name if info else "") or "").strip() or None
         self.default_audio = default_audio if default_audio is not None else (
             info.default_audio if info else None
@@ -1546,7 +1658,10 @@ class JellyfinSource:
     def _stream_params(self, for_hls: bool) -> dict:
         q: dict = {"mediaSourceId": self.media_source_id, "deviceId": DEVICE_ID}
         video_is_direct = False
-        direct_vcodecs = DIRECT_HLS_VIDEO_CODECS if for_hls else DIRECT_MKV_VIDEO_CODECS
+        mc = mode_constraints(self.mode, self.cast_device)
+        direct_vcodecs = mc["direct_hls_vcodecs"] if for_hls else DIRECT_MKV_VIDEO_CODECS
+        transcoded_h264 = False
+        h264_level_target = 1080
 
         if self.dr_plan == "hdr_to_sdr_tonemap":
             # Case 2: Source is HDR, Option is SDR -> force Jellyfin transcode + tonemap to SDR.
@@ -1556,9 +1671,11 @@ class JellyfinSource:
                 h = min(self.video.height, 2160) if (self.video and self.video.height) else 2160
                 vbit = min(max((self.video.bitrate if self.video and self.video.bitrate else 20_000_000),
                                12_000_000), 40_000_000)
+                h264_level_target = h
             else:
                 w, h = RESOLUTIONS[self.s.resolution]
                 vbit = self.s.video_bitrate
+                h264_level_target = h
             q["allowVideoStreamCopy"] = "false"
             q["videoCodec"] = eff_vcodec
             q["videoBitRate"] = vbit
@@ -1566,6 +1683,7 @@ class JellyfinSource:
             q["maxHeight"] = h
             q["EnableTonemapping"] = "true"
             self._apply_sdr_range_params(q, eff_vcodec)
+            transcoded_h264 = eff_vcodec == "h264"
         elif self.dr_plan == "hdr_direct" and (
             self.s.video_codec == "direct" or (self.video and self.video.is_dovi_only)
         ):
@@ -1595,11 +1713,17 @@ class JellyfinSource:
             if self.s.dynamic_range == "sdr" or not ALLOW_LOCAL_HDR_TRANSCODE:
                 q["EnableTonemapping"] = "true"
                 self._apply_sdr_range_params(q, self.s.video_codec)
+            transcoded_h264 = self.s.video_codec == "h264"
+            h264_level_target = h
+
+        if for_hls and transcoded_h264 and self.mode in ("cast", "airplay"):
+            q["h264-profile"] = "high,main,baseline"
+            q["h264-level"] = "42" if h264_level_target <= 1080 else "51"
 
         if self.s.audio_codec == "direct":
             q["allowAudioStreamCopy"] = "true"
             if for_hls:
-                q["audioCodec"] = DIRECT_HLS_AUDIO_CODECS
+                q["audioCodec"] = mc["direct_hls_acodecs"]
                 q["aac-audiochannels"] = "6"
                 q["transcodingMaxAudioChannels"] = "6"
             else:
@@ -4775,8 +4899,8 @@ class CastSession:
             "contentId": stream_url,
             "streamType": "BUFFERED",
             "contentType": "application/x-mpegurl",
-            "hlsSegmentFormat": "FMP4" if use_fmp4 else "TS",
-            "hlsVideoSegmentFormat": "FMP4" if use_fmp4 else "MPEG2_TS",
+            "hlsSegmentFormat": "fmp4" if use_fmp4 else "ts",
+            "hlsVideoSegmentFormat": "fmp4" if use_fmp4 else "mpeg2_ts",
             "metadata": {
                 "metadataType": 0,
                 "title": title or "Jellyfin Relay",
@@ -4956,7 +5080,9 @@ class CastSession:
                     self._cond.notify_all()
             elif mtype in ("LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST"):
                 reason = str(pl.get("detailedErrorCode") or pl.get("reason") or mtype)
-                msg_err = f"Cast {mtype}: {reason}"
+                hint = (" — try H.264 + AAC 2.0 if your Cast device rejected this codec"
+                        if mtype == "LOAD_FAILED" else "")
+                msg_err = f"Cast {mtype}: {reason}{hint}"
                 with self._cond:
                     self.state = "Error"
                     self.error = msg_err
@@ -5108,16 +5234,638 @@ class CastSession:
             t.join(timeout=1.5)
 
 
+# ==========================================================================
+# AirPlay (macOS dns-sd + AirPlay 1 HTTP + optional pyatv AirPlay 2)
+# ==========================================================================
+AIRPLAY_DEFAULT_PORT = 7000
+
+
+def has_pyatv() -> bool:
+    return importlib.util.find_spec("pyatv") is not None
+
+
+@dataclass
+class AirPlayDevice:
+    name: str
+    host: str
+    port: int = AIRPLAY_DEFAULT_PORT
+    model: str = ""
+    device_id: str = ""
+    airplay2: bool = False
+    instance: str = ""
+
+    def addr_str(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{host}:{self.port}" if self.port != AIRPLAY_DEFAULT_PORT else host
+
+    def display_label(self) -> str:
+        addr = self.addr_str()
+        meta = []
+        if self.model:
+            meta.append(self.model)
+        if self.name != addr and self.name != self.host:
+            meta.append(addr)
+        suffix = f" ({' · '.join(meta)})" if meta else ""
+        tag = " [AirPlay 2]" if self.airplay2 else ""
+        return f"{self.name}{suffix}{tag}"
+
+    def picker_label(self) -> str:
+        return self.display_label()
+
+    def cred_key(self) -> str:
+        return (self.device_id or self.host).strip()
+
+    def is_loopback(self) -> bool:
+        h = self.host.strip("[]").lower()
+        if h in ("127.0.0.1", "::1", "localhost"):
+            return True
+        try:
+            return ipaddress.ip_address(h).is_loopback
+        except ValueError:
+            return False
+
+
+def parse_airplay_target(text: str) -> AirPlayDevice:
+    raw = (text or "").strip()
+    if not raw:
+        raise ValueError("enter an AirPlay device IP address (e.g. 192.168.1.50)")
+    if "://" in raw:
+        raise ValueError("enter an IP or hostname without http:// (e.g. 192.168.1.50:7000)")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("AirPlay host must not contain spaces")
+
+    host = ""
+    port = AIRPLAY_DEFAULT_PORT
+    if raw.startswith("["):
+        m = re.match(r"^\[([^\]]+)\](?::(\d+))?$", raw)
+        if not m:
+            raise ValueError("invalid IPv6 address (use [::1] or [::1]:7000)")
+        host = m.group(1)
+        if m.group(2) is not None:
+            port = int(m.group(2))
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as e:
+            raise ValueError(f"invalid IPv6 address: {host}") from e
+    elif raw.count(":") > 1:
+        try:
+            ipaddress.IPv6Address(raw)
+        except ValueError as e:
+            raise ValueError(f"invalid IPv6 address: {raw}") from e
+        host = raw
+    elif ":" in raw:
+        host, port_s = raw.rsplit(":", 1)
+        if not host or not port_s.isdigit():
+            raise ValueError("use HOST:PORT (e.g. 192.168.1.50:7000)")
+        port = int(port_s)
+    else:
+        host = raw
+
+    if not (1 <= port <= 65535):
+        raise ValueError("AirPlay port must be between 1 and 65535")
+
+    is_ip = False
+    try:
+        ipaddress.ip_address(host)
+        is_ip = True
+    except ValueError:
+        pass
+    if not is_ip and not re.match(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$", host):
+        raise ValueError(f"invalid AirPlay host: {host}")
+
+    name = f"[{host}]:{port}" if (":" in host and port != AIRPLAY_DEFAULT_PORT) else (
+        f"{host}:{port}" if port != AIRPLAY_DEFAULT_PORT else host
+    )
+    return AirPlayDevice(name=name, host=host, port=port)
+
+
+def _looks_like_airplay_host(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw or "://" in raw or any(ch.isspace() for ch in raw):
+        return False
+    try:
+        dev = parse_airplay_target(raw)
+    except ValueError:
+        return False
+    try:
+        ipaddress.ip_address(dev.host)
+        return True
+    except ValueError:
+        low = dev.host.lower().rstrip(".")
+        return low == "localhost" or low.endswith(".local")
+
+
+def _lookup_airplay_instance(instance: str, timeout: float = 2.0) -> Optional[AirPlayDevice]:
+    lines = _run_dnssd_lines(
+        ["-L", instance, "_airplay._tcp", "local."],
+        timeout=timeout,
+        stop_predicate=lambda ls: (
+            any("can be reached at" in l for l in ls) and any("=" in l for l in ls)
+        ),
+    )
+    host = ""
+    port = AIRPLAY_DEFAULT_PORT
+    txt: dict[str, str] = {}
+    for line in lines:
+        m = re.search(r"can be reached at\s+(\S+):(\d+)\b", line)
+        if m:
+            host = m.group(1)
+            port = int(m.group(2))
+        elif "=" in line and not line.startswith("Lookup "):
+            parsed_txt = _parse_dnssd_txt(line)
+            if parsed_txt:
+                txt.update(parsed_txt)
+    if not host:
+        return None
+    ip = _resolve_mdns_ipv4(host, port) or host.rstrip(".")
+    srcvers_raw = txt.get("srcvers", "")
+    try:
+        srcvers_major = int(srcvers_raw.split(".", 1)[0]) if srcvers_raw else 0
+    except ValueError:
+        srcvers_major = 0
+    airplay2 = bool(txt.get("pk")) or srcvers_major >= 360
+    return AirPlayDevice(
+        name=instance,
+        host=ip,
+        port=port,
+        model=txt.get("model", ""),
+        device_id=txt.get("deviceid", ""),
+        airplay2=airplay2,
+        instance=instance,
+    )
+
+
+def discover_airplay_devices(timeout: float = 2.5) -> list[AirPlayDevice]:
+    add_re = re.compile(r"^\S+\s+Add\s+(\d+)\s+\d+\s+\S+\s+_airplay\._tcp\.?\s+(.+)$")
+
+    def has_final_add(lines: list[str]) -> bool:
+        return any((m := add_re.match(l)) and int(m.group(1)) == 2 for l in lines)
+
+    lines = _run_dnssd_lines(["-B", "_airplay._tcp", "local."], timeout=timeout,
+                             stop_predicate=has_final_add)
+    instances: list[str] = []
+    seen_inst: set[str] = set()
+    for line in lines:
+        m = add_re.match(line)
+        if not m:
+            continue
+        inst = _unescape_dnssd_text(m.group(2).strip())
+        if inst and inst not in seen_inst:
+            seen_inst.add(inst)
+            instances.append(inst)
+    if not instances:
+        return []
+
+    found: list[AirPlayDevice] = []
+    lock = threading.Lock()
+
+    def worker(inst: str):
+        dev = _lookup_airplay_instance(inst)
+        if dev is not None:
+            with lock:
+                found.append(dev)
+
+    threads = [threading.Thread(target=worker, args=(inst,), daemon=True) for inst in instances]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3.0)
+
+    dedup: list[AirPlayDevice] = []
+    seen_addr: set[tuple[str, int]] = set()
+    seen_id: set[str] = set()
+    for dev in sorted(found, key=lambda d: (d.name.lower(), d.host)):
+        addr_key = (dev.host, dev.port)
+        if addr_key in seen_addr:
+            continue
+        if dev.device_id and dev.device_id in seen_id:
+            continue
+        seen_addr.add(addr_key)
+        if dev.device_id:
+            seen_id.add(dev.device_id)
+        dedup.append(dev)
+    return dedup
+
+
+def resolve_airplay_device(spec: Optional[str], timeout: float = 3.0) -> Optional[AirPlayDevice]:
+    if not spec or spec.strip().lower() == "safari":
+        return None
+    if _looks_like_airplay_host(spec):
+        return parse_airplay_target(spec)
+    devices = discover_airplay_devices(timeout=timeout)
+    q = spec.strip().lower()
+    exact = [d for d in devices if d.name.lower() == q or d.instance.lower() == q]
+    matches = exact or [
+        d for d in devices
+        if q in d.name.lower() or q in d.model.lower() or q in d.instance.lower()
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        listing = "\n  ".join(d.display_label() for d in matches)
+        raise ValueError(f'Multiple AirPlay devices match "{spec}":\n  {listing}\n'
+                         "Pass a more specific name or IP with --airplay-device.")
+    if devices:
+        listing = "\n  ".join(d.display_label() for d in devices)
+        raise ValueError(f'No AirPlay device matches "{spec}". Found:\n  {listing}')
+    raise ValueError(f'No AirPlay devices found matching "{spec}". '
+                     "Pass --airplay-device IP or --airplay-device safari.")
+
+
+@dataclass
+class AirPlaySnapshot:
+    device_name: str
+    host: str
+    port: int
+    backend: str
+    connected: bool
+    state: str
+    current_time: Optional[float]
+    duration: Optional[float]
+    volume: Optional[float]
+    error: Optional[str]
+
+
+def pair_airplay_pyatv(device: AirPlayDevice, store: PresetStore, pin_prompt_fn,
+                       log=None) -> tuple[bool, str]:
+    if not has_pyatv():
+        return False, "Install pyatv first: pip3 install pyatv"
+
+    async def _do_pair():
+        import pyatv
+        from pyatv.const import Protocol
+        loop = asyncio.get_running_loop()
+        atvs = await pyatv.scan(loop, hosts=[device.host], timeout=4)
+        if not atvs:
+            return False, f"Couldn't find AirPlay device at {device.host} via pyatv."
+        cfg = atvs[0]
+        pairing = await pyatv.pair(cfg, Protocol.AirPlay, loop)
+        try:
+            await pairing.begin()
+            if pairing.device_provides_pin:
+                pin = pin_prompt_fn()
+                if not pin:
+                    return False, "Pairing cancelled."
+                pairing.pin(pin)
+            await pairing.finish()
+            if not pairing.has_paired:
+                return False, "AirPlay pairing did not complete."
+            cred = pairing.service.credentials or ""
+            if cred:
+                store.set_airplay_credential(device.cred_key(), cred)
+            return True, f"Paired with {device.name}."
+        finally:
+            with contextlib.suppress(Exception):
+                await pairing.close()
+
+    try:
+        ok, msg = asyncio.run(_do_pair())
+    except Exception as e:
+        ok, msg = False, f"AirPlay pairing failed: {_short_error(e)}"
+    if log:
+        log(msg if ok else f"WARNING {msg}")
+    return ok, msg
+
+
+class AirPlaySession:
+    """Direct terminal AirPlay session: pure-stdlib AirPlay 1 HTTP or optional pyatv AirPlay 2."""
+
+    def __init__(self, device: AirPlayDevice, log, credential: str = ""):
+        self.device = device
+        self.log = log
+        self.credential = (credential or "").strip()
+        self.session_id = str(uuid.uuid4())
+        self.use_pyatv = has_pyatv() and (bool(self.credential) or not device.is_loopback())
+        self.backend = "AirPlay 2 (pyatv)" if self.use_pyatv else "AirPlay 1"
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._cmd_lock = threading.Lock()
+        self._cmds: list[tuple[str, float]] = []
+        self._thread: Optional[threading.Thread] = None
+        self.connected = False
+        self.state = "Connecting"
+        self.current_time: Optional[float] = None
+        self.duration: Optional[float] = None
+        self.playback_rate: float = 1.0
+        self._pos_updated_at: float = 0.0
+        self.volume_level: Optional[float] = None
+        self.error: Optional[str] = None
+
+    def start_playback(self, stream_url: str, title: str,
+                       hls_buffer: Optional[DiskHlsBuffer] = None,
+                       prebuffer_secs: int = 0) -> None:
+        t = threading.Thread(
+            target=self._run,
+            args=(stream_url, title, hls_buffer, prebuffer_secs),
+            name="airplay-session",
+            daemon=True,
+        )
+        self._thread = t
+        t.start()
+
+    def _run(self, stream_url: str, title: str,
+             hls_buffer: Optional[DiskHlsBuffer], prebuffer_secs: int) -> None:
+        if hls_buffer is not None and prebuffer_secs > 0:
+            with self._lock:
+                self.state = f"Pre-buffering 0s / {prebuffer_secs}s"
+            self.log(f"AirPlay waiting for {prebuffer_secs}s disk buffer before sending to {self.device.name}...")
+
+            def _on_progress(have_s: float, need_s: float) -> None:
+                need_i = max(1, int(round(need_s))) if need_s > 0 else prebuffer_secs
+                have_i = min(need_i, int(have_s))
+                with self._lock:
+                    if not self._stop_event.is_set():
+                        self.state = f"Pre-buffering {have_i}s / {need_i}s"
+
+            ready, buffered_s = hls_buffer.wait_buffered_secs(
+                prebuffer_secs, timeout=120.0, stop_event=self._stop_event,
+                progress_cb=_on_progress,
+            )
+            if self._stop_event.is_set():
+                return
+            if ready:
+                self.log(f"AirPlay pre-buffer ready ({int(round(buffered_s))}s cached) — "
+                         f"connecting to {self.device.name}")
+            else:
+                self.log(f"WARNING AirPlay pre-buffer ended early ({int(round(buffered_s))}s cached) — "
+                         f"connecting to {self.device.name}")
+            with self._lock:
+                self.state = "Connecting"
+
+        if self.use_pyatv:
+            self._run_pyatv(stream_url)
+        else:
+            self._run_airplay1(stream_url)
+
+    def _ap1_request(self, method: str, path: str, body: bytes = b"",
+                     ctype: str = "", timeout: float = 5.0) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection(self.device.host, self.device.port, timeout=timeout)
+        try:
+            hdrs = {
+                "User-Agent": "MediaControl/1.0",
+                "X-Apple-Session-ID": self.session_id,
+            }
+            if ctype:
+                hdrs["Content-Type"] = ctype
+            conn.request(method, path, body=body if body else None, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, data
+        finally:
+            conn.close()
+
+    def _run_airplay1(self, stream_url: str) -> None:
+        payload = f"Content-Location: {stream_url}\nStart-Position: 0.000000\n".encode("utf-8")
+        try:
+            status, _ = self._ap1_request("POST", "/play", payload, "text/parameters", timeout=6.0)
+        except Exception as e:
+            msg = f"Couldn't connect to AirPlay device {self.device.addr_str()}: {_short_error(e)}"
+            with self._lock:
+                self.connected = False
+                self.state = "Error"
+                self.error = msg
+            self.log(f"WARNING {msg}")
+            return
+
+        if status in (400, 401, 403):
+            msg = ("AirPlay 2 auth required — run 'pip3 install pyatv' for direct terminal "
+                   "AirPlay 2, or press 'o' for Safari AirPlay")
+            with self._lock:
+                self.connected = False
+                self.state = "Error"
+                self.error = msg
+            self.log(f"WARNING {msg}")
+            return
+        if not (200 <= status < 300):
+            msg = f"AirPlay device returned HTTP {status} on /play"
+            with self._lock:
+                self.connected = False
+                self.state = "Error"
+                self.error = msg
+            self.log(f"WARNING {msg}")
+            return
+
+        with self._lock:
+            self.connected = True
+            self.state = "PLAYING"
+            self.current_time = 0.0
+            self.playback_rate = 1.0
+            self._pos_updated_at = time.monotonic()
+        self.log(f"AirPlay 1 playing on {self.device.name}")
+
+        while not self._stop_event.wait(2.0):
+            try:
+                p_status, p_body = self._ap1_request("GET", "/playback-info", timeout=3.0)
+            except Exception:
+                continue
+            if p_status == 200 and p_body:
+                try:
+                    info = plistlib.loads(p_body)
+                except Exception:
+                    info = {}
+                if isinstance(info, dict):
+                    with self._lock:
+                        if isinstance(info.get("duration"), (int, float)):
+                            self.duration = float(info["duration"])
+                        if isinstance(info.get("position"), (int, float)):
+                            self.current_time = float(info["position"])
+                            self._pos_updated_at = time.monotonic()
+                        rate = info.get("rate")
+                        if isinstance(rate, (int, float)):
+                            self.playback_rate = float(rate)
+                            if rate == 0:
+                                self.state = "PAUSED"
+                            elif info.get("readyToPlay", True):
+                                self.state = "PLAYING"
+
+    def _run_pyatv(self, stream_url: str) -> None:
+        async def _main():
+            import pyatv
+            from pyatv.const import Protocol
+            loop = asyncio.get_running_loop()
+            atvs = await pyatv.scan(loop, hosts=[self.device.host], timeout=4)
+            if not atvs:
+                raise RuntimeError(f"AirPlay device {self.device.host} not found via pyatv")
+            cfg = atvs[0]
+            if self.credential:
+                cfg.set_credentials(Protocol.AirPlay, self.credential)
+            atv = await pyatv.connect(cfg, loop)
+            try:
+                with self._lock:
+                    self.connected = True
+                    self.state = "PLAYING"
+                    self.current_time = 0.0
+                    self._pos_updated_at = time.monotonic()
+                await atv.stream.play_url(stream_url)
+                self.log(f"AirPlay 2 (pyatv) playing on {self.device.name}")
+                while not self._stop_event.is_set():
+                    with self._cmd_lock:
+                        pending = list(self._cmds)
+                        self._cmds.clear()
+                    for cmd, val in pending:
+                        with contextlib.suppress(Exception):
+                            if cmd == "pause":
+                                await atv.remote_control.pause()
+                                with self._lock:
+                                    self.state = "PAUSED"
+                                    self.playback_rate = 0.0
+                            elif cmd == "play":
+                                await atv.remote_control.play()
+                                with self._lock:
+                                    self.state = "PLAYING"
+                                    self.playback_rate = 1.0
+                            elif cmd == "seek":
+                                await atv.remote_control.set_position(int(max(0, val)))
+                                with self._lock:
+                                    self.current_time = max(0.0, val)
+                                    self._pos_updated_at = time.monotonic()
+                            elif cmd == "vol_up":
+                                await atv.audio.volume_up()
+                            elif cmd == "vol_down":
+                                await atv.audio.volume_down()
+                    with contextlib.suppress(Exception):
+                        playing = await atv.metadata.playing()
+                        if playing:
+                            with self._lock:
+                                if playing.position is not None:
+                                    self.current_time = float(playing.position)
+                                    self._pos_updated_at = time.monotonic()
+                                if playing.total_time is not None:
+                                    self.duration = float(playing.total_time)
+                                st_name = str(getattr(playing.device_state, "name", "")).upper()
+                                if st_name in ("PLAYING", "PAUSED", "LOADING"):
+                                    self.state = st_name
+                                    self.playback_rate = 1.0 if st_name == "PLAYING" else 0.0
+                    await asyncio.sleep(0.5)
+                with contextlib.suppress(Exception):
+                    await atv.remote_control.stop()
+            finally:
+                with contextlib.suppress(Exception):
+                    atv.close()
+
+        try:
+            asyncio.run(_main())
+        except Exception as e:
+            msg = (f"AirPlay 2 (pyatv) error: {_short_error(e)} — "
+                   "press 'o' to use Safari AirPlay")
+            with self._lock:
+                self.connected = False
+                self.state = "Error"
+                self.error = msg
+            self.log(f"WARNING {msg}")
+
+    def _estimated_position(self) -> Optional[float]:
+        pos = self.current_time
+        if pos is None:
+            return None
+        if self.state == "PLAYING" and self._pos_updated_at > 0:
+            pos += max(0.0, time.monotonic() - self._pos_updated_at) * self.playback_rate
+        if self.duration is not None and self.duration > 0:
+            pos = min(pos, self.duration)
+        return max(0.0, pos)
+
+    def toggle_pause(self) -> bool:
+        with self._lock:
+            is_playing = self.state == "PLAYING"
+            connected = self.connected
+        if not connected:
+            self.log("WARNING AirPlay isn't ready yet")
+            return False
+        if self.use_pyatv:
+            with self._cmd_lock:
+                self._cmds.append(("pause" if is_playing else "play", 0.0))
+            return True
+        val = "0.000000" if is_playing else "1.000000"
+        try:
+            st, _ = self._ap1_request("POST", f"/rate?value={val}", timeout=4.0)
+            if 200 <= st < 300:
+                with self._lock:
+                    self.state = "PAUSED" if is_playing else "PLAYING"
+                    self.playback_rate = 0.0 if is_playing else 1.0
+                    self._pos_updated_at = time.monotonic()
+                self.log("AirPlay: Paused" if is_playing else "AirPlay: Playing")
+                return True
+        except Exception as e:
+            self.log(f"WARNING AirPlay rate failed: {_short_error(e)}")
+        return False
+
+    def seek_relative(self, delta_secs: float) -> bool:
+        with self._lock:
+            connected = self.connected
+            pos = self._estimated_position()
+            dur = self.duration
+        if not connected:
+            self.log("WARNING AirPlay isn't ready yet")
+            return False
+        target = max(0.0, (pos or 0.0) + delta_secs)
+        if dur is not None and dur > 1.0:
+            target = min(target, dur - 1.0)
+        if self.use_pyatv:
+            with self._cmd_lock:
+                self._cmds.append(("seek", target))
+            return True
+        try:
+            st, _ = self._ap1_request("POST", f"/scrub?position={target:.6f}", timeout=4.0)
+            if 200 <= st < 300:
+                with self._lock:
+                    self.current_time = target
+                    self._pos_updated_at = time.monotonic()
+                self.log(f"AirPlay: seek to {fmt_duration(target)}")
+                return True
+        except Exception as e:
+            self.log(f"WARNING AirPlay seek failed: {_short_error(e)}")
+        return False
+
+    def adjust_volume(self, delta: float) -> bool:
+        if not self.use_pyatv:
+            self.log("AirPlay 1 doesn't support remote volume — use your TV remote")
+            return False
+        with self._cmd_lock:
+            self._cmds.append(("vol_up" if delta >= 0 else "vol_down", 0.0))
+        return True
+
+    def snapshot(self) -> AirPlaySnapshot:
+        with self._lock:
+            return AirPlaySnapshot(
+                device_name=self.device.name,
+                host=self.device.host,
+                port=self.device.port,
+                backend=self.backend,
+                connected=self.connected,
+                state=self.state,
+                current_time=self._estimated_position(),
+                duration=self.duration,
+                volume=self.volume_level,
+                error=self.error,
+            )
+
+    def stop_and_close(self) -> None:
+        with self._lock:
+            was_connected = self.connected
+            use_ap1 = not self.use_pyatv
+        self._stop_event.set()
+        if was_connected and use_ap1:
+            with contextlib.suppress(Exception):
+                self._ap1_request("POST", "/stop", timeout=2.0)
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
 class RelayServer:
     """Owns the HTTP server thread. Raises OSError (port busy) or RuntimeError."""
 
     def __init__(self, mode: str, src: JellyfinSource, log,
-                 cast_device: Optional[CastDevice] = None):
+                 cast_device: Optional[CastDevice] = None,
+                 airplay_device: Optional[AirPlayDevice] = None,
+                 airplay_credential: str = ""):
         self.mode, self.src, self.log = mode, src, log
         self.cast_device: Optional[CastDevice] = cast_device
         self.cast_session: Optional[CastSession] = None
+        self.airplay_device: Optional[AirPlayDevice] = airplay_device
+        self.airplay_credential: str = airplay_credential
+        self.airplay_session: Optional[AirPlaySession] = None
         self.lan_ip = get_lan_ip()
-        if mode == "airplay" and not self.lan_ip:
+        if mode == "airplay" and not self.lan_ip and not (airplay_device and airplay_device.is_loopback()):
             raise RuntimeError("Couldn't detect this Mac's Wi-Fi IP. AirPlay needs it (the TV "
                                "can't reach 'localhost'). Check Wi-Fi or use URL mode.")
         if mode == "cast" and not self.lan_ip and not (cast_device and cast_device.is_loopback()):
@@ -5234,6 +5982,37 @@ class RelayServer:
         session = self.cast_session
         return session.snapshot() if session is not None else None
 
+    def airplay_base_for(self, device: AirPlayDevice) -> str:
+        return self.local_base if device.is_loopback() else self.base
+
+    def airplay_stream_url(self, device: AirPlayDevice) -> str:
+        return f"{self.airplay_base_for(device)}{self.src.prefix}master.m3u8"
+
+    def start_airplay(self, device: AirPlayDevice, credential: str = "") -> None:
+        self.stop_airplay()
+        self.airplay_device = device
+        self.airplay_credential = credential
+        if self.hls_buffer is not None:
+            self.hls_buffer.start()
+        session = AirPlaySession(device, self.log, credential=credential)
+        self.airplay_session = session
+        session.start_playback(
+            stream_url=self.airplay_stream_url(device),
+            title=self.src.title or "Jellyfin Relay",
+            hls_buffer=self.hls_buffer,
+            prebuffer_secs=self.src.s.cast_prebuffer_secs,
+        )
+
+    def stop_airplay(self) -> None:
+        session = self.airplay_session
+        self.airplay_session = None
+        if session is not None:
+            session.stop_and_close()
+
+    def airplay_snapshot(self) -> Optional[AirPlaySnapshot]:
+        session = self.airplay_session
+        return session.snapshot() if session is not None else None
+
     def endpoints(self):
         b = self.base
         buffered_hls_vlc = (self.src.s.buffer_mode == "disk"
@@ -5245,6 +6024,13 @@ class RelayServer:
                        else f"{b}   (or {b}/stream.mkv)")
             return [("Google Cast", dev_label),
                     ("HLS (cast URL)", f"{b}{self.src.prefix}master.m3u8"),
+                    ("VLC / browser", vlc_val)]
+        if self.airplay_device is not None or self.airplay_session is not None:
+            dev_label = self.airplay_device.display_label() if self.airplay_device else "AirPlay"
+            vlc_val = (f"{b}   (buffered HLS - seekable)" if buffered_hls_vlc
+                       else f"{b}   (or {b}/stream.mkv)")
+            return [("AirPlay", dev_label),
+                    ("HLS (AirPlay)", f"{b}{self.src.prefix}master.m3u8"),
                     ("VLC / browser", vlc_val)]
         if self.mode == "airplay":
             vlc_val = (f"{b}   (buffered HLS - seekable)" if buffered_hls_vlc
@@ -5285,12 +6071,16 @@ class RelayServer:
             except Exception as e:
                 self.log(f"WARNING couldn't start Mac HDR transcoder: {e}")
         if self.mode == "airplay":
-            open_in_safari(self.player_url)
+            if self.airplay_device is not None:
+                self.start_airplay(self.airplay_device, self.airplay_credential)
+            else:
+                open_in_safari(self.player_url)
         elif self.mode == "cast" and self.cast_device is not None:
             self.start_cast(self.cast_device)
 
     def stop(self) -> None:
         self.stop_cast()
+        self.stop_airplay()
         if self._caffeinate is not None:
             proc = self._caffeinate
             self._caffeinate = None
@@ -5458,7 +6248,8 @@ def make_sparkline(history: list[int], width: int) -> str:
 class TUI:
     def __init__(self, scr, settings: StreamSettings, mode: str, store: PresetStore,
                  cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None,
-                 cast_device: Optional[CastDevice] = None):
+                 cast_device: Optional[CastDevice] = None,
+                 airplay_device: Optional[AirPlayDevice] = None):
         self.scr = scr
         self.settings = settings
         self.mode = mode
@@ -5466,6 +6257,7 @@ class TUI:
         self.cli_api_key = (cli_api_key or "").strip()
         self.cli_server_url = (cli_server_url or "").strip()
         self.cast_device: Optional[CastDevice] = cast_device
+        self.airplay_device: Optional[AirPlayDevice] = airplay_device
         self.url = ""
         self.url_api_key = ""
         self.stream_origin = ""           # "" | "url" | "search"
@@ -5553,6 +6345,21 @@ class TUI:
             return self.cast_device.display_label()
         return "‹ press Enter (or g) to scan for Cast devices or enter IP ›"
 
+    def airplay_device_label(self) -> str:
+        if self.airplay_device:
+            return self.airplay_device.display_label()
+        return "Safari (macOS AirPlay picker — press Enter or r for direct TV)"
+
+    def _mode_constraints(self) -> dict:
+        return mode_constraints(self.mode, self.cast_device if self.mode == "cast" else None)
+
+    def _apply_mode_constraints(self, announce: bool = True) -> None:
+        notes = sanitize_settings_for_mode(
+            self.settings, self.mode, self.cast_device if self.mode == "cast" else None
+        )
+        if notes and announce:
+            self.flash("; ".join(notes), "warn")
+
     def server_label(self) -> str:
         if self.cli_server_url:
             return f"{self.cli_server_url}  ·  from --server"
@@ -5631,7 +6438,10 @@ class TUI:
     def _is_locked_by_direct(self, key: str) -> bool:
         if key in ("resolution", "vbitrate") and self.settings.video_codec == "direct":
             return True
-        if key == "drange" and not ALLOW_LOCAL_HDR_TRANSCODE and self.settings.video_codec != "direct":
+        if key == "drange" and (
+            (not ALLOW_LOCAL_HDR_TRANSCODE and self.settings.video_codec != "direct")
+            or not self._mode_constraints()["allow_hdr"]
+        ):
             return True
         if key in ("achannels", "abitrate") and self.settings.audio_codec == "direct":
             return True
@@ -5665,6 +6475,10 @@ class TUI:
         if self.mode == "cast":
             source_rows.append(("castdev", "Cast device", self.cast_device_label()))
             source_rows.append(("castbuf", "Cast pre-buffer", castbuf_val))
+        elif self.mode == "airplay":
+            source_rows.append(("airplaydev", "AirPlay target", self.airplay_device_label()))
+            if self.airplay_device is not None:
+                source_rows.append(("castbuf", "Pre-buffer delay", castbuf_val))
         source_rows.extend([
             ("stream", "Stream", self.stream_label()),
             ("title", "Title", self.title_label()),
@@ -5772,7 +6586,7 @@ class TUI:
             pass
         put(scr, h - 2, 1, ell(self.status, w - 2), self.a(self.status_kind))
         ep_hint = "  n/N ep" if self.episode_context else ""
-        cast_hint = "  g cast" if self.mode == "cast" else ""
+        cast_hint = "  g cast" if self.mode == "cast" else ("  r airplay" if self.mode == "airplay" else "")
         put(scr, h - 1, 1, ell(f"↑↓ move  ←→ change  Enter select  u stream  / search{ep_hint}{cast_hint}  "
                                "d HDR/SDR  b buffer  a audio  t subs  p presets  k key  s start  q quit", w - 2),
             self.a("dim"))
@@ -5976,6 +6790,19 @@ class TUI:
                     self.cast_device = dev
                     self.mode = "cast"
                     self.flash(f"Google Cast target set to {dev.display_label()}.", "ok")
+                    self._apply_mode_constraints(announce=True)
+            elif ch in ("r", "R"):
+                picked = self.pick_airplay_device()
+                if picked == "safari":
+                    self.airplay_device = None
+                    self.mode = "airplay"
+                    self.flash("AirPlay set to Safari picker.", "ok")
+                    self._apply_mode_constraints(announce=True)
+                elif isinstance(picked, AirPlayDevice):
+                    self.airplay_device = picked
+                    self.mode = "airplay"
+                    self.flash(f"AirPlay target set to {picked.display_label()}.", "ok")
+                    self._apply_mode_constraints(announce=True)
             elif ch in ("q", "Q"):
                 return None
             if action:
@@ -6001,6 +6828,9 @@ class TUI:
             self.flash("Video codec is Direct (no video transcode). Switch Video codec to H.264 or HEVC first.",
                        "warn")
             return True
+        if key == "drange" and not self._mode_constraints()["allow_hdr"]:
+            self.flash(f"{self._mode_constraints()['label']} does not support HDR.", "warn")
+            return True
         if key == "drange" and not ALLOW_LOCAL_HDR_TRANSCODE and self.settings.video_codec != "direct":
             self.flash("HDR transcoding is disabled (too slow). Switch Video codec to Direct for HDR.",
                        "warn")
@@ -6019,25 +6849,27 @@ class TUI:
         if self._warn_direct_locked(key):
             return
         s = self.settings
+        mc = self._mode_constraints()
         if key == "mode":
             self.mode = cycle_value(list(MODES), self.mode, step)
+            self._apply_mode_constraints(announce=True)
         elif key == "castbuf":
             s.cast_prebuffer_secs = cycle_value(CAST_PREBUFFER_CHOICES, s.cast_prebuffer_secs, step)
         elif key == "codec":
-            s.video_codec = cycle_value(list(CODECS), s.video_codec, step)
+            s.video_codec = cycle_value(mc["video_codecs"], s.video_codec, step)
             if not ALLOW_LOCAL_HDR_TRANSCODE and s.video_codec != "direct":
                 s.dynamic_range = "sdr"
         elif key == "resolution":
-            s.resolution = cycle_value(list(RESOLUTIONS), s.resolution, step)
+            s.resolution = cycle_value(mc["resolutions"], s.resolution, step)
         elif key == "vbitrate":
             s.video_bitrate = cycle_value([int(m * 1_000_000) for m in VIDEO_BITRATES_MBPS],
                                           s.video_bitrate, step)
         elif key == "drange":
             s.dynamic_range = cycle_value(list(DYNAMIC_RANGES), s.dynamic_range, step)
         elif key == "acodec":
-            s.audio_codec = cycle_value(list(AUDIO_CODECS), s.audio_codec, step)
+            s.audio_codec = cycle_value(mc["audio_codecs"], s.audio_codec, step)
         elif key == "achannels":
-            s.audio_channels = cycle_value(list(AUDIO_CHANNELS), s.audio_channels, step)
+            s.audio_channels = cycle_value(mc["audio_channels"], s.audio_channels, step)
         elif key == "abitrate":
             s.audio_bitrate = cycle_value([k * 1000 for k in AUDIO_BITRATES_KBPS],
                                           s.audio_bitrate, step)
@@ -6064,16 +6896,27 @@ class TUI:
         if self._warn_direct_locked(key):
             return None
         s = self.settings
+        mc = self._mode_constraints()
         if key == "mode":
             keys = list(MODES)
             i = self.pick("Streaming mode", [MODES[k] for k in keys], keys.index(self.mode))
             if i is not None:
                 self.mode = keys[i]
+                self._apply_mode_constraints(announce=True)
         elif key == "castdev":
             dev = self.pick_cast_device()
             if isinstance(dev, CastDevice):
                 self.cast_device = dev
                 self.flash(f"Google Cast target set to {dev.display_label()}.", "ok")
+                self._apply_mode_constraints(announce=True)
+        elif key == "airplaydev":
+            picked = self.pick_airplay_device()
+            if picked == "safari":
+                self.airplay_device = None
+                self.flash("AirPlay set to Safari picker.", "ok")
+            elif isinstance(picked, AirPlayDevice):
+                self.airplay_device = picked
+                self.flash(f"AirPlay target set to {picked.display_label()}.", "ok")
         elif key == "castbuf":
             value = self._pick_number(
                 "Cast pre-buffer delay", CAST_PREBUFFER_CHOICES, s.cast_prebuffer_secs,
@@ -6086,21 +6929,23 @@ class TUI:
         elif key == "search_direct":
             self.search_media_flow()
         elif key == "codec":
-            keys = list(CODECS)
-            opts = [
-                "Direct (no transcode) - keeps original video stream untouched",
-                "H.264 - plays everywhere (recommended when transcoding)",
-                "HEVC (H.265) - smaller, but many TV browsers can't play it",
-            ]
-            i = self.pick("Video codec", opts, keys.index(s.video_codec))
+            keys = mc["video_codecs"]
+            codec_desc = {
+                "direct": "Direct (no transcode) - keeps original video stream untouched",
+                "h264": "H.264 - plays everywhere (recommended when transcoding)",
+                "hevc": "HEVC (H.265) - smaller, requires modern 4K Cast / AirPlay hardware",
+            }
+            cur = keys.index(s.video_codec) if s.video_codec in keys else 0
+            i = self.pick(f"Video codec ({mc['label']})", [codec_desc[k] for k in keys], cur)
             if i is not None:
                 s.video_codec = keys[i]
                 if not ALLOW_LOCAL_HDR_TRANSCODE and s.video_codec != "direct":
                     s.dynamic_range = "sdr"
         elif key == "resolution":
-            keys = list(RESOLUTIONS)
-            opts = [f"{k:<6} up to {w}x{h}" for k, (w, h) in RESOLUTIONS.items()]
-            i = self.pick("Max resolution (scales down only)", opts, keys.index(s.resolution))
+            keys = mc["resolutions"]
+            opts = [f"{k:<6} up to {RESOLUTIONS[k][0]}x{RESOLUTIONS[k][1]}" for k in keys]
+            cur = keys.index(s.resolution) if s.resolution in keys else len(keys) - 1
+            i = self.pick(f"Max resolution ({mc['label']})", opts, cur)
             if i is not None:
                 s.resolution = keys[i]
         elif key == "vbitrate":
@@ -6120,30 +6965,32 @@ class TUI:
             if i is not None:
                 s.dynamic_range = keys[i]
         elif key == "acodec":
-            keys = list(AUDIO_CODECS)
-            opts = [
-                "Direct (no transcode) - keeps original audio stream untouched",
-                "AAC - universal compatibility (2.0, 2.1, 5.1, 7.1)",
-                "Dolby Digital (AC-3) - wide TV/AVR surround support (up to 5.1)",
-                "Dolby Digital Plus (E-AC-3) - modern surround & Chromecast/TVs (up to 5.1)",
-                "Opus - high-efficiency lossy codec (2.0, 5.1, 7.1)",
-                "MP3 - legacy stereo compatibility (2.0 only, max 320 kbps)",
-            ]
-            i = self.pick("Audio codec", opts, keys.index(s.audio_codec))
+            keys = mc["audio_codecs"]
+            ac_desc = {
+                "direct": "Direct (no transcode) - keeps original audio stream untouched",
+                "aac": "AAC - universal compatibility (recommended)",
+                "ac3": "Dolby Digital (AC-3) - wide TV/AVR surround support (up to 5.1)",
+                "eac3": "Dolby Digital Plus (E-AC-3) - modern surround & TVs (up to 5.1)",
+                "opus": "Opus - high-efficiency lossy codec (URL / VLC mode)",
+                "mp3": "MP3 - legacy stereo compatibility (URL / VLC mode, max 320 kbps)",
+            }
+            cur = keys.index(s.audio_codec) if s.audio_codec in keys else 0
+            i = self.pick(f"Audio codec ({mc['label']})", [ac_desc[k] for k in keys], cur)
             if i is not None:
                 s.audio_codec = keys[i]
         elif key == "achannels":
-            keys = list(AUDIO_CHANNELS)
-            opts = [
-                "2.0  Stereo (L + R)",
-                "2.1  Stereo + Subwoofer (L + R + LFE)",
-                "2.2  Stereo + Dual Subwoofer (encodes 2.1 LFE; dual-sub AVR splits)",
-                "5.1  Surround (FL + FR + C + LFE + SL + SR)",
-                "5.2  Surround + Dual Subwoofer (encodes 5.1 LFE; dual-sub AVR splits)",
-                "7.1  Surround (5.1 + Rear L/R)",
-                "7.2  Surround + Dual Subwoofer (encodes 7.1 LFE; dual-sub AVR splits)",
-            ]
-            i = self.pick("Audio channels & subwoofer layout", opts, keys.index(s.audio_channels))
+            keys = mc["audio_channels"]
+            ch_desc = {
+                "2.0": "2.0  Stereo (L + R)",
+                "2.1": "2.1  Stereo + Subwoofer (L + R + LFE)",
+                "2.2": "2.2  Stereo + Dual Subwoofer (encodes 2.1 LFE; dual-sub AVR splits)",
+                "5.1": "5.1  Surround (FL + FR + C + LFE + SL + SR)",
+                "5.2": "5.2  Surround + Dual Subwoofer (encodes 5.1 LFE; dual-sub AVR splits)",
+                "7.1": "7.1  Surround (5.1 + Rear L/R)",
+                "7.2": "7.2  Surround + Dual Subwoofer (encodes 7.1 LFE; dual-sub AVR splits)",
+            }
+            cur = keys.index(s.audio_channels) if s.audio_channels in keys else 0
+            i = self.pick(f"Audio channels ({mc['label']})", [ch_desc[k] for k in keys], cur)
             if i is not None:
                 s.audio_channels = keys[i]
         elif key == "abitrate":
@@ -6583,6 +7430,72 @@ class TUI:
                 return "disconnect"
             return devices[idx]
 
+    def pick_airplay_device(self, allow_disconnect: bool = False, bg_draw=None):
+        while True:
+            self.busy("Scanning local network for AirPlay devices…", bg_draw=bg_draw)
+            devices = discover_airplay_devices(timeout=2.5)
+            opts = ["Safari (macOS AirPlay picker — works with all AirPlay 2 TVs)"]
+            opts.extend(d.picker_label() for d in devices)
+            rescan_idx = len(opts)
+            opts.append("↻  Scan again…")
+            manual_idx = len(opts)
+            opts.append("Enter AirPlay IP address manually…")
+            disconnect_idx = -1
+            if allow_disconnect:
+                disconnect_idx = len(opts)
+                opts.append("■  Disconnect AirPlay")
+            cur = 0
+            if self.airplay_device:
+                for i, d in enumerate(devices):
+                    if d.host == self.airplay_device.host and d.port == self.airplay_device.port:
+                        cur = i + 1
+                        break
+            hint = ("↑↓ move   Enter select   Esc cancel"
+                    if has_pyatv()
+                    else "AirPlay 2 TVs need 'pip3 install pyatv' (or choose Safari)")
+            title = (f"AirPlay devices ({len(devices)} found)"
+                     if devices else "AirPlay devices (none found)")
+            idx = self.pick(title, opts, cur, hint=hint, bg_draw=bg_draw)
+            if idx is None:
+                return None
+            if idx == 0:
+                return "safari"
+            if idx == rescan_idx:
+                continue
+            if idx == manual_idx:
+                initial = self.airplay_device.addr_str() if self.airplay_device else ""
+                text = self.prompt_text(
+                    "AirPlay IP address",
+                    initial,
+                    "e.g. 192.168.1.50 or 192.168.1.50:7000",
+                    _validator(parse_airplay_target),
+                    bg_draw=bg_draw,
+                )
+                if text is not None:
+                    return parse_airplay_target(text)
+                continue
+            if idx == disconnect_idx:
+                return "disconnect"
+            chosen = devices[idx - 1]
+            if (chosen.airplay2 and has_pyatv()
+                    and not self.store.get_airplay_credential(chosen.cred_key())):
+                if self.confirm("Pair AirPlay 2 TV?",
+                                f"{chosen.name} appears to use AirPlay 2.\n"
+                                "Pair with a 4-digit PIN now using pyatv?"):
+                    self.busy(f"Starting AirPlay pairing with {chosen.name}…", bg_draw=bg_draw)
+                    ok, msg = pair_airplay_pyatv(
+                        chosen,
+                        self.store,
+                        lambda: self.prompt_text(
+                            f"AirPlay PIN for {chosen.name}",
+                            "",
+                            "Enter the 4-digit PIN shown on your TV",
+                            bg_draw=bg_draw,
+                        ),
+                    )
+                    self.flash(msg, "ok" if ok else "warn")
+            return chosen
+
     # ---------------------------------------------------------------- streaming
     def start(self):
         if not self.parsed:
@@ -6594,6 +7507,7 @@ class TUI:
                 self.flash("Select a Google Cast device (press g) before starting.", "warn")
                 return
             self.cast_device = dev
+        self._apply_mode_constraints(announce=False)
         if not self.effective_api_key():
             self.edit_api_key()
             if not self.effective_api_key():
@@ -6608,6 +7522,9 @@ class TUI:
                     self.settings.audio_index = self.info.default_audio
             except Exception:
                 pass
+        target_cast = self.cast_device if self.mode == "cast" else None
+        target_ap = self.airplay_device if self.mode == "airplay" else None
+        ap_cred = self.store.get_airplay_credential(target_ap.cred_key()) if target_ap else ""
         settings = replace(self.settings)
         src = JellyfinSource(
             base_url, item_id, settings, api_key,
@@ -6615,6 +7532,8 @@ class TUI:
             title=(self.info.name if self.info else self.search_summary) or None,
             default_audio=self.info.default_audio if self.info else None,
             info=self.info,
+            mode=self.mode,
+            cast_device=target_cast,
         )
         logs = collections.deque(maxlen=500)
 
@@ -6622,9 +7541,9 @@ class TUI:
             logs.append(f"{time.strftime('%H:%M:%S')}  {message}")
 
         self.busy("Starting the relay…")
-        target_cast = self.cast_device if self.mode == "cast" else None
         try:
-            server = RelayServer(self.mode, src, log, cast_device=target_cast)
+            server = RelayServer(self.mode, src, log, cast_device=target_cast,
+                                 airplay_device=target_ap, airplay_credential=ap_cred)
         except OSError as e:
             alt = find_free_port(settings.port) if e.errno == errno.EADDRINUSE else None
             if alt and self.confirm(
@@ -6636,7 +7555,8 @@ class TUI:
                 src.s.port = alt
                 self.busy(f"Starting the relay on port {alt}…")
                 try:
-                    server = RelayServer(self.mode, src, log, cast_device=target_cast)
+                    server = RelayServer(self.mode, src, log, cast_device=target_cast,
+                                         airplay_device=target_ap, airplay_credential=ap_cred)
                 except (OSError, RuntimeError) as e2:
                     self.alert("Can't start", str(e2))
                     return
@@ -6706,6 +7626,30 @@ class TUI:
                             server.log("WARNING couldn't detect this Mac's Wi-Fi IP for Cast")
                         else:
                             server.start_cast(picked)
+                elif ch in ("r", "R"):
+                    self.scr.timeout(-1)
+                    try:
+                        picked = self.pick_airplay_device(
+                            allow_disconnect=server.airplay_session is not None,
+                            bg_draw=lambda: self.draw_running(server, logs),
+                        )
+                    finally:
+                        self.scr.timeout(500)
+                    if picked == "disconnect":
+                        server.stop_airplay()
+                        server.log("AirPlay disconnected")
+                    elif picked == "safari":
+                        server.stop_airplay()
+                        self.airplay_device = None
+                        open_in_safari(server.local_player_url)
+                        server.log(f"Opened {server.local_player_url} in Safari")
+                    elif isinstance(picked, AirPlayDevice):
+                        self.airplay_device = picked
+                        if not server.lan_ip and not picked.is_loopback():
+                            server.log("WARNING couldn't detect this Mac's Wi-Fi IP for AirPlay")
+                        else:
+                            cred = self.store.get_airplay_credential(picked.cred_key())
+                            server.start_airplay(picked, credential=cred)
                 elif server.cast_session is not None:
                     if ch in (" ", "p", "P"):
                         server.cast_session.toggle_pause()
@@ -6719,6 +7663,17 @@ class TUI:
                         server.cast_session.adjust_volume(-0.10)
                     elif ch in ("m", "M"):
                         server.cast_session.toggle_mute()
+                elif server.airplay_session is not None:
+                    if ch in (" ", "p", "P"):
+                        server.airplay_session.toggle_pause()
+                    elif ch == curses.KEY_LEFT:
+                        server.airplay_session.seek_relative(-15)
+                    elif ch == curses.KEY_RIGHT:
+                        server.airplay_session.seek_relative(15)
+                    elif ch in ("+", "="):
+                        server.airplay_session.adjust_volume(0.10)
+                    elif ch in ("-", "_"):
+                        server.airplay_session.adjust_volume(-0.10)
         finally:
             self.scr.timeout(-1)
 
@@ -6755,7 +7710,7 @@ class TUI:
             put(scr, y, 4, label, self.a("dim"))
             put(scr, y, 6 + LABEL_W, ell(url, w - 8 - LABEL_W), self.a("ok"))
             y += 1
-        if server.mode == "airplay":
+        if server.mode == "airplay" and server.airplay_device is None and server.airplay_session is None:
             put(scr, y, 4, ell("Safari opened the player - click the AirPlay icon (or 'AirPlay to "
                                "TV') and pick your TV.", w - 6), self.a("warn"))
             y += 1
@@ -6766,6 +7721,7 @@ class TUI:
 
         # Google Cast status
         cast_snap = server.cast_snapshot()
+        ap_snap = server.airplay_snapshot()
         if cast_snap is not None:
             if h >= 28:
                 y += 1
@@ -6796,11 +7752,37 @@ class TUI:
             if cast_snap.error:
                 put(scr, y, 4, ell(cast_snap.error, w - 6), self.a("err"))
                 y += 1
+        elif ap_snap is not None:
+            if h >= 28:
+                y += 1
+            put(scr, y, 2, "AIRPLAY", self.a("title"))
+            try:
+                scr.hline(y, 10, curses.ACS_HLINE, max(0, w - 12))
+            except curses.error:
+                pass
+            y += 1
+            a_parts = [ap_snap.device_name, ap_snap.backend, ap_snap.state]
+            if ap_snap.current_time is not None and ap_snap.duration:
+                a_parts.append(f"{fmt_duration(ap_snap.current_time)} / {fmt_duration(ap_snap.duration)}")
+            elif ap_snap.current_time is not None:
+                a_parts.append(fmt_duration(ap_snap.current_time))
+            a_attr = (self.a("ok") if ap_snap.state == "PLAYING"
+                      else self.a("err") if ap_snap.state == "Error"
+                      else self.a("warn") if (
+                          ap_snap.state in ("PAUSED", "LOADING")
+                          or ap_snap.state.startswith("Pre-buffering")
+                      )
+                      else curses.A_NORMAL)
+            put(scr, y, 4, ell("  ·  ".join(a_parts), w - 6), a_attr)
+            y += 1
+            if ap_snap.error:
+                put(scr, y, 4, ell(ap_snap.error, w - 6), self.a("err"))
+                y += 1
 
         # Disk buffer telemetry
         snap = server.buffer_snapshot()
         if snap is not None:
-            if h >= (31 if cast_snap is not None else 27):
+            if h >= (31 if (cast_snap is not None or ap_snap is not None) else 27):
                 y += 1
             put(scr, y, 2, "DISK BUFFER", self.a("title"))
             try:
@@ -6892,8 +7874,10 @@ class TUI:
             pass
         if cast_snap is not None:
             footer = "Space play/pause   ←→ ±15s   +- vol   m mute   g Cast   q stop"
+        elif ap_snap is not None:
+            footer = "Space play/pause   ←→ ±15s   +- vol   r AirPlay   o Safari   q stop"
         else:
-            footer = "c copy URL   v open VLC   o open Safari   g Cast to TV   q stop   Ctrl+C stop"
+            footer = "c copy URL   v open VLC   o open Safari   g Cast   r AirPlay   q stop"
         put(scr, h - 1, 1, ell(footer, w - 2), self.a("dim"))
         scr.noutrefresh()
         curses.doupdate()
@@ -6925,6 +7909,7 @@ class TUI:
                     if preset:
                         preset.apply(self.settings)
                         self.flash(f'Loaded preset "{preset.name}".', "ok")
+                        self._apply_mode_constraints(announce=True)
                         return
                 elif i == 1:
                     name = self.prompt_text("Save preset", "",
@@ -6979,7 +7964,8 @@ class TUI:
 
 def run_tui(settings: StreamSettings, mode: str, store: PresetStore,
             cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None,
-            cast_device: Optional[CastDevice] = None) -> None:
+            cast_device: Optional[CastDevice] = None,
+            airplay_device: Optional[AirPlayDevice] = None) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit("The interactive TUI needs a terminal. Pass a Jellyfin URL to run headless "
                  f"(see {APP_NAME} --help).")
@@ -6991,7 +7977,7 @@ def run_tui(settings: StreamSettings, mode: str, store: PresetStore,
     try:
         message = curses.wrapper(
             lambda scr: TUI(scr, settings, mode, store, cli_api_key, cli_server_url,
-                            cast_device=cast_device).run()
+                            cast_device=cast_device, airplay_device=airplay_device).run()
         )
     except curses.error as e:
         sys.exit(f"Couldn't start the TUI ({e}). Check $TERM, or pass a URL to run headless.")
@@ -7096,8 +8082,26 @@ def cli_cast_scan() -> None:
         print(f"  - {d.display_label()}")
 
 
+def cli_airplay_scan() -> None:
+    print("Scanning local network for AirPlay devices...")
+    devices = discover_airplay_devices(timeout=3.0)
+    pyatv_note = ("pyatv installed (AirPlay 2 pairing available)"
+                  if has_pyatv()
+                  else "pyatv not installed (AirPlay 1 direct + Safari; run 'pip3 install pyatv' for AirPlay 2)")
+    if not devices:
+        print("No AirPlay devices found.")
+        print(f"Note: {pyatv_note}.")
+        print("Tip: you can also connect directly with --airplay-device IP (port defaults to 7000).")
+        return
+    print(f"\nFound {len(devices)} AirPlay device(s):\n")
+    for d in devices:
+        print(f"  - {d.display_label()}")
+    print(f"\nBackend: {pyatv_note}")
+
+
 def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore,
-                 api_key: str, cast_device: Optional[CastDevice] = None) -> None:
+                 api_key: str, cast_device: Optional[CastDevice] = None,
+                 airplay_device: Optional[AirPlayDevice] = None) -> None:
     for warning in store.warnings:
         print(f"Warning (presets.json): {warning}", file=sys.stderr)
     base_url, item_id = parsed
@@ -7112,6 +8116,8 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
         title=info.name if info else None,
         default_audio=info.default_audio if info else None,
         info=info,
+        mode=mode,
+        cast_device=cast_device,
     )
     if not src.is_reachable():
         print(f"Warning: can't reach {base_url} right now. Is Tailscale connected? Starting anyway...")
@@ -7119,8 +8125,10 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     def log(message):
         sys.stderr.write(f"  {time.strftime('%H:%M:%S')}  {message}\n")
 
+    ap_cred = store.get_airplay_credential(airplay_device.cred_key()) if airplay_device else ""
     try:
-        server = RelayServer(mode, src, log, cast_device=cast_device)
+        server = RelayServer(mode, src, log, cast_device=cast_device,
+                             airplay_device=airplay_device, airplay_credential=ap_cred)
     except OSError as e:
         sys.exit(f"Error: can't listen on port {settings.port} ({e.strerror or e}). "
                  "Is another relay already running? Try --port.")
@@ -7133,10 +8141,11 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     if src.video:
         print(f"  Source video     : {src.video.describe()}")
     print(f"  Buffer           : {settings.buffer_summary()}")
-    if mode == "cast":
+    if mode == "cast" or (mode == "airplay" and airplay_device is not None):
         cp_label = ("— (Live proxy)" if settings.buffer_mode != "disk"
                     else fmt_cast_prebuffer(settings.cast_prebuffer_secs))
-        print(f"  Cast pre-buffer  : {cp_label}")
+        label_name = "Cast pre-buffer" if mode == "cast" else "Pre-buffer delay"
+        print(f"  {label_name:<17}: {cp_label}")
     if settings.audio_codec != "direct":
         _, ch_note = resolve_audio_channels(settings.audio_codec, settings.audio_channels)
         eff_ab = effective_audio_bitrate(settings.audio_codec, settings.audio_bitrate)
@@ -7162,8 +8171,11 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     for label, url in server.endpoints():
         print(f"  {label:<17}: {url}")
     if mode == "airplay":
-        print("\n  Safari is opening the player - click the AirPlay icon (or 'AirPlay to TV') "
-              "and pick your TV.")
+        if airplay_device is not None:
+            print(f"\n  Sending HLS stream via AirPlay to {airplay_device.display_label()}...")
+        else:
+            print("\n  Safari is opening the player - click the AirPlay icon (or 'AirPlay to TV') "
+                  "and pick your TV.")
     elif mode == "cast" and cast_device is not None:
         print(f"\n  Casting HLS stream to {cast_device.display_label()}...")
     print("\nPress Ctrl+C to stop.\n", flush=True)
@@ -7187,11 +8199,13 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Run without arguments for the full-screen TUI.")
     p.add_argument("url", nargs="?", help="Jellyfin stream URL - runs headless (no TUI)")
     p.add_argument("--mode", choices=("url", "airplay", "cast"), default=None,
-                   help="streaming mode (default: url, or cast when --cast-device is set)")
+                   help="streaming mode (default: url, or cast/airplay when device flag is set)")
     p.add_argument("--cast-device", metavar="NAME_OR_IP",
                    help="Google Cast device name or IP[:port] (implies --mode cast)")
+    p.add_argument("--airplay-device", metavar="NAME_OR_IP",
+                   help="AirPlay device name, IP[:port], or 'safari' (implies --mode airplay)")
     p.add_argument("--cast-prebuffer", type=_argtype(parse_cast_prebuffer), metavar="SECS",
-                   help=f"seconds to buffer before casting (default: {DEFAULT_CAST_PREBUFFER_SECS}; 0 = immediate)")
+                   help=f"seconds to buffer before direct Cast/AirPlay (default: {DEFAULT_CAST_PREBUFFER_SECS}; 0 = immediate)")
     p.add_argument("--preset", metavar="NAME", help="apply a saved preset (see --list-presets)")
     p.add_argument("--codec", type=_argtype(parse_codec),
                    help="direct, h264 or hevc (default: h264)")
@@ -7227,6 +8241,8 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_argument_group("management")
     g.add_argument("--cast-scan", action="store_true",
                    help="scan the local network for Google Cast devices and exit")
+    g.add_argument("--airplay-scan", action="store_true",
+                   help="scan the local network for AirPlay devices and exit")
     g.add_argument("--search", metavar="QUERY",
                    help="search your Jellyfin library and exit")
     g.add_argument("--set-server", type=_argtype(parse_server_url), metavar="URL",
@@ -7265,6 +8281,9 @@ def main() -> None:
         return
     if args.cast_scan:
         cli_cast_scan()
+        return
+    if args.airplay_scan:
+        cli_airplay_scan()
         return
     store = PresetStore()
     if args.set_server is not None:
@@ -7317,7 +8336,7 @@ def main() -> None:
                   "(use --codec direct to preserve HDR).", file=sys.stderr)
         settings.dynamic_range = "sdr"
 
-    mode = args.mode or ("cast" if args.cast_device else "url")
+    mode = args.mode or ("cast" if args.cast_device else ("airplay" if args.airplay_device else "url"))
 
     if args.tracks or args.url:
         if not args.url:
@@ -7330,20 +8349,38 @@ def main() -> None:
             print_tracks(parsed, api_key)
         else:
             cast_dev = None
+            airplay_dev = None
             if mode == "cast":
                 try:
                     cast_dev = resolve_cast_device(args.cast_device)
                 except ValueError as e:
                     sys.exit(f"Error: {e}")
-            run_headless(mode, parsed, settings, store, api_key, cast_device=cast_dev)
+            elif mode == "airplay" and args.airplay_device:
+                try:
+                    airplay_dev = resolve_airplay_device(args.airplay_device)
+                except ValueError as e:
+                    sys.exit(f"Error: {e}")
+            for note in sanitize_settings_for_mode(settings, mode, cast_dev):
+                print(f"Note: {note}.", file=sys.stderr)
+            run_headless(mode, parsed, settings, store, api_key,
+                         cast_device=cast_dev, airplay_device=airplay_dev)
         return
     cast_dev = None
+    airplay_dev = None
     if args.cast_device:
         try:
             cast_dev = resolve_cast_device(args.cast_device)
         except ValueError as e:
             sys.exit(f"Error: {e}")
-    run_tui(settings, mode, store, args.api_key, args.server, cast_device=cast_dev)
+    if args.airplay_device:
+        try:
+            airplay_dev = resolve_airplay_device(args.airplay_device)
+        except ValueError as e:
+            sys.exit(f"Error: {e}")
+    for note in sanitize_settings_for_mode(settings, mode, cast_dev):
+        print(f"Note: {note}.", file=sys.stderr)
+    run_tui(settings, mode, store, args.api_key, args.server,
+            cast_device=cast_dev, airplay_device=airplay_dev)
 
 
 if __name__ == "__main__":

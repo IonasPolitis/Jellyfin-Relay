@@ -5,7 +5,9 @@ A zero-dependency Python terminal app and HTTP relay for streaming a single Jell
 ## Features
 
 - **Full-screen curses TUI & headless CLI** — run `jellyfin-relay` for the interactive interface or pass a URL and flags for scripting.
-- **Google Cast (Chromecast / Google TV)** — zero-dependency pure-stdlib CASTV2 TLS client with macOS `/usr/bin/dns-sd` discovery, manual IP fallback, 20-second disk pre-buffer delay (`--cast-prebuffer SECS`), CORS-enabled HLS relay (TS & fMP4), sidecar WebVTT subtitles, live playback state, and remote controls (`Space` play/pause, `←`/`→` seek ±15 s, `+`/`-` volume, `m` mute, `g` switch/cast on the fly).
+- **Google Cast (Chromecast / Google TV)** — zero-dependency pure-stdlib CASTV2 TLS client with macOS `/usr/bin/dns-sd` discovery, manual IP fallback, 20-second disk pre-buffer delay (`--cast-prebuffer SECS`), lowercase official `fmp4`/`ts`/`mpeg2_ts` wire hints, CORS-enabled HLS relay, sidecar WebVTT subtitles, live playback state, and remote controls (`Space` play/pause, `←`/`→` seek ±15 s, `+`/`-` volume, `m` mute, `g` switch/cast on the fly).
+- **Terminal AirPlay (direct or Safari)** — zero-dependency `_airplay._tcp` discovery (`--airplay-scan`), pure-stdlib AirPlay 1 HTTP control (`POST /play`, `/rate`, `/scrub`, `/stop`, `/playback-info` plist), optional `pip3 install pyatv` for AirPlay 2 4-digit PIN pairing (saved in `presets.json`), and instant Safari AirPlay fallback (`o`).
+- **Mode-aware codec restrictions** — enforces known receiver limits automatically in Google Cast and AirPlay modes (keeping URL / VLC mode unrestricted).
 - **Built-in Jellyfin library search & Web UI URL parsing** — paste a stream/download/Web UI URL or search your server directly.
 - **Disk-backed download-ahead buffer** — buffers media to disk (`~/.jellyfin-relay/cache`, auto-cleaned on exit) with configurable look-ahead and download rate limits, plus a live proxy mode (`--no-buffer` / `--buffer live`).
 - **Transcoding & Direct playback** — supports `direct`, `h264`, and `hevc` video (`720p`, `1080p`, `1440p`, `4K`), `direct`, `aac`, `ac3`, `eac3`, `opus`, and `mp3` audio (`2.0`, `2.1`, `2.2`, `5.1`, `5.2`, `7.1`, `7.2` layouts; note standard codecs carry a single `.1` LFE track split by dual-sub AVRs, AC-3/E-AC-3 cap at 5.1, MP3 is stereo-only, and Opus promotes 2.1 to 5.1 to keep LFE), and SDR/HDR dynamic range selection (default `sdr`; local Mac HDR transcoding is currently disabled pending performance improvements).
@@ -72,13 +74,24 @@ jellyfin-relay --cast-scan
 jellyfin-relay "https://jellyfin.example.com/Items/<ITEM_ID>/Download" --cast-device "Living Room TV"
 ```
 
+### Receiver Compatibility Limits
+
+| Mode | Video | Resolution | HDR | Audio Codecs | Channels | Direct HLS Audio |
+| --- | --- | --- | --- | --- | --- | --- |
+| **URL / VLC** | `direct`, `h264`, `hevc` | `720p–4K` | Direct only | `direct`, `aac`, `ac3`, `eac3`, `opus`, `mp3` | `2.0–7.2` | `aac,ac3,eac3,opus,alac,mp3` |
+| **Google Cast (Modern / Ultra / Google TV)** | `direct`, `h264`, `hevc` (fMP4) | `720p–4K` | Direct only | `direct`, `aac`, `ac3`, `eac3` | `2.0`, `5.1`, `5.2` | `aac,ac3,eac3` |
+| **Google Cast (Chromecast HD)** | `direct`, `h264`, `hevc` (fMP4) | `720p–1080p` | Direct only | `direct`, `aac`, `ac3`, `eac3` | `2.0`, `5.1`, `5.2` | `aac,ac3,eac3` |
+| **Google Cast (Legacy 1st–3rd Gen)** | `h264` only | `720p–1080p` | SDR only | `direct`, `aac`, `ac3`, `eac3` | `2.0`, `5.1`, `5.2` | `aac,ac3,eac3` |
+| **AirPlay (Safari / Apple TV / TVs)** | `direct`, `h264`, `hevc` | `720p–4K` | Direct only | `direct`, `aac`, `ac3`, `eac3` | `2.0`, `5.1`, `5.2` | `aac,ac3,eac3,alac` |
+
 ### CLI Options
 
 | Flag | Description |
 | --- | --- |
-| `--mode {url,airplay,cast}` | Streaming mode (default: `url`, or `cast` when `--cast-device` is set) |
+| `--mode {url,airplay,cast}` | Streaming mode (default: `url`, or `cast`/`airplay` when device flag is set) |
 | `--cast-device NAME_OR_IP` | Google Cast device name or `IP[:port]` (implies `--mode cast`) |
-| `--cast-prebuffer SECS` | Seconds to buffer on disk before casting (default: `20`; `0` = immediate) |
+| `--airplay-device NAME_OR_IP` | AirPlay device name, `IP[:port]`, or `safari` (implies `--mode airplay`) |
+| `--cast-prebuffer SECS` | Seconds to buffer on disk before direct Cast/AirPlay (default: `20`; `0` = immediate) |
 | `--preset NAME` | Apply a saved preset (see `--list-presets`) |
 | `--codec CODEC` | `direct`, `h264`, or `hevc` (default: `h264`) |
 | `--resolution RES` | `720p`, `1080p`, `1440p`, or `4K` (default: `4K`; ignored for `--codec direct`) |
@@ -102,6 +115,7 @@ jellyfin-relay "https://jellyfin.example.com/Items/<ITEM_ID>/Download" --cast-de
 | Flag | Description |
 | --- | --- |
 | `--cast-scan` | Scan the local network for Google Cast devices and exit |
+| `--airplay-scan` | Scan the local network for AirPlay devices and exit |
 | `--search QUERY` | Search your Jellyfin library and exit |
 | `--tracks` | List the URL's audio and subtitle tracks and exit |
 | `--list-presets` | Show saved presets, server URL, and API key status |
