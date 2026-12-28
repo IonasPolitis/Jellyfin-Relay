@@ -43,6 +43,7 @@ import os
 import plistlib
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -65,7 +66,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.11"
+VERSION = "2.12"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -83,7 +84,7 @@ UPSTREAM_TIMEOUT = 60
 MIN_FREE_DISK_BYTES = 1_000_000_000
 FILE_BLOCK = 256 * 1024
 URL_RE = re.compile(
-    r"^(https?://.+?)/(?:Items|Videos)/([a-fA-F0-9-]{32,36})\b", re.IGNORECASE
+    r"^(https?://.+?)/(?:Items|Videos|Playlists)/([a-fA-F0-9-]{32,36})\b", re.IGNORECASE
 )
 ITEM_ID_RE = re.compile(
     r"^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$"
@@ -609,6 +610,30 @@ def sanitize_settings_for_mode(s: "StreamSettings", mode: str,
         s.audio_channels = remap.get(old, "2.0")
         notes.append(f"{label} HLS supports 2.0/5.1/5.2 — switched audio channels {old} → {s.audio_channels}")
     return notes
+
+
+def parse_timestamp(text: str) -> float:
+    raw = str(text or "").strip()
+    if not raw:
+        raise ValueError("enter a timestamp like 42, 12:30, or 1:05:10")
+    parts = raw.split(":")
+    if len(parts) > 3 or any(not p.strip() for p in parts):
+        raise ValueError("use SS, MM:SS, or HH:MM:SS")
+    try:
+        nums = [float(p.strip()) for p in parts]
+    except ValueError:
+        raise ValueError("use SS, MM:SS, or HH:MM:SS") from None
+    if any(n < 0 for n in nums):
+        raise ValueError("timestamp cannot be negative")
+    if len(nums) == 1:
+        return nums[0]
+    if len(nums) == 2:
+        if nums[1] >= 60:
+            raise ValueError("seconds must be < 60 in MM:SS")
+        return nums[0] * 60.0 + nums[1]
+    if nums[1] >= 60 or nums[2] >= 60:
+        raise ValueError("minutes and seconds must be < 60 in HH:MM:SS")
+    return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
 
 
 def parse_dynamic_range(text) -> str:
@@ -1144,6 +1169,23 @@ class ItemInfo:
     default_audio: Optional[int]
     video: Optional[VideoInfo] = None
     runtime_seconds: Optional[float] = None
+    item_type: str = ""
+    series_id: Optional[str] = None
+    series_name: Optional[str] = None
+    season_id: Optional[str] = None
+    season_num: Optional[int] = None
+    episode_num: Optional[int] = None
+    outro_start_seconds: Optional[float] = None
+    outro_source: str = ""
+
+
+class PlaylistItemDetected(Exception):
+    """Raised when fetch_item_info() encounters a Jellyfin Playlist container."""
+
+    def __init__(self, playlist_id: str, name: str):
+        super().__init__(f'"{name}" is a playlist')
+        self.playlist_id = playlist_id
+        self.name = name
 
 
 @dataclass
@@ -1156,10 +1198,16 @@ class SearchResult:
     season_num: Optional[int] = None
     episode_num: Optional[int] = None
     runtime_ticks: Optional[int] = None
+    series_id: Optional[str] = None
+    season_id: Optional[str] = None
 
     @property
     def is_series(self) -> bool:
         return self.item_type.lower() == "series"
+
+    @property
+    def is_playlist(self) -> bool:
+        return self.item_type.lower() == "playlist"
 
     def display_title(self) -> str:
         if self.item_type == "Episode":
@@ -1177,7 +1225,12 @@ class SearchResult:
     def picker_label(self, include_type: bool = True) -> str:
         title = self.display_title()
         dur = fmt_runtime_ticks(self.runtime_ticks)
-        suffix = "  →  seasons & episodes" if self.is_series else (f"  ·  {dur}" if dur else "")
+        if self.is_series:
+            suffix = "  →  seasons & episodes"
+        elif self.is_playlist:
+            suffix = "  →  playlist items"
+        else:
+            suffix = f"  ·  {dur}" if dur else ""
         if not include_type:
             return f"{title}{suffix}"
         badge = f"[{self.item_type}]"
@@ -1260,12 +1313,16 @@ def _result_from_raw(d: dict) -> Optional[SearchResult]:
     s_num = d.get("ParentIndexNumber") if isinstance(d.get("ParentIndexNumber"), int) else None
     e_num = d.get("IndexNumber") if isinstance(d.get("IndexNumber"), int) else None
     ticks = d.get("RunTimeTicks") if isinstance(d.get("RunTimeTicks"), (int, float)) else None
+    raw_sid = d.get("SeriesId")
+    series_id = str(raw_sid).replace("-", "").strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+    raw_seid = d.get("SeasonId")
+    season_id = str(raw_seid).replace("-", "").strip() if isinstance(raw_seid, str) and raw_seid.strip() else None
     return SearchResult(raw_id, name, item_type, year, series_name, s_num, e_num,
-                        int(ticks) if ticks else None)
+                        int(ticks) if ticks else None, series_id=series_id, season_id=season_id)
 
 
 def search_jellyfin(base_url: str, api_key: str, query: str, limit: int = 40) -> list[SearchResult]:
-    """Search Jellyfin for Movies, Series, Episodes, and Videos matching query."""
+    """Search Jellyfin for Movies, Series, Episodes, Playlists, and Videos matching query."""
     base = base_url.rstrip("/")
     term = query.strip()
     if not term:
@@ -1274,16 +1331,16 @@ def search_jellyfin(base_url: str, api_key: str, query: str, limit: int = 40) ->
     common = {
         "searchTerm": term,
         "recursive": "true",
-        "includeItemTypes": "Movie,Series,Episode,Video,MusicVideo",
+        "includeItemTypes": "Movie,Series,Episode,Playlist,Video,MusicVideo",
         "limit": str(limit),
         "enableUserData": "false",
-        "fields": "ProductionYear,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
+        "fields": "ProductionYear,SeriesName,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,RunTimeTicks",
     }
     attempts = []
     if user_id:
         attempts.append(("/Items", f"{base}/Items?{urllib.parse.urlencode({**common, 'userId': user_id})}"))
     attempts.append(("/Items", f"{base}/Items?{urllib.parse.urlencode(common)}"))
-    hints_q = {"searchTerm": term, "includeItemTypes": "Movie,Series,Episode,Video,MusicVideo",
+    hints_q = {"searchTerm": term, "includeItemTypes": "Movie,Series,Episode,Playlist,Video,MusicVideo",
                "limit": str(limit)}
     if user_id:
         hints_q["userId"] = user_id
@@ -1344,7 +1401,7 @@ def fetch_series_episodes(base_url: str, api_key: str, series_id: str,
     q: dict = {
         "isMissing": "false",
         "enableUserData": "false",
-        "fields": "SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
+        "fields": "SeriesName,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,RunTimeTicks",
     }
     if season_id:
         q["seasonId"] = season_id
@@ -1355,7 +1412,7 @@ def fetch_series_episodes(base_url: str, api_key: str, series_id: str,
         "includeItemTypes": "Episode",
         "recursive": "true",
         "enableUserData": "false",
-        "fields": "SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
+        "fields": "SeriesName,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,RunTimeTicks",
     }
     if user_id:
         fallback_q["userId"] = user_id
@@ -1367,22 +1424,120 @@ def fetch_series_episodes(base_url: str, api_key: str, series_id: str,
     for url in urls:
         try:
             data = _get_json(url, api_key)
-            items = [_result_from_raw(x) for x in (data.get("Items") or [])]
-            return [x for x in items if x is not None]
+            items = [x for x in (_result_from_raw(x) for x in (data.get("Items") or [])) if x is not None]
+            if season_id is None:
+                items.sort(key=lambda e: (
+                    e.season_num if e.season_num is not None else 9999,
+                    e.episode_num if e.episode_num is not None else 9999,
+                ))
+            return items
         except Exception as e:
             errors.append(_short_error(e))
     raise RuntimeError("; ".join(errors) or "couldn't load episodes")
 
 
-def fetch_item_info(base_url: str, item_id: str, api_key: str) -> ItemInfo:
+def fetch_playlist_items(base_url: str, api_key: str, playlist_id: str) -> list[SearchResult]:
+    base = base_url.rstrip("/")
+    user_id = resolve_user_id(base, api_key)
+    q: dict = {
+        "enableUserData": "false",
+        "fields": "ProductionYear,SeriesName,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,RunTimeTicks",
+    }
+    if user_id:
+        q["userId"] = user_id
+    urls = [
+        f"{base}/Playlists/{playlist_id}/Items?{urllib.parse.urlencode(q)}",
+        f"{base}/Items?{urllib.parse.urlencode({**q, 'parentId': playlist_id})}",
+    ]
+    skip_types = {"series", "season", "playlist", "folder", "boxset"}
+    errors = []
+    for url in urls:
+        try:
+            data = _get_json(url, api_key)
+            items = [_result_from_raw(x) for x in (data.get("Items") or [])]
+            return [x for x in items if x is not None and x.item_type.lower() not in skip_types]
+        except Exception as e:
+            errors.append(_short_error(e))
+    raise RuntimeError("; ".join(errors) or "couldn't load playlist items")
+
+
+_OUTRO_CHAPTER_RE = re.compile(r"\b(outro|end\s*credits|credits|ending|ed)\b", re.IGNORECASE)
+
+
+def resolve_outro_timestamp(
+    segments: Iterable[Mapping[str, Any]],
+    chapters: Iterable[Mapping[str, Any]],
+    runtime_seconds: Optional[float],
+) -> tuple[Optional[float], str]:
+    # Priority 1: Jellyfin 10.10+ MediaSegments Outro markers.
+    outro_candidates: list[float] = []
+    for seg in (segments or ()):
+        if not isinstance(seg, Mapping):
+            continue
+        if str(seg.get("Type") or "").strip().lower() != "outro":
+            continue
+        ticks = seg.get("StartTicks")
+        if isinstance(ticks, (int, float)) and ticks > 0:
+            secs = float(ticks) / 10_000_000.0
+            if runtime_seconds is None or secs < runtime_seconds:
+                outro_candidates.append(secs)
+    if outro_candidates:
+        return min(outro_candidates), "media_segment"
+
+    # Priority 2: Credits / Outro chapters in the second half of playback.
+    chap_candidates: list[float] = []
+    min_pos = (runtime_seconds * 0.5) if (runtime_seconds and runtime_seconds > 0) else 30.0
+    for ch in (chapters or ()):
+        if not isinstance(ch, Mapping):
+            continue
+        cname = str(ch.get("Name") or "").strip()
+        if not cname or not _OUTRO_CHAPTER_RE.search(cname):
+            continue
+        ticks = ch.get("StartPositionTicks")
+        if isinstance(ticks, (int, float)) and ticks > 0:
+            secs = float(ticks) / 10_000_000.0
+            if secs >= min_pos and (runtime_seconds is None or secs < runtime_seconds):
+                chap_candidates.append(secs)
+    if chap_candidates:
+        return max(chap_candidates), "chapter"
+
+    # Priority 3: Runtime fallback.
+    if runtime_seconds is not None:
+        if runtime_seconds >= 60.0:
+            return max(runtime_seconds * 0.90, runtime_seconds - 30.0), "runtime"
+        if runtime_seconds >= 10.0:
+            return max(runtime_seconds * 0.85, runtime_seconds - 5.0), "runtime"
+    return None, ""
+
+
+def fetch_media_segments(base_url: str, item_id: str, api_key: str) -> list[dict]:
+    base = base_url.rstrip("/")
+    url = f"{base}/MediaSegments/{item_id}?includeSegmentTypes=Outro"
+    try:
+        data = _get_json(url, api_key, timeout=3)
+        items = data.get("Items") if isinstance(data, dict) else []
+        return items if isinstance(items, list) else []
+    except Exception:
+        return []
+
+
+def fetch_item_info(base_url: str, item_id: str, api_key: str,
+                    fetch_segments: bool = True) -> ItemInfo:
     """Read title + audio/subtitle tracks. Tries several endpoints for API-key auth."""
     errors, item, sources = [], None, None
     try:
         data = _get_json(f"{base_url}/Items?ids={item_id}"
-                         "&fields=MediaSources,MediaStreams&enableUserData=false", api_key)
+                         "&fields=MediaSources,MediaStreams,Chapters&enableUserData=false", api_key)
         items = data.get("Items") or []
         if items:
             item, sources = items[0], items[0].get("MediaSources")
+            if (str(item.get("Type") or "").lower() == "playlist") and not sources:
+                raise PlaylistItemDetected(
+                    str(item.get("Id") or item_id).replace("-", "").strip(),
+                    str(item.get("Name") or "Playlist"),
+                )
+    except PlaylistItemDetected:
+        raise
     except Exception as e:
         errors.append(f"/Items: {_short_error(e)}")
     if not sources:
@@ -1395,7 +1550,14 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str) -> ItemInfo:
             user_id = resolve_user_id(base_url, api_key)
             if user_id:
                 item = _get_json(f"{base_url}/Users/{user_id}/Items/{item_id}", api_key)
+                if (str(item.get("Type") or "").lower() == "playlist") and not item.get("MediaSources"):
+                    raise PlaylistItemDetected(
+                        str(item.get("Id") or item_id).replace("-", "").strip(),
+                        str(item.get("Name") or "Playlist"),
+                    )
                 sources = item.get("MediaSources")
+        except PlaylistItemDetected:
+            raise
         except Exception as e:
             errors.append(f"/Users: {_short_error(e)}")
     if not sources:
@@ -1457,8 +1619,30 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str) -> ItemInfo:
                              audio[0].index if audio else None)
     name = _item_title(item) if item else (source.get("Name") or "Unknown title")
     media_source_id = str(source.get("Id") or item_id).replace("-", "")
-    return ItemInfo(name, media_source_id, audio, subtitles, default_audio,
-                    video=video_info, runtime_seconds=runtime_seconds)
+    item_type = str((item or {}).get("Type") or "")
+    raw_series_id = (item or {}).get("SeriesId")
+    series_id = str(raw_series_id).replace("-", "").strip() if isinstance(raw_series_id, str) and raw_series_id.strip() else None
+    raw_series_name = (item or {}).get("SeriesName")
+    series_name = raw_series_name.strip() if isinstance(raw_series_name, str) and raw_series_name.strip() else None
+    raw_season_id = (item or {}).get("SeasonId")
+    season_id = str(raw_season_id).replace("-", "").strip() if isinstance(raw_season_id, str) and raw_season_id.strip() else None
+    s_num = (item or {}).get("ParentIndexNumber") if isinstance((item or {}).get("ParentIndexNumber"), int) else None
+    e_num = (item or {}).get("IndexNumber") if isinstance((item or {}).get("IndexNumber"), int) else None
+    segments = (
+        fetch_media_segments(base_url, item_id, api_key)
+        if (fetch_segments and item_type.lower() != "movie")
+        else []
+    )
+    outro_secs, outro_src = resolve_outro_timestamp(
+        segments, (item or {}).get("Chapters") or [], runtime_seconds
+    )
+    return ItemInfo(
+        name, media_source_id, audio, subtitles, default_audio,
+        video=video_info, runtime_seconds=runtime_seconds,
+        item_type=item_type, series_id=series_id, series_name=series_name,
+        season_id=season_id, season_num=s_num, episode_num=e_num,
+        outro_start_seconds=outro_secs, outro_source=outro_src,
+    )
 
 
 _HDR_ENCODER_CACHE: dict[str, Optional[str]] = {}
@@ -1570,7 +1754,8 @@ class JellyfinSource:
     def __init__(self, base_url: str, item_id: str, settings: StreamSettings, api_key: str,
                  media_source_id: Optional[str] = None, title: Optional[str] = None,
                  default_audio: Optional[int] = None, info: Optional[ItemInfo] = None,
-                 mode: str = "url", cast_device: Optional["CastDevice"] = None):
+                 mode: str = "url", cast_device: Optional["CastDevice"] = None,
+                 start_position_secs: float = 0.0):
         self.base_url = base_url.rstrip("/")
         self.item_id = item_id
         self.info = info
@@ -1580,6 +1765,7 @@ class JellyfinSource:
         self.api_key = api_key
         self.mode = mode
         self.cast_device = cast_device
+        self.start_position_secs = max(0.0, float(start_position_secs or 0.0))
         self.title = (title or (info.name if info else "") or "").strip() or None
         self.default_audio = default_audio if default_audio is not None else (
             info.default_audio if info else None
@@ -1761,6 +1947,8 @@ class JellyfinSource:
             return self.raw_static_url()
         q = {"static": "false", **self._stream_params(for_hls=False),
              "playSessionId": self.mkv_session, "api_key": self.api_key}
+        if self.start_position_secs > 0:
+            q["StartTimeTicks"] = int(round(self.start_position_secs * 10_000_000))
         return f"{self.base_url}{self.prefix}stream.mkv?{urllib.parse.urlencode(q)}"
 
     def effective_audio_channels(self) -> int:
@@ -2094,10 +2282,14 @@ class DiskHlsBuffer:
     forward seeks, and releases Jellyfin transcodes once 100% cached.
     """
 
-    def __init__(self, src: JellyfinSource, cache_dir: Path, log):
+    def __init__(self, src: JellyfinSource, cache_dir: Path, log,
+                 start_position_secs: float = 0.0):
         self.src = src
         self.cache_dir = cache_dir
         self.log = log
+        self.start_position_secs = max(0.0, float(start_position_secs or 0.0))
+        self.start_idx = 0
+        self.has_served_segment = False
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
         self.segments: list[dict] = []
@@ -2282,6 +2474,20 @@ class DiskHlsBuffer:
         if not segments:
             raise RuntimeError("variant playlist contained no segments")
 
+        start_idx = 0
+        if self.start_position_secs > 0:
+            cum = 0.0
+            for idx_s, seg in enumerate(segments):
+                cum += seg["dur"]
+                start_idx = idx_s
+                if cum > self.start_position_secs:
+                    break
+            start_tag = f"#EXT-X-START:TIME-OFFSET={self.start_position_secs:.3f},PRECISE=YES"
+            if out_lines and out_lines[0].strip() == "#EXTM3U":
+                out_lines.insert(1, start_tag)
+            else:
+                out_lines.insert(0, start_tag)
+
         index_bytes = strip_api_key("\n".join(out_lines) + "\n").encode("utf-8")
         total_secs = sum(s["dur"] for s in segments)
         with self.cond:
@@ -2289,6 +2495,9 @@ class DiskHlsBuffer:
             self.index_bytes = index_bytes
             self.init = init_entry
             self.segments = segments
+            self.start_idx = start_idx
+            self.cursor = start_idx
+            self.playback_idx = start_idx
             self.total_secs = total_secs
             self.ready = True
             self.state = "Buffering"
@@ -2472,13 +2681,14 @@ class DiskHlsBuffer:
                         return False, 0.0
                     self.cond.wait(min(0.25, rem))
                     continue
-                eff_target = min(float(target_secs), self.total_secs) if self.total_secs > 0 else float(target_secs)
+                rem_secs = sum(s["dur"] for s in self.segments[self.start_idx:])
+                eff_target = min(float(target_secs), rem_secs) if rem_secs > 0 else float(target_secs)
                 cap_s = self.src.s.buffer_ahead_mins * 60
                 if cap_s > 0:
                     eff_target = min(eff_target, float(cap_s))
                 init_ok = self.init is None or self.init["state"] == 1
                 contiguous = 0.0
-                for seg in self.segments:
+                for seg in self.segments[self.start_idx:]:
                     if seg["state"] != 1:
                         break
                     contiguous += seg["dur"]
@@ -2528,6 +2738,7 @@ class DiskHlsBuffer:
                 raise KeyError(name)
             seg = self.segments[idx]
             self.playback_idx = idx
+            self.has_served_segment = True
             if seg["state"] == 1:
                 self.hits += 1
                 self.cond.notify_all()
@@ -2583,6 +2794,13 @@ class DiskHlsBuffer:
             download_bps=dl_bps, hits=hits, misses=misses, eta_secs=eta,
         )
 
+    def playback_position_secs(self) -> Optional[float]:
+        with self.lock:
+            if not (self.ready and self.has_served_segment and self.segments):
+                return None
+            idx = max(0, min(self.playback_idx, len(self.segments)))
+            return sum(s["dur"] for s in self.segments[:idx])
+
     def stop(self) -> None:
         self.stop_event.set()
         with self.cond:
@@ -2598,10 +2816,14 @@ class DiskFileBuffer:
     focus_block (wrapping to 0 after EOF), and refcounted positional I/O.
     """
 
-    def __init__(self, src: JellyfinSource, cache_dir: Path, log):
+    def __init__(self, src: JellyfinSource, cache_dir: Path, log,
+                 start_position_secs: float = 0.0):
         self.src = src
         self.cache_dir = cache_dir
         self.log = log
+        self.start_position_secs = max(0.0, float(start_position_secs or 0.0))
+        self.start_idx = 0
+        self.has_served_segment = False
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
         self.ready_event = threading.Event()
@@ -2982,6 +3204,19 @@ class DiskFileBuffer:
             disk_bytes=buf_b, download_bps=dl_bps, hits=hits, misses=misses,
             eta_secs=eta,
         )
+
+    def playback_position_secs(self) -> Optional[float]:
+        with self.lock:
+            if (not self.supported or (self.hits + self.misses) == 0
+                    or self.total_size <= 0):
+                return None
+            focus_bytes = self.focus_block * FILE_BLOCK
+            total = self.total_size
+        rt = (self.src.info.runtime_seconds
+              if (self.src.info and self.src.info.runtime_seconds) else None)
+        if not rt or rt <= 0:
+            return None
+        return rt * min(1.0, max(0.0, focus_bytes / total))
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -3491,6 +3726,97 @@ class LocalHdrTranscoder:
 # ==========================================================================
 # HTTP relay & live bitrate tracking
 # ==========================================================================
+class PlayerControlState:
+    """Thread-safe metadata, browser telemetry & queue-navigation bridge for /player."""
+
+    def __init__(self, title: str, src_url: str, start_pos: float = 0.0,
+                 duration: Optional[float] = None, queue_meta: Optional[dict] = None):
+        qm = queue_meta if isinstance(queue_meta, dict) else None
+        self._lock = threading.Lock()
+        self.stream_id = uuid.uuid4().hex[:12]
+        self.title = title or "Jellyfin Stream"
+        self.src_url = src_url
+        self.start_pos = max(0.0, float(start_pos or 0.0))
+        self.duration = float(duration) if (duration is not None and duration > 0) else None
+        self.is_queue = bool(qm)
+        self.queue_kind = str(qm.get("kind") or "") if qm else ""
+        self.prev_title = (str(qm["prev_title"]) if (qm and qm.get("prev_title")) else None)
+        self.next_title = (str(qm["next_title"]) if (qm and qm.get("next_title")) else None)
+        outro = qm.get("outro_secs") if qm else None
+        self.outro_secs = (
+            float(outro) if (qm and self.next_title and isinstance(outro, (int, float)) and outro > 0)
+            else None
+        )
+        self.outro_source = str(qm.get("outro_source") or "") if (qm and self.outro_secs is not None) else ""
+        self._t: Optional[float] = None
+        self._dur: Optional[float] = None
+        self._paused: bool = True
+        self._updated_at: float = 0.0
+        self._pending_nav: collections.deque[str] = collections.deque()
+
+    def record_state(self, t: float, dur: Optional[float], paused: bool,
+                     stream_id: str = "") -> bool:
+        with self._lock:
+            if stream_id and stream_id != self.stream_id:
+                return False
+            if not (isinstance(t, (int, float)) and t >= 0):
+                return False
+            self._t = float(t)
+            if isinstance(dur, (int, float)) and dur > 0:
+                self._dur = float(dur)
+            self._paused = bool(paused)
+            self._updated_at = time.monotonic()
+            return True
+
+    def browser_position(self) -> Optional[float]:
+        with self._lock:
+            if self._t is None or self._updated_at <= 0:
+                return None
+            age = time.monotonic() - self._updated_at
+            if not self._paused and age > 15.0:
+                return None
+            pos = self._t + (0.0 if self._paused else max(0.0, age))
+            cap = self._dur or self.duration
+            if cap is not None and cap > 0:
+                pos = min(pos, cap)
+            return max(0.0, pos)
+
+    def request_nav(self, action: str) -> bool:
+        act = str(action or "").strip().lower()
+        with self._lock:
+            if not self.is_queue:
+                return False
+            if act == "next" and self.next_title:
+                self._pending_nav.append("next")
+                return True
+            if act == "prev" and self.prev_title:
+                self._pending_nav.append("prev")
+                return True
+            return False
+
+    def pop_nav(self) -> Optional[str]:
+        with self._lock:
+            if self._pending_nav:
+                return self._pending_nav.popleft()
+            return None
+
+    def meta_dict(self) -> dict:
+        with self._lock:
+            return {
+                "stream_id": self.stream_id,
+                "title": self.title,
+                "src": self.src_url,
+                "start_pos": round(self.start_pos, 3),
+                "duration": self.duration,
+                "is_queue": self.is_queue,
+                "queue_kind": self.queue_kind,
+                "prev_title": self.prev_title,
+                "next_title": self.next_title,
+                "outro_secs": self.outro_secs,
+                "outro_source": self.outro_source,
+            }
+
+
 PLAYER_HTML = """<!doctype html>
 <html>
 <head>
@@ -3504,8 +3830,22 @@ PLAYER_HTML = """<!doctype html>
   video{width:100%;height:100%;max-height:100vh;background:#000}
   #ap{position:fixed;top:16px;right:16px;display:none;padding:10px 16px;border:0;border-radius:10px;
       font:600 16px -apple-system,Helvetica,sans-serif;color:#fff;background:rgba(255,255,255,.2);cursor:pointer}
+  #qnav{position:fixed;top:16px;left:16px;display:none;gap:8px;z-index:10}
+  #qnav button{padding:8px 12px;border:1px solid rgba(255,255,255,.22);border-radius:9px;
+      font:600 13px -apple-system,Helvetica,sans-serif;color:#fff;background:rgba(20,20,24,.72);cursor:pointer}
+  #qnav button:hover{background:rgba(50,50,60,.88)}
+  #next-popup{position:fixed;right:20px;bottom:76px;display:none;max-width:340px;padding:14px 16px;
+      border-radius:12px;background:rgba(20,20,26,.92);border:1px solid rgba(255,255,255,.2);
+      font:-apple-system,Helvetica,sans-serif;color:#fff;z-index:15;box-shadow:0 8px 28px rgba(0,0,0,.55)}
+  #next-label{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:rgba(255,255,255,.65)}
+  #next-title{font-size:15px;font-weight:700;margin:4px 0 12px 0;line-height:1.3}
+  #next-actions{display:flex;gap:8px}
+  #next-play{padding:7px 14px;border:0;border-radius:8px;font:600 13px -apple-system,Helvetica,sans-serif;
+      color:#000;background:#fff;cursor:pointer}
+  #next-dismiss{padding:7px 12px;border:1px solid rgba(255,255,255,.25);border-radius:8px;
+      font:600 13px -apple-system,Helvetica,sans-serif;color:#fff;background:transparent;cursor:pointer}
   #err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:24px;
-       background:rgba(0,0,0,.82);font:-apple-system,Helvetica,sans-serif;color:#fff}
+       background:rgba(0,0,0,.82);font:-apple-system,Helvetica,sans-serif;color:#fff;z-index:20}
   #err-box{max-width:520px;padding:22px 26px;border-radius:14px;background:rgba(28,28,32,.95);
            border:1px solid rgba(255,255,255,.16);line-height:1.5}
   #err-title{font-size:18px;font-weight:700;margin-bottom:8px}
@@ -3518,6 +3858,18 @@ PLAYER_HTML = """<!doctype html>
 <body>
 <video id="v" controls autoplay playsinline x-webkit-airplay="allow"
        title="__TITLE_HTML__" aria-label="__TITLE_HTML__"></video>
+<div id="qnav">
+  <button id="prev-btn" type="button">‹ Prev</button>
+  <button id="next-btn" type="button">Next ›</button>
+</div>
+<div id="next-popup">
+  <div id="next-label">Next Episode</div>
+  <div id="next-title"></div>
+  <div id="next-actions">
+    <button id="next-play" type="button">Play Next</button>
+    <button id="next-dismiss" type="button">Dismiss</button>
+  </div>
+</div>
 <button id="ap">AirPlay to TV</button>
 <div id="err">
   <div id="err-box">
@@ -3529,10 +3881,23 @@ PLAYER_HTML = """<!doctype html>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
 <script>
   const TITLE = __TITLE_JS__;
+  const INITIAL_META = __META_JS__;
+  let curMeta = INITIAL_META || {stream_id: '', title: TITLE, src: '__SRC__', start_pos: 0, is_queue: false};
+  let hls = null;
+  let pendingSeek = (curMeta.start_pos > 0) ? curMeta.start_pos : 0;
+  let dismissedFor = '';
   const v = document.getElementById('v');
-  const src = '__SRC__';
+  const qnav = document.getElementById('qnav');
+  const prevBtn = document.getElementById('prev-btn');
+  const nextBtn = document.getElementById('next-btn');
+  const nextPopup = document.getElementById('next-popup');
+  const nextLabel = document.getElementById('next-label');
+  const nextTitle = document.getElementById('next-title');
+  const nextPlay = document.getElementById('next-play');
+  const nextDismiss = document.getElementById('next-dismiss');
   const vlcUrl = window.location.origin;
   document.getElementById('vlc-url').textContent = vlcUrl;
+
   function showDecodeError() {
     document.getElementById('err').style.display = 'flex';
   }
@@ -3544,28 +3909,142 @@ PLAYER_HTML = """<!doctype html>
       }).catch(() => {});
     }
   };
+
   function applyMediaMetadata() {
-    document.title = TITLE;
+    const t = curMeta.title || TITLE;
+    document.title = t;
+    v.setAttribute('title', t);
+    v.setAttribute('aria-label', t);
     if ('mediaSession' in navigator && window.MediaMetadata) {
       try {
-        navigator.mediaSession.metadata = new MediaMetadata({ title: TITLE });
+        navigator.mediaSession.metadata = new MediaMetadata({ title: t });
       } catch (_) {}
     }
   }
-  applyMediaMetadata();
-  v.addEventListener('loadedmetadata', applyMediaMetadata);
-  v.addEventListener('play', applyMediaMetadata);
-  v.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', applyMediaMetadata);
-  if (v.canPlayType('application/vnd.apple.mpegurl')) {
-    v.src = src;                       // Safari / AirPlay / many TV browsers
-  } else if (window.Hls && Hls.isSupported()) {
-    const hls = new Hls();
-    hls.on(Hls.Events.ERROR, (_, data) => { if (data && data.fatal) showDecodeError(); });
-    hls.loadSource(src);
-    hls.attachMedia(v);
-  } else {
-    v.src = src;
+
+  function updateQueueUI() {
+    if (curMeta.is_queue && (curMeta.prev_title || curMeta.next_title)) {
+      qnav.style.display = 'flex';
+      prevBtn.style.display = curMeta.prev_title ? 'inline-block' : 'none';
+      prevBtn.textContent = '‹ Prev';
+      if (curMeta.prev_title) prevBtn.title = curMeta.prev_title;
+      nextBtn.style.display = curMeta.next_title ? 'inline-block' : 'none';
+      nextBtn.textContent = 'Next ›';
+      if (curMeta.next_title) nextBtn.title = curMeta.next_title;
+    } else {
+      qnav.style.display = 'none';
+    }
+    if (!curMeta.is_queue || !curMeta.next_title) {
+      nextPopup.style.display = 'none';
+    } else {
+      nextLabel.textContent = (curMeta.queue_kind === 'playlist') ? 'Up Next in Playlist' : 'Next Episode';
+      nextTitle.textContent = curMeta.next_title;
+    }
   }
+
+  function checkOutroPopup() {
+    if (!curMeta.is_queue || !curMeta.next_title || curMeta.outro_secs == null) return;
+    if (dismissedFor === curMeta.stream_id) return;
+    if (v.currentTime >= curMeta.outro_secs) {
+      nextPopup.style.display = 'block';
+    }
+  }
+
+  function sendNav(action) {
+    if (action === 'next') {
+      nextPlay.textContent = 'Loading…';
+      nextBtn.textContent = 'Loading…';
+    } else {
+      prevBtn.textContent = 'Loading…';
+    }
+    fetch('/_player/nav', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action}),
+    }).catch(() => {});
+  }
+  prevBtn.onclick = () => sendNav('prev');
+  nextBtn.onclick = () => sendNav('next');
+  nextPlay.onclick = () => sendNav('next');
+  nextDismiss.onclick = () => {
+    dismissedFor = curMeta.stream_id;
+    nextPopup.style.display = 'none';
+  };
+
+  function postState() {
+    if (!Number.isFinite(v.currentTime) || v.currentTime < 0) return;
+    const dur = (Number.isFinite(v.duration) && v.duration > 0) ? v.duration : null;
+    fetch('/_player/state', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        t: v.currentTime,
+        dur,
+        paused: !!v.paused,
+        stream_id: curMeta.stream_id || '',
+      }),
+    }).catch(() => {});
+  }
+
+  function loadStream(srcUrl, startPos) {
+    document.getElementById('err').style.display = 'none';
+    pendingSeek = (startPos && startPos > 0) ? startPos : 0;
+    if (hls) {
+      try { hls.destroy(); } catch (_) {}
+      hls = null;
+    }
+    if (v.canPlayType('application/vnd.apple.mpegurl')) {
+      v.src = srcUrl;                    // Safari / AirPlay / many TV browsers
+      v.load();
+    } else if (window.Hls && Hls.isSupported()) {
+      hls = new Hls({startPosition: pendingSeek > 0 ? pendingSeek : -1});
+      hls.on(Hls.Events.ERROR, (_, data) => { if (data && data.fatal) showDecodeError(); });
+      hls.loadSource(srcUrl);
+      hls.attachMedia(v);
+      pendingSeek = 0;
+    } else {
+      v.src = srcUrl;
+    }
+    v.play().catch(() => {});
+  }
+
+  v.addEventListener('loadedmetadata', () => {
+    applyMediaMetadata();
+    if (pendingSeek > 0) {
+      const target = pendingSeek;
+      pendingSeek = 0;
+      try { v.currentTime = target; } catch (_) {}
+    }
+  });
+  v.addEventListener('play', () => { applyMediaMetadata(); postState(); });
+  v.addEventListener('pause', postState);
+  v.addEventListener('seeked', postState);
+  v.addEventListener('timeupdate', checkOutroPopup);
+  v.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', applyMediaMetadata);
+
+  applyMediaMetadata();
+  updateQueueUI();
+  loadStream(curMeta.src || '__SRC__', curMeta.start_pos || 0);
+
+  setInterval(() => { if (!v.paused) postState(); }, 2000);
+  setInterval(() => {
+    fetch('/_player/meta', {cache: 'no-store'})
+      .then(r => r.ok ? r.json() : null)
+      .then(m => {
+        if (!m || !m.stream_id) return;
+        if (m.stream_id !== curMeta.stream_id) {
+          curMeta = m;
+          dismissedFor = '';
+          nextPlay.textContent = 'Play Next';
+          nextPopup.style.display = 'none';
+          applyMediaMetadata();
+          updateQueueUI();
+          loadStream(m.src, m.start_pos || 0);
+        }
+      })
+      .catch(() => {});
+  }, 2000);
+
   if (window.WebKitPlaybackTargetAvailabilityEvent) {
     const b = document.getElementById('ap');
     v.addEventListener('webkitplaybacktargetavailabilitychanged', e => {
@@ -3579,13 +4058,33 @@ PLAYER_HTML = """<!doctype html>
 """
 
 
-def render_player_html(src: JellyfinSource) -> bytes:
+def render_player_html(src: JellyfinSource,
+                       player_ctrl: Optional[PlayerControlState] = None) -> bytes:
     display_title = src.title or "Jellyfin Stream"
     title_html = html_lib.escape(display_title, quote=True)
     title_js = json.dumps(display_title, ensure_ascii=False).replace("</", "<\\/")
+    meta_obj = (
+        player_ctrl.meta_dict()
+        if player_ctrl is not None
+        else {
+            "stream_id": "",
+            "title": display_title,
+            "src": f"{src.prefix}master.m3u8",
+            "start_pos": round(src.start_position_secs, 3),
+            "duration": src.info.runtime_seconds if src.info else None,
+            "is_queue": False,
+            "queue_kind": "",
+            "prev_title": None,
+            "next_title": None,
+            "outro_secs": None,
+            "outro_source": "",
+        }
+    )
+    meta_js = json.dumps(meta_obj, ensure_ascii=False).replace("</", "<\\/")
     page = (PLAYER_HTML
             .replace("__TITLE_HTML__", title_html)
             .replace("__TITLE_JS__", title_js)
+            .replace("__META_JS__", meta_js)
             .replace("__SRC__", f"{src.prefix}master.m3u8"))
     return page.encode("utf-8")
 
@@ -3641,8 +4140,9 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                  local_hdr: Optional[LocalHdrTranscoder] = None,
                  hls_buffer: Optional[DiskHlsBuffer] = None,
                  file_buffer: Optional[DiskFileBuffer] = None,
-                 raw_token: Optional[str] = None):
-    html = render_player_html(src)
+                 raw_token: Optional[str] = None,
+                 player_ctrl: Optional[PlayerControlState] = None):
+    html = render_player_html(src, player_ctrl)
     master_path = f"{src.prefix}master.m3u8"
     subtitles_vtt_path = f"{src.prefix}subtitles.vtt"
     media_mkv_path = f"/media/{safe_media_filename(src.title, '.mkv')}"
@@ -3651,7 +4151,7 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
     buffered = src.s.buffer_mode == "disk"
     cors_headers = (
         ("Access-Control-Allow-Origin", "*"),
-        ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"),
+        ("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS"),
         ("Access-Control-Allow-Headers",
          "Range, Content-Type, Origin, Accept, If-None-Match, If-Modified-Since"),
         ("Access-Control-Expose-Headers",
@@ -3667,7 +4167,8 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
         def log_message(self, fmt, *args):
-            if urllib.parse.urlsplit(self.path).path == "/_internal/raw":
+            p = urllib.parse.urlsplit(self.path).path
+            if p in ("/_internal/raw", "/_player/state", "/_player/meta"):
                 return
             log(f"{self.client_address[0]:<15} {fmt % args}")
 
@@ -4050,6 +4551,12 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                 return self._status(302, master_path)
             if path == "/favicon.ico":
                 return self._status(204)
+            if path == "/_player/meta":
+                if player_ctrl is None:
+                    return self._status(404)
+                body_bytes = json.dumps(player_ctrl.meta_dict(), ensure_ascii=False).encode("utf-8")
+                return self._send_bytes(200, "application/json", body_bytes, body,
+                                        {"Cache-Control": "no-cache"})
             if path == master_path:
                 if local_hdr is not None:
                     try:
@@ -4100,6 +4607,48 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                 self._route(False)
             finally:
                 stats.end()
+
+        def _read_json_body(self, max_bytes: int = 2048) -> Optional[dict]:
+            raw_len = self.headers.get("Content-Length")
+            try:
+                length = int(raw_len) if raw_len is not None else 0
+            except ValueError:
+                return None
+            if length < 0 or length > max_bytes:
+                return None
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return None
+            return data if isinstance(data, dict) else None
+
+        def do_POST(self):
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/_player/state":
+                if player_ctrl is None:
+                    return self._status(404)
+                data = self._read_json_body()
+                if data is None:
+                    return self._status(400)
+                t_val = data.get("t")
+                dur_val = data.get("dur")
+                paused = bool(data.get("paused", False))
+                sid = str(data.get("stream_id") or "")
+                if not isinstance(t_val, (int, float)) or t_val < 0:
+                    return self._status(400)
+                dur = float(dur_val) if isinstance(dur_val, (int, float)) and dur_val > 0 else None
+                player_ctrl.record_state(float(t_val), dur, paused, stream_id=sid)
+                return self._status(204)
+            if path == "/_player/nav":
+                if player_ctrl is None:
+                    return self._status(404)
+                data = self._read_json_body()
+                if data is None:
+                    return self._status(400)
+                ok = player_ctrl.request_nav(str(data.get("action") or ""))
+                return self._status(202 if ok else 400)
+            return self._status(404)
 
         def do_GET(self):
             if urllib.parse.urlsplit(self.path).path == "/_internal/raw":
@@ -4788,11 +5337,12 @@ class CastSession:
                        subtitle_label: Optional[str] = None,
                        subtitle_lang: Optional[str] = None,
                        hls_buffer: Optional[DiskHlsBuffer] = None,
-                       prebuffer_secs: int = 0) -> None:
+                       prebuffer_secs: int = 0,
+                       start_position_secs: float = 0.0) -> None:
         t = threading.Thread(
             target=self._connect_and_load,
             args=(stream_url, title, use_fmp4, subtitle_vtt_url, subtitle_label,
-                  subtitle_lang, hls_buffer, prebuffer_secs),
+                  subtitle_lang, hls_buffer, prebuffer_secs, max(0.0, float(start_position_secs or 0.0))),
             name="cast-session",
             daemon=True,
         )
@@ -4804,7 +5354,8 @@ class CastSession:
                           subtitle_label: Optional[str],
                           subtitle_lang: Optional[str],
                           hls_buffer: Optional[DiskHlsBuffer],
-                          prebuffer_secs: int) -> None:
+                          prebuffer_secs: int,
+                          start_position_secs: float = 0.0) -> None:
         if hls_buffer is not None and prebuffer_secs > 0:
             with self._cond:
                 self.state = f"Pre-buffering 0s / {prebuffer_secs}s"
@@ -4840,7 +5391,7 @@ class CastSession:
             ctx.verify_mode = ssl.CERT_NONE
             raw_sock = socket.create_connection((self.device.host, self.device.port), timeout=6.0)
             tls_sock = ctx.wrap_socket(raw_sock, server_hostname=self.device.host)
-            tls_sock.settimeout(1.0)
+            tls_sock.settimeout(0.25)
             if self._stop_event.is_set():
                 with contextlib.suppress(OSError):
                     tls_sock.close()
@@ -4917,7 +5468,7 @@ class CastSession:
             "type": "LOAD",
             "requestId": self._next_req_id(),
             "autoplay": True,
-            "currentTime": 0,
+            "currentTime": round(start_position_secs, 2) if start_position_secs > 0 else 0,
             "media": media,
         }
         if subtitle_vtt_url:
@@ -4963,8 +5514,21 @@ class CastSession:
             if self._stop_event.is_set():
                 return None
             try:
-                chunk = sock.recv(size - len(buf))
-            except socket.timeout:
+                with self._send_lock:
+                    has_pending = sock.pending() > 0
+            except (OSError, ValueError):
+                return None
+            if not has_pending:
+                try:
+                    ready, _, _ = select.select([sock], [], [], 0.05)
+                except (OSError, ValueError):
+                    return None
+                if not ready:
+                    continue
+            try:
+                with self._send_lock:
+                    chunk = sock.recv(size - len(buf))
+            except (socket.timeout, ssl.SSLWantReadError):
                 continue
             except OSError:
                 return None
@@ -5234,11 +5798,14 @@ class CastSession:
             self.connected = False
             self._sock = None
             self._cond.notify_all()
-        if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.close()
+        me = threading.current_thread()
         for t in self._threads:
-            t.join(timeout=1.5)
+            if t is not me:
+                t.join(timeout=1.5)
+        if sock is not None:
+            with self._send_lock:
+                with contextlib.suppress(OSError):
+                    sock.close()
 
 
 # ==========================================================================
@@ -5852,10 +6419,16 @@ class AirPlaySession:
 
     def start_playback(self, stream_url: str, title: str,
                        hls_buffer: Optional[DiskHlsBuffer] = None,
-                       prebuffer_secs: int = 0) -> None:
+                       prebuffer_secs: int = 0,
+                       start_position_secs: float = 0.0,
+                       duration_secs: Optional[float] = None) -> None:
+        if duration_secs is not None and duration_secs > 0:
+            with self._lock:
+                self.duration = float(duration_secs)
         t = threading.Thread(
             target=self._run,
-            args=(stream_url, title, hls_buffer, prebuffer_secs),
+            args=(stream_url, title, hls_buffer, prebuffer_secs,
+                  max(0.0, float(start_position_secs or 0.0))),
             name="airplay-session",
             daemon=True,
         )
@@ -5863,7 +6436,8 @@ class AirPlaySession:
         t.start()
 
     def _run(self, stream_url: str, title: str,
-             hls_buffer: Optional[DiskHlsBuffer], prebuffer_secs: int) -> None:
+             hls_buffer: Optional[DiskHlsBuffer], prebuffer_secs: int,
+             start_position_secs: float = 0.0) -> None:
         if hls_buffer is not None and prebuffer_secs > 0:
             with self._lock:
                 self.state = f"Pre-buffering 0s / {prebuffer_secs}s"
@@ -5892,9 +6466,9 @@ class AirPlaySession:
                 self.state = "Connecting"
 
         if self.use_pyatv:
-            self._run_pyatv(stream_url)
+            self._run_pyatv(stream_url, start_position_secs=start_position_secs)
         else:
-            self._run_airplay1(stream_url)
+            self._run_airplay1(stream_url, start_position_secs=start_position_secs)
 
     def _ap1_request(self, method: str, path: str, body: bytes = b"",
                      ctype: str = "", timeout: float = 5.0) -> tuple[int, bytes]:
@@ -5913,8 +6487,14 @@ class AirPlaySession:
         finally:
             conn.close()
 
-    def _run_airplay1(self, stream_url: str) -> None:
-        payload = f"Content-Location: {stream_url}\nStart-Position: 0.000000\n".encode("utf-8")
+    def _run_airplay1(self, stream_url: str, start_position_secs: float = 0.0) -> None:
+        with self._lock:
+            dur = self.duration
+        if start_position_secs > 0 and dur and dur > 0:
+            ratio = min(0.999, start_position_secs / dur)
+        else:
+            ratio = 0.0
+        payload = f"Content-Location: {stream_url}\nStart-Position: {ratio:.6f}\n".encode("utf-8")
         try:
             status, _ = self._ap1_request("POST", "/play", payload, "text/parameters", timeout=6.0)
         except Exception as e:
@@ -5944,10 +6524,14 @@ class AirPlaySession:
             self.log(f"WARNING {msg}")
             return
 
+        if start_position_secs > 0:
+            with contextlib.suppress(Exception):
+                self._ap1_request("POST", f"/scrub?position={start_position_secs:.6f}", timeout=4.0)
+
         with self._lock:
             self.connected = True
             self.state = "PLAYING"
-            self.current_time = 0.0
+            self.current_time = start_position_secs if start_position_secs > 0 else 0.0
             self.playback_rate = 1.0
             self._pos_updated_at = time.monotonic()
         self.log(f"AirPlay 1 playing on {self.device.name}")
@@ -5977,7 +6561,7 @@ class AirPlaySession:
                             elif info.get("readyToPlay", True):
                                 self.state = "PLAYING"
 
-    def _run_pyatv(self, stream_url: str) -> None:
+    def _run_pyatv(self, stream_url: str, start_position_secs: float = 0.0) -> None:
         access_info: dict[str, Any] = classify_airplay_access({}, self.device.model)
         auth_mode = ""
 
@@ -6001,7 +6585,12 @@ class AirPlaySession:
                 with self._lock:
                     self.connected = False
                     self.state = "Authenticating"
-                play_task = asyncio.create_task(atv.stream.play_url(stream_url))
+                if start_position_secs > 0:
+                    play_task = asyncio.create_task(
+                        atv.stream.play_url(stream_url, position=int(round(start_position_secs)))
+                    )
+                else:
+                    play_task = asyncio.create_task(atv.stream.play_url(stream_url))
                 # Give immediate auth/RTSP rejections a short window before reporting PLAYING.
                 deadline = time.monotonic() + 0.6
                 while not play_task.done() and not self._stop_event.is_set() and time.monotonic() < deadline:
@@ -6017,7 +6606,7 @@ class AirPlaySession:
                     with self._lock:
                         self.connected = True
                         self.state = "PLAYING"
-                        self.current_time = 0.0
+                        self.current_time = start_position_secs if start_position_secs > 0 else 0.0
                         self.playback_rate = 1.0
                         self._pos_updated_at = time.monotonic()
                     self.log(f"AirPlay 2 (pyatv, {auth_mode}) playing on {self.device.name}")
@@ -6235,8 +6824,13 @@ class RelayServer:
                  cast_device: Optional[CastDevice] = None,
                  airplay_device: Optional[AirPlayDevice] = None,
                  airplay_credential: str = "",
-                 airplay_credentials: Optional[Mapping[str, str]] = None):
+                 airplay_credentials: Optional[Mapping[str, str]] = None,
+                 start_position_secs: float = 0.0,
+                 queue_meta: Optional[dict] = None):
         self.mode, self.src, self.log = mode, src, log
+        self.start_position_secs = max(0.0, float(start_position_secs or 0.0))
+        self.src.start_position_secs = self.start_position_secs
+        self.queue_meta: Optional[dict] = dict(queue_meta) if isinstance(queue_meta, dict) else None
         self.cast_device: Optional[CastDevice] = cast_device
         self.cast_session: Optional[CastSession] = None
         self.airplay_device: Optional[AirPlayDevice] = airplay_device
@@ -6245,6 +6839,13 @@ class RelayServer:
             dict(airplay_credentials) if airplay_credentials else {}
         )
         self.airplay_session: Optional[AirPlaySession] = None
+        self.player_ctrl = PlayerControlState(
+            title=src.title or "Jellyfin Stream",
+            src_url=f"{src.prefix}master.m3u8",
+            start_pos=self.start_position_secs,
+            duration=src.info.runtime_seconds if src.info else None,
+            queue_meta=self.queue_meta,
+        )
         self.lan_ip = get_lan_ip()
         if mode == "airplay" and not self.lan_ip and not (airplay_device and airplay_device.is_loopback()):
             raise RuntimeError("Couldn't detect this Mac's Wi-Fi IP. AirPlay needs it (the TV "
@@ -6271,7 +6872,10 @@ class RelayServer:
                     self.local_hdr = LocalHdrTranscoder(src, log, cache_dir=self.session_dir,
                                                         loopback_url=loop_url)
                 else:
-                    self.hls_buffer = DiskHlsBuffer(src, self.session_dir / "hls", log)
+                    self.hls_buffer = DiskHlsBuffer(
+                        src, self.session_dir / "hls", log,
+                        start_position_secs=self.start_position_secs,
+                    )
                     if src.is_static_direct():
                         self.file_buffer = DiskFileBuffer(src, self.session_dir / "file", log)
                     self._eager_hls = not (src.is_static_direct() and mode == "url")
@@ -6280,7 +6884,8 @@ class RelayServer:
             self.httpd = _RelayHTTPServer(
                 ("0.0.0.0", src.s.port),
                 make_handler(src, log, self.stats, self.local_hdr,
-                             self.hls_buffer, self.file_buffer, self.raw_token),
+                             self.hls_buffer, self.file_buffer, self.raw_token,
+                             player_ctrl=self.player_ctrl),
                 log,
             )
         except Exception:
@@ -6334,12 +6939,15 @@ class RelayServer:
         vtt_url = f"{self.cast_base_for(device)}{self.src.prefix}subtitles.vtt"
         return (vtt_url, sub.label, sub.language or "en")
 
-    def start_cast(self, device: CastDevice) -> None:
+    def start_cast(self, device: CastDevice,
+                   start_position_secs: Optional[float] = None) -> None:
         self.stop_cast()
         self.cast_device = device
         if self.hls_buffer is not None:
             self.hls_buffer.start()
         sub_url, sub_label, sub_lang = self.cast_subtitle_info(device)
+        start_pos = (self.start_position_secs if start_position_secs is None
+                     else max(0.0, float(start_position_secs)))
         session = CastSession(device, self.log)
         self.cast_session = session
         session.start_playback(
@@ -6351,6 +6959,7 @@ class RelayServer:
             subtitle_lang=sub_lang,
             hls_buffer=self.hls_buffer,
             prebuffer_secs=self.src.s.cast_prebuffer_secs,
+            start_position_secs=start_pos,
         )
 
     def stop_cast(self) -> None:
@@ -6370,7 +6979,8 @@ class RelayServer:
         return f"{self.airplay_base_for(device)}{self.src.prefix}master.m3u8"
 
     def start_airplay(self, device: AirPlayDevice, credential: str = "",
-                      credentials_by_key: Optional[Mapping[str, str]] = None) -> None:
+                      credentials_by_key: Optional[Mapping[str, str]] = None,
+                      start_position_secs: Optional[float] = None) -> None:
         self.stop_airplay()
         self.airplay_device = device
         self.airplay_credential = credential
@@ -6378,6 +6988,8 @@ class RelayServer:
             self.airplay_credentials = dict(credentials_by_key)
         if self.hls_buffer is not None:
             self.hls_buffer.start()
+        start_pos = (self.start_position_secs if start_position_secs is None
+                     else max(0.0, float(start_position_secs)))
         session = AirPlaySession(
             device,
             self.log,
@@ -6390,6 +7002,8 @@ class RelayServer:
             title=self.src.title or "Jellyfin Relay",
             hls_buffer=self.hls_buffer,
             prebuffer_secs=self.src.s.cast_prebuffer_secs,
+            start_position_secs=start_pos,
+            duration_secs=self.src.info.runtime_seconds if self.src.info else None,
         )
 
     def stop_airplay(self) -> None:
@@ -6447,7 +7061,29 @@ class RelayServer:
             hits=0, misses=0,
         )
 
-    def start(self) -> None:
+    def estimated_playback_position(self) -> tuple[Optional[float], str]:
+        cast_snap = self.cast_snapshot()
+        if cast_snap is not None and cast_snap.current_time is not None:
+            return cast_snap.current_time, "cast"
+        ap_snap = self.airplay_snapshot()
+        if ap_snap is not None and ap_snap.current_time is not None:
+            return ap_snap.current_time, "airplay"
+        bpos = self.player_ctrl.browser_position()
+        if bpos is not None:
+            return bpos, "browser"
+        if self.hls_buffer is not None:
+            hls_pos = self.hls_buffer.playback_position_secs()
+            if hls_pos is not None:
+                return hls_pos, "hls"
+        if self.file_buffer is not None:
+            file_pos = self.file_buffer.playback_position_secs()
+            if file_pos is not None:
+                return file_pos, "file"
+        if self.start_position_secs > 0:
+            return self.start_position_secs, "start"
+        return None, ""
+
+    def start(self, open_browser: bool = True) -> None:
         self.started_at = time.monotonic()
         self.stats.reset_clock()
         self._caffeinate = start_caffeinate()
@@ -6462,11 +7098,12 @@ class RelayServer:
         if self.mode == "airplay":
             if self.airplay_device is not None:
                 self.start_airplay(self.airplay_device, self.airplay_credential,
-                                   credentials_by_key=self.airplay_credentials)
-            else:
+                                   credentials_by_key=self.airplay_credentials,
+                                   start_position_secs=self.start_position_secs)
+            elif open_browser:
                 open_in_safari(self.player_url)
         elif self.mode == "cast" and self.cast_device is not None:
-            self.start_cast(self.cast_device)
+            self.start_cast(self.cast_device, start_position_secs=self.start_position_secs)
 
     def stop(self) -> None:
         self.stop_cast()
@@ -7503,19 +8140,27 @@ class TUI:
     def choose_stream_source(self):
         opts = [
             "Paste Stream URL…       (paste a Jellyfin page URL or Copy Stream URL)",
-            "Search Jellyfin server… (search movies, shows & episodes by title)",
+            "Search Jellyfin server… (search movies, shows, episodes & playlists)",
         ]
         ctx = self.episode_context
+        prev_idx = -1
         next_idx = -1
         browse_idx = -1
         if ctx and ctx.get("episodes"):
-            eps = ctx["episodes"]
-            if ctx["index"] + 1 < len(eps):
-                next_ep = eps[ctx["index"] + 1]
+            kind_word = "item" if ctx.get("kind") == "playlist" else "episode"
+            nxt = self._queue_neighbor(1)
+            prv = self._queue_neighbor(-1)
+            if nxt:
                 next_idx = len(opts)
-                opts.append(f"Next episode: {next_ep.display_title()}")
+                opts.append(f"Next {kind_word}: {nxt[1].display_title()}")
+            if prv:
+                prev_idx = len(opts)
+                opts.append(f"Previous {kind_word}: {prv[1].display_title()}")
             browse_idx = len(opts)
-            opts.append(f'More episodes in {ctx["heading"]}…')
+            if ctx.get("kind") == "playlist":
+                opts.append(f'Browse playlist: {ctx["heading"]}…')
+            else:
+                opts.append(f'Browse season / series episodes ({ctx["series_title"]})…')
         cur = 1 if self.stream_origin == "search" else 0
         i = self.pick("Stream", opts, cur)
         if i == 0:
@@ -7524,6 +8169,8 @@ class TUI:
             self.search_media_flow()
         elif i == next_idx:
             self.step_episode(1)
+        elif i == prev_idx:
+            self.step_episode(-1)
         elif i == browse_idx:
             self.reopen_episode_list()
 
@@ -7568,7 +8215,7 @@ class TUI:
         while True:
             entered = self.prompt_text(
                 "Search Jellyfin", query,
-                f"Search movies, TV series & episodes on {base_url}",
+                f"Search movies, TV series, episodes & playlists on {base_url}",
                 lambda t: None if t.strip() else "enter a title or keyword to search",
             )
             if entered is None:
@@ -7598,23 +8245,55 @@ class TUI:
                     break
                 cur = idx
                 chosen = results[idx]
-                picked_from_series = False
+                picked_from_queue = False
                 if chosen.is_series:
                     episode = self._browse_series(base_url, api_key, chosen)
                     if episode is None:
                         continue
                     chosen = episode
-                    picked_from_series = True
-                if not picked_from_series:
+                    picked_from_queue = True
+                elif chosen.is_playlist:
+                    item = self._browse_playlist(base_url, api_key, chosen.item_id, chosen.display_title())
+                    if item is None:
+                        continue
+                    chosen = item
+                    picked_from_queue = True
+                if not picked_from_queue:
                     self.episode_context = None
                 self.parsed = (base_url, chosen.item_id)
                 self.url = f"{base_url}/Items/{chosen.item_id}/Download"
                 self.url_api_key = ""
                 self.stream_origin = "search"
                 self.search_summary = chosen.display_title()
-                self.load_tracks()
+                self.load_tracks(preserve_queue=picked_from_queue)
                 self.sel = self._row_index("codec")
                 return
+
+    def _browse_playlist(self, base_url: str, api_key: str, playlist_id: str,
+                         playlist_name: str, bg_draw=None) -> Optional[SearchResult]:
+        self.busy(f'Loading playlist "{playlist_name}"…', bg_draw=bg_draw)
+        try:
+            items = fetch_playlist_items(base_url, api_key, playlist_id)
+        except Exception as e:
+            self.alert("Couldn't load playlist", str(e))
+            return None
+        if not items:
+            self.alert("Empty playlist", f'No playable items found in "{playlist_name}".', "warn")
+            return None
+        opts = [it.picker_label(include_type=True) for it in items] + ["←  Back"]
+        idx = self.pick(f"Playlist: {playlist_name} ({len(items)})", opts, 0, bg_draw=bg_draw)
+        if idx is None or idx == len(items):
+            return None
+        self.episode_context = {
+            "kind": "playlist",
+            "base_url": base_url,
+            "series_id": None,
+            "series_title": playlist_name,
+            "heading": f"Playlist: {playlist_name}",
+            "episodes": items,
+            "index": idx,
+        }
+        return items[idx]
 
     def _browse_series(self, base_url: str, api_key: str, series: SearchResult) -> Optional[SearchResult]:
         self.busy(f'Loading seasons for "{series.display_title()}"…')
@@ -7660,16 +8339,148 @@ class TUI:
         idx = self.pick(f"{heading} ({len(episodes)})", opts, 0)
         if idx is None or idx == len(episodes):
             return None
+        chosen = episodes[idx]
+        queue_eps = episodes
+        queue_idx = idx
+        if season_id is not None:
+            try:
+                all_eps = fetch_series_episodes(base_url, api_key, series.item_id, season_id=None)
+                if all_eps:
+                    match_i = next(
+                        (i for i, e in enumerate(all_eps)
+                         if e.item_id.lower() == chosen.item_id.lower()),
+                        -1,
+                    )
+                    if match_i >= 0:
+                        queue_eps = all_eps
+                        queue_idx = match_i
+            except Exception:
+                pass
         self.episode_context = {
+            "kind": "episode",
             "base_url": base_url,
+            "series_id": series.item_id,
             "series_title": series.display_title(),
+            "season_id": season_id,
             "heading": heading,
-            "episodes": episodes,
-            "index": idx,
+            "episodes": queue_eps,
+            "index": queue_idx,
         }
-        return episodes[idx]
+        return chosen
 
-    def _select_episode_from_context(self, new_idx: int) -> None:
+    def _queue_neighbor(self, delta: int) -> Optional[tuple[int, SearchResult]]:
+        ctx = self.episode_context
+        if not ctx or not ctx.get("episodes"):
+            return None
+        eps = ctx["episodes"]
+        new_idx = ctx["index"] + delta
+        if 0 <= new_idx < len(eps):
+            return (new_idx, eps[new_idx])
+        return None
+
+    def _build_queue_meta(self) -> Optional[dict]:
+        ctx = self.episode_context
+        if not ctx or not ctx.get("episodes"):
+            return None
+        eps = ctx["episodes"]
+        nxt = self._queue_neighbor(1)
+        prv = self._queue_neighbor(-1)
+        outro_secs = (
+            self.info.outro_start_seconds
+            if (nxt and self.info and self.info.outro_start_seconds is not None)
+            else None
+        )
+        outro_src = self.info.outro_source if (outro_secs is not None and self.info) else ""
+        return {
+            "kind": ctx.get("kind") or "episode",
+            "prev_title": prv[1].display_title() if prv else None,
+            "next_title": nxt[1].display_title() if nxt else None,
+            "index": ctx["index"],
+            "total": len(eps),
+            "outro_secs": outro_secs,
+            "outro_source": outro_src,
+        }
+
+    def _browse_queue_modal(self, bg_draw=None) -> Optional[int]:
+        ctx = self.episode_context
+        if not ctx or not ctx.get("episodes"):
+            return None
+        eps = ctx["episodes"]
+        cur_idx = ctx["index"]
+        if ctx.get("kind") == "playlist":
+            opts = [
+                ("▶ " if i == cur_idx else "  ") + ep.picker_label(include_type=True)
+                for i, ep in enumerate(eps)
+            ] + ["←  Cancel"]
+            idx = self.pick(f'{ctx["heading"]} ({len(eps)})', opts, cur_idx, bg_draw=bg_draw)
+            if idx is None or idx == len(eps):
+                return None
+            return idx
+
+        cur_ep = eps[cur_idx]
+        cur_season_id = cur_ep.season_id
+        cur_season_num = cur_ep.season_num
+
+        def _season_entries(sel_all: bool, target_snum, target_sid):
+            if sel_all:
+                return [(i, ep) for i, ep in enumerate(eps)]
+            if target_sid:
+                out = [(i, ep) for i, ep in enumerate(eps) if ep.season_id == target_sid]
+                if out:
+                    return out
+            if target_snum is not None:
+                out = [(i, ep) for i, ep in enumerate(eps) if ep.season_num == target_snum]
+                if out:
+                    return out
+            return [(i, ep) for i, ep in enumerate(eps)]
+
+        view_all = False
+        view_snum = cur_season_num
+        view_sid = cur_season_id
+        while True:
+            entries = _season_entries(view_all, view_snum, view_sid)
+            label_head = (
+                f'{ctx["series_title"]} — All episodes'
+                if view_all
+                else (f'{ctx["series_title"]} — Season {view_snum}'
+                      if view_snum is not None else ctx["heading"])
+            )
+            cur_local = next((k for k, (gi, _) in enumerate(entries) if gi == cur_idx), 0)
+            opts = [
+                ("▶ " if gi == cur_idx else "  ") + ep.picker_label(include_type=False)
+                for gi, ep in entries
+            ]
+            switch_idx = len(opts)
+            opts.append("Switch season / All series episodes…")
+            cancel_idx = len(opts)
+            opts.append("←  Cancel")
+            picked = self.pick(f"{label_head} ({len(entries)})", opts, cur_local, bg_draw=bg_draw)
+            if picked is None or picked == cancel_idx:
+                return None
+            if picked != switch_idx:
+                return entries[picked][0]
+            # Build season list from loaded series episodes.
+            seen_seasons: list[tuple[Optional[int], Optional[str], str]] = []
+            seen_keys: set[tuple] = set()
+            for ep in eps:
+                key = (ep.season_num, ep.season_id)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    sname = f"Season {ep.season_num}" if ep.season_num is not None else "Episodes"
+                    seen_seasons.append((ep.season_num, ep.season_id, sname))
+            s_opts = [s[2] for s in seen_seasons] + ["All episodes (full series)", "←  Back"]
+            s_pick = self.pick(f'{ctx["series_title"]} — Select season', s_opts, 0, bg_draw=bg_draw)
+            if s_pick is None or s_pick == len(seen_seasons) + 1:
+                continue
+            if s_pick == len(seen_seasons):
+                view_all = True
+                view_snum = None
+                view_sid = None
+            else:
+                view_all = False
+                view_snum, view_sid, _ = seen_seasons[s_pick]
+
+    def _select_episode_from_context(self, new_idx: int, quiet_busy: bool = False) -> None:
         ctx = self.episode_context
         if not ctx:
             return
@@ -7684,36 +8495,31 @@ class TUI:
         self.url_api_key = ""
         self.stream_origin = "search"
         self.search_summary = ep.display_title()
-        self.load_tracks()
+        self.load_tracks(preserve_queue=True, quiet_busy=quiet_busy)
 
     def step_episode(self, delta: int) -> None:
         ctx = self.episode_context
         if not ctx or not ctx.get("episodes"):
-            self.flash("Pick a TV series episode via Search (/) first to use next/previous episode.",
+            self.flash("Pick a TV episode or playlist first to use next/previous navigation.",
                        "warn")
             return
         episodes = ctx["episodes"]
+        kind_word = "item" if ctx.get("kind") == "playlist" else "episode"
         new_idx = ctx["index"] + delta
         if new_idx >= len(episodes):
-            self.flash(f'Already on the last episode in {ctx["heading"]}.', "warn")
+            self.flash(f'Already on the last {kind_word} in {ctx["heading"]}.', "warn")
             return
         if new_idx < 0:
-            self.flash(f'Already on the first episode in {ctx["heading"]}.', "warn")
+            self.flash(f'Already on the first {kind_word} in {ctx["heading"]}.', "warn")
             return
         self._select_episode_from_context(new_idx)
 
     def reopen_episode_list(self) -> None:
-        ctx = self.episode_context
-        if not ctx or not ctx.get("episodes"):
-            return
-        episodes = ctx["episodes"]
-        heading = ctx["heading"]
-        opts = [ep.picker_label(include_type=False) for ep in episodes] + ["←  Cancel"]
-        idx = self.pick(f"{heading} ({len(episodes)})", opts, ctx["index"])
-        if idx is not None and idx < len(episodes):
+        idx = self._browse_queue_modal()
+        if idx is not None:
             self._select_episode_from_context(idx)
 
-    def load_tracks(self):
+    def load_tracks(self, preserve_queue: bool = False, quiet_busy: bool = False):
         self.info = None
         self.settings.audio_index = None
         self.settings.subtitle_index = None
@@ -7721,21 +8527,80 @@ class TUI:
         if not api_key:
             self.flash("Set your Jellyfin API key (press k) to load title & tracks and stream.", "warn")
             return
-        self.busy("Reading audio and subtitle tracks from Jellyfin…")
+        if not quiet_busy:
+            self.busy("Reading audio and subtitle tracks from Jellyfin…")
+        base_url, item_id = self.parsed
         try:
-            info = fetch_item_info(*self.parsed, api_key)
+            info = fetch_item_info(base_url, item_id, api_key)
+        except PlaylistItemDetected as pl:
+            picked = self._browse_playlist(base_url, api_key, pl.playlist_id, pl.name)
+            if picked is not None:
+                self.parsed = (base_url, picked.item_id)
+                self.url = f"{base_url}/Items/{picked.item_id}/Download"
+                self.url_api_key = ""
+                self.stream_origin = "search"
+                self.search_summary = picked.display_title()
+                self.load_tracks(preserve_queue=True, quiet_busy=quiet_busy)
+            else:
+                self.flash(f'Cancelled playlist "{pl.name}".', "warn")
+            return
         except Exception as e:
             self.flash(f"Couldn't read tracks ({e}) - check your API key (press k) or Tailscale.",
                        "warn")
             return
         self.info = info
         self.settings.audio_index = info.default_audio
+
+        itype = (info.item_type or "").lower()
+        if itype == "episode" and info.series_id:
+            in_existing = (
+                preserve_queue
+                and self.episode_context
+                and self.episode_context.get("kind") == "episode"
+                and any(e.item_id.lower() == item_id.lower()
+                        for e in self.episode_context.get("episodes", []))
+            )
+            if not in_existing and not (
+                preserve_queue
+                and self.episode_context
+                and self.episode_context.get("kind") == "playlist"
+            ):
+                try:
+                    all_eps = fetch_series_episodes(base_url, api_key, info.series_id, season_id=None)
+                    if all_eps:
+                        idx_ep = next(
+                            (i for i, e in enumerate(all_eps)
+                             if e.item_id.lower() == item_id.lower()),
+                            0,
+                        )
+                        s_title = info.series_name or "Series"
+                        self.episode_context = {
+                            "kind": "episode",
+                            "base_url": base_url,
+                            "series_id": info.series_id,
+                            "series_title": s_title,
+                            "season_id": info.season_id,
+                            "heading": s_title,
+                            "episodes": all_eps,
+                            "index": idx_ep,
+                        }
+                except Exception:
+                    pass
+        elif itype == "movie" and not (
+            preserve_queue
+            and self.episode_context
+            and self.episode_context.get("kind") == "playlist"
+        ):
+            self.episode_context = None
+
         vbadge = f" [{info.video.range_label}]" if info.video else ""
         ep_note = ""
-        if self.episode_context and (
-            self.episode_context["index"] + 1 < len(self.episode_context["episodes"])
-        ):
-            ep_note = "  (press n for next ep)"
+        if self._queue_neighbor(1):
+            ep_note = (
+                "  (press n for next item)"
+                if (self.episode_context and self.episode_context.get("kind") == "playlist")
+                else "  (press n for next ep)"
+            )
         self.flash(f'Loaded "{info.name}"{vbadge}: {len(info.audio)} audio, '
                    f"{len(info.subtitles)} subtitle tracks.{ep_note}", "ok")
 
@@ -7937,7 +8802,229 @@ class TUI:
                     self.flash(msg, "ok" if ok else "warn")
             return chosen
 
-    # ---------------------------------------------------------------- streaming
+    # ---------------------------------------------------------------- live controls & streaming
+    def _quick_pick_live_audio(self, server, logs):
+        if not self.info or not self.info.audio:
+            server.log("No audio tracks available to switch")
+            return None
+        bg = lambda: self.draw_running(server, logs)
+        tracks = self.info.audio
+        opts = [f"#{t.index:<3} {t.label}" + ("  ★ default" if t.index == self.info.default_audio else "")
+                for t in tracks]
+        cur = next((i for i, t in enumerate(tracks) if t.index == self.settings.audio_index), 0)
+        i = self.pick(f"Audio track (resumes stream) - {self.info.name}", opts, cur, bg_draw=bg)
+        if i is None:
+            return None
+        chosen_idx = tracks[i].index
+        if chosen_idx == self.settings.audio_index:
+            return None
+        self.settings.audio_index = chosen_idx
+        pos, _ = server.estimated_playback_position()
+        return ("restart", max(0.0, pos or 0.0))
+
+    def _quick_pick_live_subs(self, server, logs):
+        if not self.info:
+            server.log("No subtitle tracks available to switch")
+            return None
+        bg = lambda: self.draw_running(server, logs)
+        tracks = self.info.subtitles
+        opts = ["Off"] + [f"#{t.index:<3} {t.label}" + ("  (default)" if t.is_default else "")
+                          for t in tracks]
+        cur = 0
+        if self.settings.subtitle_index is not None:
+            cur = next((i + 1 for i, t in enumerate(tracks)
+                        if t.index == self.settings.subtitle_index), 0)
+        i = self.pick("Subtitles (resumes stream)", opts, cur, bg_draw=bg)
+        if i is None:
+            return None
+        chosen_idx = None if i == 0 else tracks[i - 1].index
+        if chosen_idx == self.settings.subtitle_index:
+            return None
+        self.settings.subtitle_index = chosen_idx
+        pos, _ = server.estimated_playback_position()
+        return ("restart", max(0.0, pos or 0.0))
+
+    def _edit_live_settings(self, server, logs):
+        bg = lambda: self.draw_running(server, logs)
+        pos, pos_src = server.estimated_playback_position()
+        orig_resume = max(0.0, pos or 0.0)
+        resume_secs = orig_resume
+        draft = replace(self.settings)
+        mc = self._mode_constraints()
+        sel_cur = 0
+
+        def _fmt_audio_lbl():
+            if not self.info:
+                return f"Track #{draft.audio_index}" if draft.audio_index is not None else "Server default"
+            t = next((x for x in self.info.audio if x.index == draft.audio_index), None)
+            return f"#{t.index} {t.label}" if t else "Server default"
+
+        def _fmt_sub_lbl():
+            if draft.subtitle_index is None:
+                return "Off"
+            if not self.info:
+                return f"Track #{draft.subtitle_index}"
+            t = next((x for x in self.info.subtitles if x.index == draft.subtitle_index), None)
+            return f"#{t.index} {t.label}" if t else f"Track #{draft.subtitle_index}"
+
+        while True:
+            src_tag = f" ({pos_src})" if pos_src else ""
+            v_direct = draft.video_codec == "direct"
+            a_direct = draft.audio_codec == "direct"
+            w, h = RESOLUTIONS[draft.resolution]
+            opts = [
+                f"▶  Apply & resume at {fmt_duration(resume_secs)}",
+                f"Resume at          {fmt_duration(resume_secs)}{src_tag}",
+                f"Video codec        {CODECS[draft.video_codec]}",
+                f"Resolution         {'Original (Direct)' if v_direct else f'up to {draft.resolution} ({w}x{h})'}",
+                f"Video bitrate      {'Original (Direct)' if v_direct else fmt_mbps(draft.video_bitrate)}",
+                f"Dynamic range      {draft.dynamic_range.upper()}{'' if v_direct or ALLOW_LOCAL_HDR_TRANSCODE else ' (locked: Direct only)'}",
+                f"Audio codec        {AUDIO_CODECS[draft.audio_codec]}",
+                f"Audio channels     {'Original (Direct)' if a_direct else AUDIO_CHANNELS[draft.audio_channels]}",
+                f"Audio bitrate      {'Original (Direct)' if a_direct else fmt_kbps(effective_audio_bitrate(draft.audio_codec, draft.audio_bitrate))}",
+                f"Buffer             {BUFFER_MODES[draft.buffer_mode]}",
+                f"Audio track        {_fmt_audio_lbl()}",
+                f"Subtitles          {_fmt_sub_lbl()}",
+                "Load preset…",
+                "Cancel",
+            ]
+            i = self.pick("Edit stream settings & tracks", opts, sel_cur, bg_draw=bg)
+            if i is None or i == 13:
+                return None
+            sel_cur = i
+            if i == 0:
+                sanitize_settings_for_mode(
+                    draft, self.mode, self.cast_device if self.mode == "cast" else None
+                )
+                if draft == self.settings and abs(resume_secs - orig_resume) < 0.5:
+                    return None
+                self.settings = draft
+                return ("restart", resume_secs)
+            if i == 1:
+                text = self.prompt_text(
+                    "Resume timestamp", fmt_duration(resume_secs),
+                    "Enter SS, MM:SS, or HH:MM:SS (e.g. 12:30 or 1:05:10)",
+                    _validator(parse_timestamp), bg_draw=bg,
+                )
+                if text is not None:
+                    resume_secs = parse_timestamp(text)
+            elif i == 2:
+                keys = mc["video_codecs"]
+                cur = keys.index(draft.video_codec) if draft.video_codec in keys else 0
+                j = self.pick(f"Video codec ({mc['label']})", [CODECS[k] for k in keys], cur, bg_draw=bg)
+                if j is not None:
+                    draft.video_codec = keys[j]
+                    if not ALLOW_LOCAL_HDR_TRANSCODE and draft.video_codec != "direct":
+                        draft.dynamic_range = "sdr"
+            elif i == 3 and not v_direct:
+                keys = mc["resolutions"]
+                cur = keys.index(draft.resolution) if draft.resolution in keys else len(keys) - 1
+                j = self.pick(f"Resolution ({mc['label']})",
+                              [f"{k:<6} up to {RESOLUTIONS[k][0]}x{RESOLUTIONS[k][1]}" for k in keys],
+                              cur, bg_draw=bg)
+                if j is not None:
+                    draft.resolution = keys[j]
+            elif i == 4 and not v_direct:
+                vals = [int(m * 1_000_000) for m in VIDEO_BITRATES_MBPS]
+                cur = vals.index(draft.video_bitrate) if draft.video_bitrate in vals else len(vals)
+                j = self.pick("Video bitrate", [fmt_mbps(v) for v in vals] + ["Custom…"], cur, bg_draw=bg)
+                if j is not None:
+                    if j < len(vals):
+                        draft.video_bitrate = vals[j]
+                    else:
+                        txt = self.prompt_text("Custom video bitrate", f"{draft.video_bitrate / 1_000_000:g}",
+                                               "Mbps, 0.5-120", _validator(parse_video_bitrate), bg_draw=bg)
+                        if txt is not None:
+                            draft.video_bitrate = parse_video_bitrate(txt)
+            elif i == 5:
+                if not mc["allow_hdr"]:
+                    server.log(f"{mc['label']} does not support HDR")
+                elif not ALLOW_LOCAL_HDR_TRANSCODE and draft.video_codec != "direct":
+                    server.log("HDR requires Video codec: Direct")
+                else:
+                    keys = list(DYNAMIC_RANGES)
+                    j = self.pick("Dynamic range", [DYNAMIC_RANGES[k] for k in keys],
+                                  keys.index(draft.dynamic_range), bg_draw=bg)
+                    if j is not None:
+                        draft.dynamic_range = keys[j]
+            elif i == 6:
+                keys = mc["audio_codecs"]
+                cur = keys.index(draft.audio_codec) if draft.audio_codec in keys else 0
+                j = self.pick(f"Audio codec ({mc['label']})", [AUDIO_CODECS[k] for k in keys], cur, bg_draw=bg)
+                if j is not None:
+                    draft.audio_codec = keys[j]
+            elif i == 7 and not a_direct:
+                keys = mc["audio_channels"]
+                cur = keys.index(draft.audio_channels) if draft.audio_channels in keys else 0
+                j = self.pick(f"Audio channels ({mc['label']})",
+                              [AUDIO_CHANNELS[k] for k in keys], cur, bg_draw=bg)
+                if j is not None:
+                    draft.audio_channels = keys[j]
+            elif i == 8 and not a_direct:
+                vals = [k * 1000 for k in AUDIO_BITRATES_KBPS]
+                cur = vals.index(draft.audio_bitrate) if draft.audio_bitrate in vals else len(vals)
+                j = self.pick("Audio bitrate", [fmt_kbps(v) for v in vals] + ["Custom…"], cur, bg_draw=bg)
+                if j is not None:
+                    if j < len(vals):
+                        draft.audio_bitrate = vals[j]
+                    else:
+                        txt = self.prompt_text("Custom audio bitrate", str(draft.audio_bitrate // 1000),
+                                               "kbps, 64-1536", _validator(parse_audio_bitrate), bg_draw=bg)
+                        if txt is not None:
+                            draft.audio_bitrate = parse_audio_bitrate(txt)
+            elif i == 9:
+                keys = list(BUFFER_MODES)
+                j = self.pick("Buffer", [BUFFER_MODES[k] for k in keys],
+                              keys.index(draft.buffer_mode), bg_draw=bg)
+                if j is not None:
+                    draft.buffer_mode = keys[j]
+            elif i == 10 and self.info and self.info.audio:
+                tracks = self.info.audio
+                cur = next((k for k, t in enumerate(tracks) if t.index == draft.audio_index), 0)
+                j = self.pick("Audio track", [f"#{t.index:<3} {t.label}" for t in tracks], cur, bg_draw=bg)
+                if j is not None:
+                    draft.audio_index = tracks[j].index
+            elif i == 11 and self.info:
+                tracks = self.info.subtitles
+                cur = 0
+                if draft.subtitle_index is not None:
+                    cur = next((k + 1 for k, t in enumerate(tracks) if t.index == draft.subtitle_index), 0)
+                j = self.pick("Subtitles", ["Off"] + [f"#{t.index:<3} {t.label}" for t in tracks],
+                              cur, bg_draw=bg)
+                if j is not None:
+                    draft.subtitle_index = None if j == 0 else tracks[j - 1].index
+            elif i == 12 and self.store.presets:
+                width = max(len(p.name) for p in self.store.presets)
+                p_opts = [f"{p.name.ljust(width)}   {p.describe()}" for p in self.store.presets]
+                j = self.pick("Load preset", p_opts, 0, bg_draw=bg)
+                if j is not None:
+                    self.store.presets[j].apply(draft)
+                    sanitize_settings_for_mode(
+                        draft, self.mode, self.cast_device if self.mode == "cast" else None
+                    )
+
+    def _show_next_episode_popup(self, server, logs, next_item: SearchResult,
+                                 outro_secs: Optional[float], outro_source: str,
+                                 kind: str) -> bool:
+        title = "Up Next in Playlist" if kind == "playlist" else "Next Episode"
+        src_labels = {
+            "media_segment": "Jellyfin outro marker",
+            "chapter": "Credits chapter",
+            "runtime": "Near end of item" if kind == "playlist" else "Near end of episode",
+        }
+        src_note = src_labels.get(outro_source, "Outro")
+        when = f" at {fmt_duration(outro_secs)}" if outro_secs is not None else ""
+        msg = f"{next_item.display_title()}\n\n{src_note}{when}"
+        while True:
+            self.draw_running(server, logs)
+            ch = self._message_box(
+                title, msg, "Enter / y = Play now    Esc / n = Dismiss", "title"
+            ).get_wch()
+            if ch in ("\n", "\r", curses.KEY_ENTER, "y", "Y"):
+                return True
+            if ch in ("\x1b", "n", "N", "q", "Q"):
+                return False
+
     def start(self):
         if not self.parsed:
             self.flash("Choose a Stream first (press u to paste a URL or / to search).", "err")
@@ -7955,73 +9042,113 @@ class TUI:
                 self.flash("A Jellyfin API key is required to stream (press k to set one).", "err")
                 return
         api_key = self.effective_api_key()
-        base_url, item_id = self.parsed
         if not self.info:
+            base_url, item_id = self.parsed
             try:
                 self.info = fetch_item_info(base_url, item_id, api_key)
                 if self.settings.audio_index is None:
                     self.settings.audio_index = self.info.default_audio
             except Exception:
                 pass
-        target_cast = self.cast_device if self.mode == "cast" else None
-        target_ap = self.airplay_device if self.mode == "airplay" else None
-        ap_cred = (self.store.find_airplay_credential([target_ap.device_id, target_ap.host])
-                   if target_ap else "")
-        ap_creds = self.store.airplay_credentials_copy() if target_ap else {}
-        settings = replace(self.settings)
-        src = JellyfinSource(
-            base_url, item_id, settings, api_key,
-            media_source_id=self.info.media_source_id if self.info else None,
-            title=(self.info.name if self.info else self.search_summary) or None,
-            default_audio=self.info.default_audio if self.info else None,
-            info=self.info,
-            mode=self.mode,
-            cast_device=target_cast,
-        )
+
+        start_pos = 0.0
+        open_browser = True
         logs = collections.deque(maxlen=500)
 
         def log(message):
             logs.append(f"{time.strftime('%H:%M:%S')}  {message}")
 
-        self.busy("Starting the relay…")
-        try:
-            server = RelayServer(self.mode, src, log, cast_device=target_cast,
-                                 airplay_device=target_ap, airplay_credential=ap_cred,
-                                 airplay_credentials=ap_creds)
-        except OSError as e:
-            alt = find_free_port(settings.port) if e.errno == errno.EADDRINUSE else None
-            if alt and self.confirm(
-                "Port in use",
-                f"Port {settings.port} is already in use.\n\nSwitch to port {alt} and start streaming?",
-            ):
-                self.settings.port = alt
-                settings.port = alt
-                src.s.port = alt
-                self.busy(f"Starting the relay on port {alt}…")
-                try:
-                    server = RelayServer(self.mode, src, log, cast_device=target_cast,
-                                         airplay_device=target_ap, airplay_credential=ap_cred,
-                                         airplay_credentials=ap_creds)
-                except (OSError, RuntimeError) as e2:
-                    self.alert("Can't start", str(e2))
+        while True:
+            base_url, item_id = self.parsed
+            target_cast = self.cast_device if self.mode == "cast" else None
+            target_ap = self.airplay_device if self.mode == "airplay" else None
+            ap_cred = (self.store.find_airplay_credential([target_ap.device_id, target_ap.host])
+                       if target_ap else "")
+            ap_creds = self.store.airplay_credentials_copy() if target_ap else {}
+            settings = replace(self.settings)
+            src = JellyfinSource(
+                base_url, item_id, settings, api_key,
+                media_source_id=self.info.media_source_id if self.info else None,
+                title=(self.info.name if self.info else self.search_summary) or None,
+                default_audio=self.info.default_audio if self.info else None,
+                info=self.info,
+                mode=self.mode,
+                cast_device=target_cast,
+                start_position_secs=start_pos,
+            )
+            queue_meta = self._build_queue_meta()
+            self.busy("Starting the relay…" if start_pos <= 0
+                      else f"Restarting stream at {fmt_duration(start_pos)}…")
+            try:
+                server = RelayServer(
+                    self.mode, src, log, cast_device=target_cast,
+                    airplay_device=target_ap, airplay_credential=ap_cred,
+                    airplay_credentials=ap_creds,
+                    start_position_secs=start_pos,
+                    queue_meta=queue_meta,
+                )
+            except OSError as e:
+                alt = find_free_port(settings.port) if e.errno == errno.EADDRINUSE else None
+                if alt and self.confirm(
+                    "Port in use",
+                    f"Port {settings.port} is already in use.\n\nSwitch to port {alt} and start streaming?",
+                ):
+                    self.settings.port = alt
+                    settings.port = alt
+                    src.s.port = alt
+                    self.busy(f"Starting the relay on port {alt}…")
+                    try:
+                        server = RelayServer(
+                            self.mode, src, log, cast_device=target_cast,
+                            airplay_device=target_ap, airplay_credential=ap_cred,
+                            airplay_credentials=ap_creds,
+                            start_position_secs=start_pos,
+                            queue_meta=queue_meta,
+                        )
+                    except (OSError, RuntimeError) as e2:
+                        self.alert("Can't start", str(e2))
+                        return
+                else:
+                    self.alert("Can't start", f"Port {settings.port} is unavailable ({e.strerror or e}).\n"
+                                              "Is another relay already running? Pick a different port.")
                     return
-            else:
-                self.alert("Can't start", f"Port {settings.port} is unavailable ({e.strerror or e}).\n"
-                                          "Is another relay already running? Pick a different port.")
+            except RuntimeError as e:
+                self.alert("Can't start", str(e))
                 return
-        except RuntimeError as e:
-            self.alert("Can't start", str(e))
-            return
-        if not src.is_reachable():
-            log(f"WARNING can't reach {base_url} - is Tailscale connected?")
-        server.start()
-        log(f"Relay started on port {settings.port}")
-        try:
-            self.running_screen(server, logs)
-        finally:
-            self.busy("Stopping the stream and Jellyfin transcodes…")
-            server.stop()
-        if settings.buffer_mode == "disk":
+            if not src.is_reachable():
+                log(f"WARNING can't reach {base_url} - is Tailscale connected?")
+            server.start(open_browser=open_browser)
+            if start_pos > 0:
+                log(f"Relay resumed on port {settings.port} at {fmt_duration(start_pos)}")
+            else:
+                log(f"Relay started on port {settings.port}")
+            try:
+                action = self.running_screen(server, logs)
+            finally:
+                stop_msg = (
+                    "Applying new settings and resuming…"
+                    if (isinstance(action if 'action' in locals() else None, tuple)
+                        and action[0] == "restart")
+                    else ("Switching stream…"
+                          if (isinstance(action if 'action' in locals() else None, tuple)
+                              and action[0] == "switch_item")
+                          else "Stopping the stream and Jellyfin transcodes…")
+                )
+                self.busy(stop_msg)
+                server.stop()
+            if isinstance(action, tuple) and action[0] == "restart":
+                start_pos = max(0.0, float(action[1] or 0.0))
+                open_browser = False
+                continue
+            if isinstance(action, tuple) and action[0] == "switch_item":
+                target_idx = int(action[1])
+                self._select_episode_from_context(target_idx, quiet_busy=True)
+                start_pos = 0.0
+                open_browser = False
+                continue
+            break
+
+        if self.settings.buffer_mode == "disk":
             self.flash("Stream stopped - session cache deleted. Change settings and press s to stream again.",
                        "info")
         else:
@@ -8029,18 +9156,112 @@ class TUI:
 
     def running_screen(self, server, logs):
         self.scr.timeout(500)
+        outro_dismissed = False
+        saw_active_playback = False
         try:
             while True:
+                nav = server.player_ctrl.pop_nav()
+                if nav == "next":
+                    nxt = self._queue_neighbor(1)
+                    if nxt:
+                        return ("switch_item", nxt[0])
+                elif nav == "prev":
+                    prv = self._queue_neighbor(-1)
+                    if prv:
+                        return ("switch_item", prv[0])
+
+                cast_snap_now = server.cast_snapshot()
+                ap_snap_now = server.airplay_snapshot()
+                if ((cast_snap_now and cast_snap_now.state == "PLAYING")
+                        or (ap_snap_now and ap_snap_now.state == "PLAYING")):
+                    saw_active_playback = True
+
+                if (not outro_dismissed and self.episode_context
+                        and (nxt_ep := self._queue_neighbor(1)) is not None):
+                    pos, pos_src = server.estimated_playback_position()
+                    outro_secs = self.info.outro_start_seconds if self.info else None
+                    outro_src = self.info.outro_source if self.info else ""
+                    reached_outro = (
+                        outro_secs is not None
+                        and pos is not None
+                        and pos_src in ("cast", "airplay", "browser", "hls", "file")
+                        and pos >= outro_secs
+                    )
+                    finished = saw_active_playback and (
+                        (cast_snap_now is not None and cast_snap_now.state == "IDLE (FINISHED)")
+                        or (ap_snap_now is not None and ap_snap_now.state == "Stopped")
+                    )
+                    if reached_outro or finished:
+                        self.scr.timeout(-1)
+                        try:
+                            play_next = self._show_next_episode_popup(
+                                server, logs, nxt_ep[1],
+                                outro_secs, outro_src,
+                                str(self.episode_context.get("kind") or "episode"),
+                            )
+                        finally:
+                            self.scr.timeout(500)
+                        if play_next:
+                            return ("switch_item", nxt_ep[0])
+                        outro_dismissed = True
+
                 self.draw_running(server, logs)
                 try:
                     ch = self.scr.get_wch()
                 except curses.error:
                     continue
                 except KeyboardInterrupt:
-                    return
+                    return None
                 if ch in ("q", "Q", "s", "S"):
-                    return
-                if ch in ("c", "C"):
+                    return None
+                if ch in ("e", "E"):
+                    self.scr.timeout(-1)
+                    try:
+                        res = self._edit_live_settings(server, logs)
+                    finally:
+                        self.scr.timeout(500)
+                    if res:
+                        return res
+                elif ch in ("a", "A"):
+                    self.scr.timeout(-1)
+                    try:
+                        res = self._quick_pick_live_audio(server, logs)
+                    finally:
+                        self.scr.timeout(500)
+                    if res:
+                        return res
+                elif ch in ("t", "T"):
+                    self.scr.timeout(-1)
+                    try:
+                        res = self._quick_pick_live_subs(server, logs)
+                    finally:
+                        self.scr.timeout(500)
+                    if res:
+                        return res
+                elif ch == "n":
+                    nxt = self._queue_neighbor(1)
+                    if nxt:
+                        return ("switch_item", nxt[0])
+                    if self.episode_context:
+                        server.log("Already on the last item")
+                elif ch == "N":
+                    prv = self._queue_neighbor(-1)
+                    if prv:
+                        return ("switch_item", prv[0])
+                    if self.episode_context:
+                        server.log("Already on the first item")
+                elif ch in ("l", "L"):
+                    if self.episode_context:
+                        self.scr.timeout(-1)
+                        try:
+                            picked_idx = self._browse_queue_modal(
+                                bg_draw=lambda: self.draw_running(server, logs)
+                            )
+                        finally:
+                            self.scr.timeout(500)
+                        if picked_idx is not None and picked_idx != self.episode_context["index"]:
+                            return ("switch_item", picked_idx)
+                elif ch in ("c", "C"):
                     if copy_to_clipboard(server.local_base):
                         server.log(f"Copied {server.local_base} to clipboard")
                     else:
@@ -8148,6 +9369,17 @@ class TUI:
             ("Audio", f"{self.audio_label()}  ·  {s.audio_summary()}"),
             ("Subtitles", self.sub_label() + sub_suffix),
         ]
+        if self.episode_context and self.episode_context.get("episodes"):
+            q_kind = "Playlist" if self.episode_context.get("kind") == "playlist" else "Episode"
+            q_idx = self.episode_context["index"] + 1
+            q_tot = len(self.episode_context["episodes"])
+            q_parts = [f"{q_kind} {q_idx}/{q_tot}"]
+            nxt_q = self._queue_neighbor(1)
+            if nxt_q:
+                q_parts.append(f"Next: {nxt_q[1].display_title()}")
+                if self.info and self.info.outro_start_seconds is not None:
+                    q_parts.append(f"Outro {fmt_duration(self.info.outro_start_seconds)}")
+            info_rows.append(("Up Next", "  ·  ".join(q_parts)))
         for label, value in info_rows:
             put(scr, y, 2, label, self.a("dim"))
             put(scr, y, 2 + LABEL_W, ell(value, w - 4 - LABEL_W))
@@ -8321,12 +9553,15 @@ class TUI:
             scr.hline(h - 2, 0, curses.ACS_HLINE, w)
         except curses.error:
             pass
+        q_hint = ""
+        if self.episode_context and self.episode_context.get("episodes"):
+            q_hint = "  n/N/l list" if self.episode_context.get("kind") == "playlist" else "  n/N/l ep"
         if cast_snap is not None:
-            footer = "Space play/pause   ←→ ±15s   +- vol   m mute   g Cast   q stop"
+            footer = f"Space play/pause  ←→ ±15s  +- vol  m mute  e edit  a audio  t subs{q_hint}  g Cast  q stop"
         elif ap_snap is not None:
-            footer = "Space play/pause   ←→ ±15s   +- vol   r AirPlay   o Safari   q stop"
+            footer = f"Space play/pause  ←→ ±15s  +- vol  e edit  a audio  t subs{q_hint}  r AirPlay  o Safari  q stop"
         else:
-            footer = "c copy URL   v open VLC   o open Safari   g Cast   r AirPlay   q stop"
+            footer = f"e edit  a audio  t subs{q_hint}  c copy  v VLC  o Safari  g Cast  r AirPlay  q stop"
         put(scr, h - 1, 1, ell(footer, w - 2), self.a("dim"))
         scr.noutrefresh()
         curses.doupdate()
@@ -8476,6 +9711,8 @@ def cli_search(base_url: str, api_key: str, query: str) -> None:
         badge = f"[{r.item_type}]"
         if r.is_series:
             print(f"  {badge:<10} {r.display_title()}  [open TUI to browse seasons/episodes]")
+        elif r.is_playlist:
+            print(f"  {badge:<10} {r.display_title()}  [open TUI to browse playlist items]")
         else:
             print(f"  {badge:<10} {r.display_title()}{dur_str}")
             print(f"             {base_url}/Items/{r.item_id}/Download")

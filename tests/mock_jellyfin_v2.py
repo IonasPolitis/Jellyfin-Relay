@@ -15,8 +15,10 @@ HLG_ID = "bb22cc33dd44ee55ff66001122334455"
 SERIES_ID = "aaaa1111bbbb2222cccc3333dddd4444"
 SEASON1_ID = "11112222333344445555666677778888"
 SEASON2_ID = "22223333444455556666777788889999"
+EPISODE_S1_ID = "dddd4444eeee5555ffff6666aaaa7777"
 EPISODE_ID = "eeee5555ffff6666aaaa7777bbbb8888"
 EPISODE2_ID = "ffff6666aaaa7777bbbb8888cccc9999"
+PLAYLIST_ID = "99998888777766665555444433332222"
 
 SEG_DUR = 2.0
 CODEC_PARAM_RE = re.compile(r"^[a-zA-Z0-9\-._,|]{0,40}$")
@@ -152,10 +154,32 @@ SEASON2 = {
     "IndexNumber": 2,
 }
 
+EPISODE_S1 = {
+    "Id": EPISODE_S1_ID,
+    "Name": "Pilot",
+    "SeriesName": "Test Show",
+    "SeriesId": SERIES_ID,
+    "SeasonId": SEASON1_ID,
+    "ParentIndexNumber": 1,
+    "IndexNumber": 1,
+    "Type": "Episode",
+    "RunTimeTicks": 28_000_000_000,
+    "MediaSources": [
+        {
+            "Id": EPISODE_S1_ID,
+            "Name": "Test Show S01E01",
+            "DefaultAudioStreamIndex": 1,
+            "MediaStreams": MEDIA_STREAMS,
+        }
+    ],
+}
+
 EPISODE = {
     "Id": EPISODE_ID,
     "Name": "Finale",
     "SeriesName": "Test Show",
+    "SeriesId": SERIES_ID,
+    "SeasonId": SEASON2_ID,
     "ParentIndexNumber": 2,
     "IndexNumber": 6,
     "Type": "Episode",
@@ -174,6 +198,8 @@ EPISODE2 = {
     "Id": EPISODE2_ID,
     "Name": "Epilogue",
     "SeriesName": "Test Show",
+    "SeriesId": SERIES_ID,
+    "SeasonId": SEASON2_ID,
     "ParentIndexNumber": 2,
     "IndexNumber": 7,
     "Type": "Episode",
@@ -186,6 +212,12 @@ EPISODE2 = {
             "MediaStreams": MEDIA_STREAMS,
         }
     ],
+}
+
+PLAYLIST = {
+    "Id": PLAYLIST_ID,
+    "Name": "Weekend Marathon",
+    "Type": "Playlist",
 }
 
 HDR_ITEM = {
@@ -224,11 +256,13 @@ ITEMS_BY_ID = {
     ITEM_ID: ITEM,
     HDR_ID: HDR_ITEM,
     HLG_ID: HLG_ITEM,
+    EPISODE_S1_ID: EPISODE_S1,
     EPISODE_ID: EPISODE,
     EPISODE2_ID: EPISODE2,
+    PLAYLIST_ID: PLAYLIST,
 }
 
-CATALOG = [ITEM, HDR_ITEM, HLG_ITEM, SERIES, EPISODE]
+CATALOG = [ITEM, HDR_ITEM, HLG_ITEM, SERIES, EPISODE, PLAYLIST]
 
 
 def search_catalog(term: str):
@@ -338,8 +372,32 @@ class MockJellyfinV2(BaseHTTPRequestHandler):
             self._send_json(200, {"Items": [SEASON1, SEASON2]}, send_body)
         elif path == f"/Shows/{SERIES_ID}/Episodes":
             sid = (qs.get("seasonId") or [None])[0]
-            eps = [EPISODE, EPISODE2] if (not sid or sid == SEASON2_ID) else []
+            if sid == SEASON2_ID:
+                eps = [EPISODE, EPISODE2]
+            elif sid == SEASON1_ID:
+                eps = [EPISODE_S1]
+            else:
+                eps = [EPISODE_S1, EPISODE, EPISODE2]
             self._send_json(200, {"Items": eps}, send_body)
+        elif path == f"/Playlists/{PLAYLIST_ID}/Items":
+            self._send_json(200, {"Items": [ITEM, HDR_ITEM]}, send_body)
+        elif path.startswith("/MediaSegments/"):
+            if EPISODE_ID in path:
+                outro_s = float(os.environ.get("MOCK_OUTRO_SECS", "2700"))
+                self._send_json(200, {
+                    "Items": [
+                        {
+                            "Id": "seg-outro-1",
+                            "ItemId": EPISODE_ID,
+                            "Type": "Outro",
+                            "StartTicks": int(round(outro_s * 10_000_000)),
+                            "EndTicks": 30_000_000_000,
+                        }
+                    ],
+                    "TotalRecordCount": 1,
+                }, send_body)
+            else:
+                self._send_json(200, {"Items": [], "TotalRecordCount": 0}, send_body)
         elif path == "/Items":
             if os.environ.get("MOCK_ITEMS_FAIL") == "1":
                 self._send(401, b"Unauthorized", "text/plain", send_body)

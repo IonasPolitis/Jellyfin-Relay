@@ -395,7 +395,7 @@ class MockCastReceiver:
         while len(buf) < n and not self.stop_event.is_set():
             try:
                 chunk = conn.recv(n - len(buf))
-            except socket.timeout:
+            except (socket.timeout, ssl.SSLWantReadError):
                 continue
             except OSError:
                 return None
@@ -955,8 +955,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.11'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.11",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.12'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.12",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -2823,6 +2823,383 @@ def main():
             and r_saf.returncode != 0 and "not 'safari'" in r_saf.stderr,
             f"hlp_rc={r_hlp.returncode}, saf_rc={r_saf.returncode}, saf_err={r_saf.stderr!r}",
         )
+
+        # ================================================================
+        # 13) v2.12 Live settings/tracks resume, Outro pop-up & queue nav
+        # ================================================================
+        EPISODE_S1_ID = "dddd4444eeee5555ffff6666aaaa7777"
+        PLAYLIST_ID = "99998888777766665555444433332222"
+        URL_EPISODE = f"http://127.0.0.1:18096/Items/{EPISODE_ID}/Download"
+
+        # 13a) resolve_outro_timestamp() priority, fetch_item_info() & PlaylistItemDetected
+        o_seg = jf_mod.resolve_outro_timestamp(
+            [{"Type": "Outro", "StartTicks": 1_200_000_000}],
+            [{"Name": "End Credits", "StartPositionTicks": 1_300_000_000}],
+            150.0,
+        )
+        o_chap = jf_mod.resolve_outro_timestamp(
+            [],
+            [{"Name": "Intro", "StartPositionTicks": 50_000_000},
+             {"Name": "End Credits", "StartPositionTicks": 1_250_000_000}],
+            150.0,
+        )
+        o_rt_long = jf_mod.resolve_outro_timestamp([], [], 3000.0)
+        o_rt_short = jf_mod.resolve_outro_timestamp([], [], 40.0)
+        o_none = jf_mod.resolve_outro_timestamp([], [], None)
+        ep_info = jf_mod.fetch_item_info("http://127.0.0.1:18096", EPISODE_ID, "SAVEDKEY1234")
+        pl_raised = False
+        try:
+            jf_mod.fetch_item_info("http://127.0.0.1:18096", PLAYLIST_ID, "SAVEDKEY1234")
+        except jf_mod.PlaylistItemDetected as exc:
+            pl_raised = (exc.playlist_id == PLAYLIST_ID and exc.name == "Weekend Marathon")
+        check(
+            "13a) resolve_outro_timestamp() priority, episode metadata/MediaSegments & PlaylistItemDetected",
+            o_seg == (120.0, "media_segment")
+            and o_chap == (125.0, "chapter")
+            and o_rt_long == (2970.0, "runtime")
+            and o_rt_short == (35.0, "runtime")
+            and o_none == (None, "")
+            and ep_info.item_type == "Episode"
+            and ep_info.series_id == "aaaa1111bbbb2222cccc3333dddd4444"
+            and ep_info.season_id == "22223333444455556666777788889999"
+            and ep_info.outro_start_seconds == 2700.0
+            and ep_info.outro_source == "media_segment"
+            and pl_raised,
+            f"seg={o_seg}, chap={o_chap}, rt={o_rt_long}/{o_rt_short}, ep={ep_info}, pl={pl_raised}",
+        )
+
+        # 13b) Resume position support across JellyfinSource, DiskHlsBuffer, Cast & AirPlay 1
+        stop_proc(mock, signal.SIGTERM)
+        mock = start_mock(items_fail=False)
+        clear_log()
+        s_13b = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", port=18110, buffer_mode="disk")
+        src_13b = jf_mod.JellyfinSource(
+            "http://127.0.0.1:18096", ITEM_ID, s_13b, "KEY13B",
+            title="Resume Test", start_position_secs=42.5,
+        )
+        prog_13b = src_13b.progressive_url()
+        hls_dir_13b = make_home() / "hls_resume"
+        hls_buf_13b = jf_mod.DiskHlsBuffer(src_13b, hls_dir_13b, lambda m: None, start_position_secs=42.5)
+        hls_buf_13b.start()
+        ready_13b = hls_buf_13b.wait_ready(10.0)
+        buf_ok_13b, buf_s_13b = hls_buf_13b.wait_buffered_secs(10.0, timeout=10.0)
+        idx_txt_13b = (hls_buf_13b.index_bytes or b"").decode("utf-8", errors="replace")
+        start_idx_13b = hls_buf_13b.start_idx
+        hls_buf_13b.stop()
+
+        # Cast LOAD currentTime=42.5
+        mc_13b = MockCastReceiver(port=18019)
+        cast_13b = jf_mod.CastSession(jf_mod.CastDevice("Mock Cast", "127.0.0.1", 18019), lambda m: None)
+        load_ct_13b = None
+        try:
+            cast_13b.start_playback("http://127.0.0.1:18110/master.m3u8", "Resume", False,
+                                    start_position_secs=42.5)
+            dl_13b = time.monotonic() + 8.0
+            while time.monotonic() < dl_13b:
+                with mc_13b.lock:
+                    loads = [m for m in mc_13b.messages if m["payload"].get("type") == "LOAD"]
+                    if loads:
+                        load_ct_13b = loads[0]["payload"].get("currentTime")
+                        break
+                time.sleep(0.05)
+        finally:
+            cast_13b.stop_and_close()
+            mc_13b.close()
+
+        # AirPlay 1 Start-Position ratio + POST /scrub?position=42.500000
+        ma_13b = MockAirPlay1Receiver(port=17010)
+        ap_13b = jf_mod.AirPlaySession(jf_mod.AirPlayDevice("Mock AP1", "127.0.0.1", 17010), lambda m: None)
+        ap_scrub_ok = False
+        ap_play_ok = False
+        try:
+            ap_13b.start_playback("http://127.0.0.1:18110/master.m3u8", "Resume",
+                                  start_position_secs=42.5, duration_secs=100.0)
+            dl_ap13b = time.monotonic() + 6.0
+            while time.monotonic() < dl_ap13b:
+                with ma_13b.lock:
+                    reqs = list(ma_13b.requests)
+                ap_play_ok = any(r["method"] == "POST" and r["path"] == "/play"
+                                 and "Start-Position: 0.425000" in r["body"] for r in reqs)
+                ap_scrub_ok = any(r["method"] == "POST" and r["path"] == "/scrub?position=42.500000"
+                                  for r in reqs)
+                if ap_play_ok and ap_scrub_ok:
+                    break
+                time.sleep(0.05)
+        finally:
+            ap_13b.stop_and_close()
+            ma_13b.close()
+
+        check(
+            "13b) Resume position sets StartTimeTicks, #EXT-X-START, start_idx=21, Cast currentTime=42.5 & AP1 /scrub",
+            "StartTimeTicks=425000000" in prog_13b
+            and ready_13b and buf_ok_13b and buf_s_13b >= 10.0
+            and start_idx_13b == 21
+            and "#EXT-X-START:TIME-OFFSET=42.500,PRECISE=YES" in idx_txt_13b
+            and load_ct_13b == 42.5
+            and ap_play_ok and ap_scrub_ok,
+            f"prog={prog_13b!r}, ready={ready_13b}, buf={buf_ok_13b}/{buf_s_13b}, idx={start_idx_13b}, "
+            f"cast_ct={load_ct_13b}, ap_play={ap_play_ok}, ap_scrub={ap_scrub_ok}",
+        )
+
+        # 13c) Browser /_player/meta, /_player/state & /_player/nav (movie vs queued episode)
+        def _http_post_json(url: str, payload: dict) -> int:
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                url, data=data, method="POST",
+                headers={"Content-Type": "application/json", "Content-Length": str(len(data))},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+                    return r.status
+            except urllib.error.HTTPError as e:
+                e.read()
+                return e.code
+
+        src_mov_13c = jf_mod.JellyfinSource(
+            "http://127.0.0.1:18096", ITEM_ID,
+            jf_mod.StreamSettings(port=18111, buffer_mode="live"), "KEY13C", title="Standalone Movie",
+        )
+        srv_mov = jf_mod.RelayServer("url", src_mov_13c, lambda m: None)
+        srv_mov.start(open_browser=False)
+        try:
+            st_mm, _, b_mm = fetch("http://127.0.0.1:18111/_player/meta")
+            meta_mov = json.loads(b_mm.decode("utf-8"))
+            st_nav_mov = _http_post_json("http://127.0.0.1:18111/_player/nav", {"action": "next"})
+        finally:
+            srv_mov.stop()
+
+        src_ep_13c = jf_mod.JellyfinSource(
+            "http://127.0.0.1:18096", EPISODE_ID,
+            jf_mod.StreamSettings(port=18112, buffer_mode="live"), "KEY13C", title="Test Show - S02E06 Finale",
+        )
+        qm_13c = {
+            "kind": "episode",
+            "prev_title": "Test Show - S01E01 Pilot",
+            "next_title": "Test Show - S02E07 Epilogue",
+            "index": 1,
+            "total": 3,
+            "outro_secs": 60.0,
+            "outro_source": "media_segment",
+        }
+        srv_ep = jf_mod.RelayServer("url", src_ep_13c, lambda m: None, queue_meta=qm_13c)
+        srv_ep.start(open_browser=False)
+        try:
+            st_em, _, b_em = fetch("http://127.0.0.1:18112/_player/meta")
+            meta_ep = json.loads(b_em.decode("utf-8"))
+            st_ps = _http_post_json("http://127.0.0.1:18112/_player/state", {
+                "t": 25.0, "dur": 3000.0, "paused": True, "stream_id": meta_ep["stream_id"],
+            })
+            est_pos, est_src = srv_ep.estimated_playback_position()
+            st_nav_ep = _http_post_json("http://127.0.0.1:18112/_player/nav", {"action": "next"})
+            popped = srv_ep.player_ctrl.pop_nav()
+        finally:
+            srv_ep.stop()
+
+        check(
+            "13c) /_player/meta, /_player/state & /_player/nav isolate movies and drive queued episodes",
+            st_mm == 200 and meta_mov["is_queue"] is False and meta_mov["outro_secs"] is None
+            and st_nav_mov == 400
+            and st_em == 200 and meta_ep["is_queue"] is True
+            and meta_ep["next_title"] == "Test Show - S02E07 Epilogue"
+            and meta_ep["prev_title"] == "Test Show - S01E01 Pilot"
+            and meta_ep["outro_secs"] == 60.0
+            and st_ps == 204 and est_src == "browser" and abs((est_pos or 0.0) - 25.0) < 0.5
+            and st_nav_ep == 202 and popped == "next",
+            f"mov={meta_mov}/nav={st_nav_mov}, ep={meta_ep}/ps={st_ps}/pos=({est_pos},{est_src})/nav={st_nav_ep}/{popped}",
+        )
+
+        # 13d) Playlist search, fetch_playlist_items() & /Playlists/<id> URL parsing
+        pl_res = jf_mod.search_jellyfin("http://127.0.0.1:18096", "SAVEDKEY1234", "Weekend")
+        pl_items = jf_mod.fetch_playlist_items("http://127.0.0.1:18096", "SAVEDKEY1234", PLAYLIST_ID)
+        pl_parsed = jf_mod.parse_jellyfin_url(f"http://127.0.0.1:18096/Playlists/{PLAYLIST_ID}/Items")
+        check(
+            "13d) Playlist search, fetch_playlist_items() & /Playlists/<id> URL parsing",
+            any(r.is_playlist and r.item_id == PLAYLIST_ID and r.name == "Weekend Marathon" for r in pl_res)
+            and [it.item_id for it in pl_items] == [ITEM_ID, HDR_ID]
+            and pl_parsed == ("http://127.0.0.1:18096", PLAYLIST_ID),
+            f"pl_res={pl_res}, pl_items={pl_items}, pl_parsed={pl_parsed}",
+        )
+
+        # 13e) End-to-end PTY TUI: direct ep URL auto-queue, live 'a' track resume, Outro pop-up & cross-season 'N'
+        stop_proc(mock, signal.SIGTERM)
+        mock = start_mock(items_fail=False, extra_env={"MOCK_OUTRO_SECS": "60"})
+        clear_log()
+        home_13e = make_home()
+        subprocess.run([sys.executable, APP, "--set-api-key", "LIVE13E"],
+                       env=env_for(home_13e), capture_output=True, text=True, timeout=10, check=True)
+        m13_fd, s13_fd = pty.openpty()
+        fcntl.ioctl(s13_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        p_13e = subprocess.Popen(
+            [sys.executable, APP, "--port", "18113"],
+            env=env_for(home_13e, {"TERM": "xterm-256color", "LANG": "en_US.UTF-8"}),
+            stdin=s13_fd, stdout=s13_fd, stderr=s13_fd,
+            start_new_session=True, close_fds=True,
+        )
+        active_procs.append(p_13e)
+        os.close(s13_fd)
+        c13_chunks = []
+        c13_lock = threading.Lock()
+
+        def r13():
+            while True:
+                try:
+                    data = os.read(m13_fd, 4096)
+                    if not data:
+                        break
+                    with c13_lock:
+                        c13_chunks.append(data.decode("utf-8", errors="ignore"))
+                except OSError:
+                    break
+
+        t_r13 = threading.Thread(target=r13, daemon=True)
+        t_r13.start()
+
+        def s13() -> str:
+            with c13_lock:
+                return strip_ansi("".join(c13_chunks))
+
+        def w13(subs, timeout=10.0, all_req=False, since=0) -> bool:
+            dl = time.monotonic() + timeout
+            while time.monotonic() < dl:
+                txt = s13()[since:]
+                if (all(x in txt for x in subs) if all_req else any(x in txt for x in subs)):
+                    return True
+                if p_13e.poll() is not None:
+                    return False
+                time.sleep(0.1)
+            return False
+
+        def fetch_meta_13e():
+            st, _, b = fetch("http://127.0.0.1:18113/_player/meta", timeout=3.0)
+            return json.loads(b.decode("utf-8")) if st == 200 else {}
+
+        try:
+            w13(["Stream", "Start streaming"], 5.0, all_req=True)
+            # Load EPISODE_ID via direct URL (auto-loads full series queue across S1 & S2)
+            os.write(m13_fd, b"u")
+            w13(["Paste Stream URL"], 5.0)
+            time.sleep(0.2)
+            os.write(m13_fd, b"\r")
+            w13(["Jellyfin Stream URL"], 5.0)
+            time.sleep(0.2)
+            os.write(m13_fd, URL_EPISODE.encode("utf-8"))
+            time.sleep(0.2)
+            os.write(m13_fd, b"\r")
+            ok13_load = w13(['Loaded "Test Show - S02E06 Finale"', "press n for next ep"], 8.0, all_req=True)
+
+            # Start streaming
+            clear_log()
+            os.write(m13_fd, b"s")
+            ok13_run = w13(["STREAMING", "Up Next", "S02E07 Epilogue"], 10.0, all_req=True)
+            ok13_port = wait_port(18113, timeout=5.0)
+            m0 = fetch_meta_13e() if ok13_port else {}
+
+            # Report t=25.0 paused and live-switch audio track via 'a'
+            if m0:
+                _http_post_json("http://127.0.0.1:18113/_player/state", {
+                    "t": 25.0, "dur": 3000.0, "paused": True, "stream_id": m0["stream_id"],
+                })
+            os.write(m13_fd, b"a")
+            w13(["Audio track (resumes stream)"], 5.0)
+            time.sleep(0.2)
+            os.write(m13_fd, b"j")
+            time.sleep(0.15)
+            os.write(m13_fd, b"\r")
+            dl_sw = time.monotonic() + 10.0
+            m1 = {}
+            while time.monotonic() < dl_sw:
+                try:
+                    cand = fetch_meta_13e()
+                    if cand.get("stream_id") and cand.get("stream_id") != m0.get("stream_id"):
+                        m1 = cand
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.15)
+            ok13_resume = bool(
+                m1 and abs(m1.get("start_pos", 0.0) - 25.0) < 0.5
+                and m1.get("is_queue") is True
+            )
+            idx_13e_ok = False
+            if ok13_resume:
+                st_i13, _, b_i13 = fetch(f"http://127.0.0.1:18113/Videos/{EPISODE_ID}/cached-hls/index.m3u8", timeout=5.0)
+                idx_13e_ok = (st_i13 == 200 and b"#EXT-X-START:TIME-OFFSET=25.000,PRECISE=YES" in b_i13)
+
+            # Trigger Outro pop-up at t=65.0 (>= MOCK_OUTRO_SECS=60)
+            mark_pop = len(s13())
+            if m1:
+                _http_post_json("http://127.0.0.1:18113/_player/state", {
+                    "t": 65.0, "dur": 3000.0, "paused": True, "stream_id": m1["stream_id"],
+                })
+            ok13_popup = w13(["Next Episode", "S02E07 Epilogue", "Play now"], 8.0, all_req=True, since=mark_pop)
+
+            # Press Enter -> switches to S02E07 Epilogue at start_pos=0.0
+            os.write(m13_fd, b"\r")
+            dl_n = time.monotonic() + 10.0
+            m2 = {}
+            while time.monotonic() < dl_n:
+                try:
+                    cand = fetch_meta_13e()
+                    if cand.get("title") and "Epilogue" in cand["title"]:
+                        m2 = cand
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.15)
+            ok13_next = bool(m2 and m2.get("start_pos", -1) == 0)
+
+            # Press 'N' twice -> S02E07 -> S02E06 -> S01E01 Pilot (cross-season!)
+            os.write(m13_fd, b"N")
+            dl_p1 = time.monotonic() + 10.0
+            m3 = {}
+            while time.monotonic() < dl_p1:
+                try:
+                    cand = fetch_meta_13e()
+                    if cand.get("title") and "Finale" in cand["title"]:
+                        m3 = cand
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.15)
+            os.write(m13_fd, b"N")
+            dl_p2 = time.monotonic() + 10.0
+            m4 = {}
+            while time.monotonic() < dl_p2:
+                try:
+                    cand = fetch_meta_13e()
+                    if cand.get("title") and "Pilot" in cand["title"]:
+                        m4 = cand
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.15)
+            ok13_cross = bool(m3 and "Finale" in m3.get("title", "") and m4 and "Pilot" in m4.get("title", ""))
+
+            os.write(m13_fd, b"q")
+            w13(["Stream stopped"], 6.0)
+            time.sleep(0.2)
+            os.write(m13_fd, b"q")
+            try:
+                rc_13e = p_13e.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                rc_13e = -999
+            scr_13e = s13()
+            check(
+                "13e) PTY TUI auto-loads series queue, live-switches audio resuming at 25s, pops Outro Next Episode & crosses seasons via 'N'",
+                ok13_load and ok13_run and ok13_resume and idx_13e_ok
+                and ok13_popup and ok13_next and ok13_cross
+                and rc_13e == 0 and "Traceback" not in scr_13e and not session_dirs(home_13e),
+                f"load={ok13_load}, run={ok13_run}, resume={ok13_resume}/{m1}, idx={idx_13e_ok}, "
+                f"popup={ok13_popup}, next={ok13_next}/{m2}, cross={ok13_cross}/{m3}/{m4}, "
+                f"rc={rc_13e}, dirs={session_dirs(home_13e)}",
+            )
+        finally:
+            try:
+                os.close(m13_fd)
+            except OSError:
+                pass
+            t_r13.join(timeout=1.0)
 
     finally:
         for p in active_procs:

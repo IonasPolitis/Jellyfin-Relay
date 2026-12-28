@@ -8,11 +8,13 @@ A zero-dependency Python terminal app and HTTP relay for streaming a single Jell
 - **Google Cast (Chromecast / Google TV)** — zero-dependency pure-stdlib CASTV2 TLS client with macOS `/usr/bin/dns-sd` discovery, manual IP fallback, 20-second disk pre-buffer delay (`--cast-prebuffer SECS`), lowercase official `fmp4`/`ts`/`mpeg2_ts` wire hints, CORS-enabled HLS relay, sidecar WebVTT subtitles, live playback state, and remote controls (`Space` play/pause, `←`/`→` seek ±15 s, `+`/`-` volume, `m` mute, `g` switch/cast on the fly).
 - **Terminal AirPlay (direct or Safari)** — zero-dependency `_airplay._tcp` discovery (`--airplay-scan`) with access-control badges, pure-stdlib AirPlay 1 HTTP control (`POST /play`, `/rate`, `/scrub`, `/stop`, `/playback-info` plist), optional `pip3 install pyatv` for AirPlay 2 with automatic HAP transient auth (working around `pyatv 0.18.0`'s `play_url` credential bug), `~/.pyatv.conf` loading, `--airplay-pair` / TUI Pair & Re-pair (saved in `presets.json`), and instant Safari AirPlay fallback (`o`). Note: when targeting a macOS AirPlay Receiver, set **System Settings → General → AirDrop & Handoff → AirPlay Receiver → Allow AirPlay for** to **Anyone on the same network** (no password); macOS `"Current User"` mode only allows Apple's private same-Apple-ID auth (use Safari `o`).
 - **Mode-aware codec restrictions** — enforces known receiver limits automatically in Google Cast and AirPlay modes (keeping URL / VLC mode unrestricted).
-- **Built-in Jellyfin library search & Web UI URL parsing** — paste a stream/download/Web UI URL or search your server directly.
+- **Built-in Jellyfin library search, playlists & Web UI URL parsing** — paste a stream/download/Web UI/playlist URL or search your server for movies, shows, episodes, and playlists directly.
+- **Live stream editing & resume** — press `e` (settings & tracks editor), `a` (audio track), or `t` (subtitles) straight from the `● STREAMING` screen to restart the stream seamlessly at the current playback position across Google Cast, AirPlay, Safari/browser (auto-reloads), and HLS/VLC.
+- **Jellyfin-timestamped "Next Episode" pop-up & queue navigation** — reads Jellyfin 10.10+ `/MediaSegments/{itemId}` `Outro` markers (falling back to Credits/Outro chapters, then runtime) and prompts when an episode or playlist item reaches the outro, with `n`/`N` (next/previous across seasons & series) and `l` (season/series or playlist browser) strictly for TV episodes and playlists — never standalone movies.
 - **Disk-backed download-ahead buffer** — buffers media to disk (`~/.jellyfin-relay/cache`, auto-cleaned on exit) with configurable look-ahead and download rate limits, plus a live proxy mode (`--no-buffer` / `--buffer live`).
 - **Transcoding & Direct playback** — supports `direct`, `h264`, and `hevc` video (`720p`, `1080p`, `1440p`, `4K`), `direct`, `aac`, `ac3`, `eac3`, `opus`, and `mp3` audio (`2.0`, `2.1`, `2.2`, `5.1`, `5.2`, `7.1`, `7.2` layouts; note standard codecs carry a single `.1` LFE track split by dual-sub AVRs, AC-3/E-AC-3 cap at 5.1, MP3 is stereo-only, and Opus promotes 2.1 to 5.1 to keep LFE), and SDR/HDR dynamic range selection (default `sdr`; local Mac HDR transcoding is currently disabled pending performance improvements).
 - **Audio & subtitle track selection** — inspect and choose tracks before starting playback.
-- **Live playback telemetry** — bitrate sparkline, buffer ETA, quick actions (`c` copy URL, `v` open VLC, `o` open Safari), and `n`/`N` TV episode stepping.
+- **Live playback telemetry** — bitrate sparkline, buffer ETA, quick actions (`e` edit/resume, `a` audio, `t` subtitles, `c` copy URL, `v` open VLC, `o` open Safari), and `n`/`N`/`l` TV episode & playlist navigation.
 - **VLC-friendly titles & macOS sleep prevention** — exposes media titles via an M3U wrapper/route for VLC, uses `caffeinate` on macOS to prevent idle sleep while relaying, and keeps HTTP/1.1 connections alive.
 - **Saved presets & credentials** — store your Jellyfin server URL, API key, and custom presets in `~/.jellyfin-relay/presets.json`.
 
@@ -40,7 +42,7 @@ Add `--keep-presets` to preserve `~/.jellyfin-relay/presets.json`, or `-y` / `--
 
 ## Configuration
 
-Save your Jellyfin server URL and API key locally (stored in `~/.jellyfin-relay/presets.json`, never committed to Git):
+Save your Jellyfin server URL and API key locally:
 
 ```sh
 jellyfin-relay --set-server "https://jellyfin.example.com"
@@ -70,7 +72,7 @@ jellyfin-relay "https://jellyfin.example.com/Items/<ITEM_ID>/Download" --preset 
 Cast directly to a Chromecast / Google TV (headless):
 
 ```sh
-jellyfin-relay --cast-scan
+jellyfin-relay --cast-scan / --airplay-scan # (For either Google Cast or AirPlay)
 jellyfin-relay "https://jellyfin.example.com/Items/<ITEM_ID>/Download" --cast-device "Living Room TV"
 ```
 
