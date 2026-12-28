@@ -1,10 +1,11 @@
 # Jellyfin Relay
 
-A zero-dependency Python terminal app and HTTP relay for streaming a single Jellyfin video from a Tailnet to a TV or media player that cannot run Tailscale — either over your local LAN URL (VLC / TV web browser) or via AirPlay from Safari on macOS.
+A zero-dependency Python terminal app and HTTP relay for streaming a single Jellyfin video from a Tailnet to a TV or media player that cannot run Tailscale — over your local LAN URL (VLC / TV web browser), via AirPlay from Safari on macOS, or via Google Cast (Chromecast / Google TV).
 
 ## Features
 
 - **Full-screen curses TUI & headless CLI** — run `jellyfin-relay` for the interactive interface or pass a URL and flags for scripting.
+- **Google Cast (Chromecast / Google TV)** — zero-dependency pure-stdlib CASTV2 TLS client with macOS `/usr/bin/dns-sd` discovery, manual IP fallback, CORS-enabled HLS relay (TS & fMP4), sidecar WebVTT subtitles, live playback state, and remote controls (`Space` play/pause, `←`/`→` seek ±15 s, `+`/`-` volume, `m` mute, `g` switch/cast on the fly).
 - **Built-in Jellyfin library search & Web UI URL parsing** — paste a stream/download/Web UI URL or search your server directly.
 - **Disk-backed download-ahead buffer** — buffers media to disk (`~/.jellyfin-relay/cache`, auto-cleaned on exit) with configurable look-ahead and download rate limits, plus a live proxy mode (`--no-buffer` / `--buffer live`).
 - **Transcoding & Direct playback** — supports `direct`, `h264`, and `hevc` video (`720p`, `1080p`, `1440p`, `4K`), `direct` and `aac` audio, and SDR/HDR dynamic range selection (default `sdr`; local Mac HDR transcoding is currently disabled pending performance improvements).
@@ -15,7 +16,7 @@ A zero-dependency Python terminal app and HTTP relay for streaming a single Jell
 
 ## Requirements
 
-- macOS (AirPlay and `caffeinate` are macOS-specific; URL relay mode works anywhere with Python 3)
+- macOS (AirPlay, `dns-sd` Cast discovery, and `caffeinate` are macOS-specific; URL relay mode and manual `--cast-device IP` work anywhere with Python 3)
 - Python 3.10+ (standard library only — no `pip` packages required)
 - Optional: `ffmpeg` / `ffprobe` for running the automated test suite
 
@@ -64,11 +65,19 @@ Run headless against a Jellyfin URL:
 jellyfin-relay "https://jellyfin.example.com/Items/<ITEM_ID>/Download" --preset "1080p - 8 Mbps"
 ```
 
+Cast directly to a Chromecast / Google TV (headless):
+
+```sh
+jellyfin-relay --cast-scan
+jellyfin-relay "https://jellyfin.example.com/Items/<ITEM_ID>/Download" --cast-device "Living Room TV"
+```
+
 ### CLI Options
 
 | Flag | Description |
 | --- | --- |
-| `--mode {url,airplay}` | Streaming mode (default: `url`) |
+| `--mode {url,airplay,cast}` | Streaming mode (default: `url`, or `cast` when `--cast-device` is set) |
+| `--cast-device NAME_OR_IP` | Google Cast device name or `IP[:port]` (implies `--mode cast`) |
 | `--preset NAME` | Apply a saved preset (see `--list-presets`) |
 | `--codec CODEC` | `direct`, `h264`, or `hevc` (default: `h264`) |
 | `--resolution RES` | `720p`, `1080p`, `1440p`, or `4K` (default: `4K`; ignored for `--codec direct`) |
@@ -90,6 +99,7 @@ jellyfin-relay "https://jellyfin.example.com/Items/<ITEM_ID>/Download" --preset 
 
 | Flag | Description |
 | --- | --- |
+| `--cast-scan` | Scan the local network for Google Cast devices and exit |
 | `--search QUERY` | Search your Jellyfin library and exit |
 | `--tracks` | List the URL's audio and subtitle tracks and exit |
 | `--list-presets` | Show saved presets, server URL, and API key status |

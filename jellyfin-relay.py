@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
 jellyfin-relay - relay ONE Jellyfin video from your Tailnet to a TV that can't
-run Tailscale: via VLC / the TV's web browser (URL mode) or AirPlay.
+run Tailscale: via VLC / the TV's web browser (URL mode), AirPlay, or Google Cast.
 
   jellyfin-relay                          full-screen TUI (paste URL or search)
   jellyfin-relay "URL" [options]          headless (no TUI)
+  jellyfin-relay --mode cast "URL"        cast to a Chromecast / Google TV
+  jellyfin-relay --cast-scan              scan LAN for Google Cast devices
   jellyfin-relay --search "QUERY"         search your Jellyfin library
   jellyfin-relay --tracks "URL"           list audio / subtitle tracks
   jellyfin-relay --list-presets           show saved presets & server/API status
@@ -35,10 +37,12 @@ import locale
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -55,7 +59,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.7"
+VERSION = "2.8"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -149,8 +153,11 @@ BUFFER_MODE_ALIASES = {
 }
 BUFFER_AHEAD_MINS = [0, 5, 15, 30, 60]
 DOWNLOAD_LIMITS_MBPS = [0, 5, 10, 15, 25, 50]
-MODES = {"url": "Proxy via URL (VLC / TV web browser)",
-         "airplay": "AirPlay (Safari on this Mac → TV)"}
+MODES = {
+    "url": "Proxy via URL (VLC / TV web browser)",
+    "airplay": "AirPlay (Safari on this Mac → TV)",
+    "cast": "Google Cast (Chromecast / Google TV)",
+}
 SPARK_CHARS = "·▁▂▃▄▅▆▇█"
 
 DEFAULT_PRESETS = {
@@ -173,15 +180,16 @@ DEFAULT_PRESETS = {
 
 README_TEXT = """jellyfin-relay
 ==============
-Relay one Jellyfin video from your Tailnet to a TV (VLC, TV web browser or AirPlay).
+Relay one Jellyfin video from your Tailnet to a TV (VLC, TV web browser, AirPlay or Google Cast).
 
   jellyfin-relay                         full-screen TUI (paste Stream URL or search library)
-  jellyfin-relay "JELLYFIN_STREAM_URL"   headless; add --mode airplay, --preset NAME,
-                                         --codec direct, --audio-codec direct,
+  jellyfin-relay "JELLYFIN_STREAM_URL"   headless; add --mode airplay|cast, --cast-device,
+                                         --preset NAME, --codec direct, --audio-codec direct,
                                          --dynamic-range sdr|hdr, --resolution 1080p,
                                          --buffer disk|live, --no-buffer,
                                          --buffer-ahead MINS, --download-limit MBPS,
                                          --audio-track N, --subtitle-track N ...
+  jellyfin-relay --cast-scan             scan your LAN for Google Cast devices
   jellyfin-relay --search "QUERY"        search your Jellyfin library from the terminal
   jellyfin-relay --set-server URL        save your Jellyfin server URL to presets.json
   jellyfin-relay --set-api-key KEY       save your Jellyfin API key to presets.json
@@ -777,6 +785,7 @@ class Track:
     is_external: bool = False
     is_text: bool = False
     channels: Optional[int] = None
+    language: str = ""
 
 
 @dataclass
@@ -1127,6 +1136,7 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str) -> ItemInfo:
             codec=str(s.get("Codec") or "").lower(),
             is_external=bool(s.get("IsExternal")),
             channels=int(s["Channels"]) if isinstance(s.get("Channels"), int) else None,
+            language=str(s.get("Language") or "").strip().lower(),
         )
         for s in streams if s.get("Type") == "Audio" and "Index" in s
     ]
@@ -1139,6 +1149,7 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str) -> ItemInfo:
             is_external=bool(s.get("IsExternal")),
             is_text=bool(s.get("IsTextSubtitleStream"))
             or str(s.get("Codec") or "").lower() in TEXT_SUBTITLE_CODECS,
+            language=str(s.get("Language") or "").strip().lower(),
         )
         for s in streams if s.get("Type") == "Subtitle" and "Index" in s
     ]
@@ -1456,12 +1467,15 @@ class JellyfinSource:
              "playSessionId": self.mkv_session, "api_key": self.api_key}
         return f"{self.base_url}{self.prefix}stream.mkv?{urllib.parse.urlencode(q)}"
 
-    def hls_master_url(self) -> str:
+    def uses_fmp4_hls(self) -> bool:
         eff_vcodec = ("h264" if (self.dr_plan == "hdr_to_sdr_tonemap" and self.s.video_codec == "direct")
                       else self.s.video_codec)
-        use_fmp4 = (self.dr_plan == "hdr_direct"
-                    or eff_vcodec in ("direct", "hevc")
-                    or self.s.audio_codec == "direct")
+        return (self.dr_plan == "hdr_direct"
+                or eff_vcodec in ("direct", "hevc")
+                or self.s.audio_codec == "direct")
+
+    def hls_master_url(self) -> str:
+        use_fmp4 = self.uses_fmp4_hls()
         q = {**self._stream_params(for_hls=True), "playSessionId": self.hls_session,
              "segmentContainer": "mp4" if use_fmp4 else "ts",
              "api_key": self.api_key}
@@ -3282,10 +3296,19 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                  raw_token: Optional[str] = None):
     html = render_player_html(src)
     master_path = f"{src.prefix}master.m3u8"
+    subtitles_vtt_path = f"{src.prefix}subtitles.vtt"
     media_mkv_path = f"/media/{safe_media_filename(src.title, '.mkv')}"
     local_hls_prefix = f"{src.prefix}local-hls/"
     cached_prefix = f"{src.prefix}cached-hls/"
     buffered = src.s.buffer_mode == "disk"
+    cors_headers = (
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"),
+        ("Access-Control-Allow-Headers",
+         "Range, Content-Type, Origin, Accept, If-None-Match, If-Modified-Since"),
+        ("Access-Control-Expose-Headers",
+         "Content-Length, Content-Range, Accept-Ranges, Content-Type"),
+    )
 
     class Relay(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3300,10 +3323,15 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                 return
             log(f"{self.client_address[0]:<15} {fmt % args}")
 
+        def _send_cors_headers(self):
+            for k, v in cors_headers:
+                self.send_header(k, v)
+
         def _send_bytes(self, status, ctype, data, body, extra=None):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            self._send_cors_headers()
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -3315,6 +3343,7 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
             self.send_response(code)
             if location:
                 self.send_header("Location", location)
+            self._send_cors_headers()
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -3426,6 +3455,7 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
             if parsed_r is None:
                 self.send_response(416)
                 self.send_header("Content-Range", f"bytes */{total}")
+                self._send_cors_headers()
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -3435,6 +3465,7 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
             self.send_header("Content-Type", ctype)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(length))
+            self._send_cors_headers()
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
             if no_cache:
@@ -3468,6 +3499,7 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
             if parsed_r is None:
                 self.send_response(416)
                 self.send_header("Content-Range", f"bytes */{total}")
+                self._send_cors_headers()
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -3477,6 +3509,7 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
             self.send_header("Content-Type", file_buffer.content_type)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(length))
+            self._send_cors_headers()
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
             self.end_headers()
@@ -3496,6 +3529,7 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
             if not body:
                 self.send_response(200)
                 self.send_header("Content-Type", "video/x-matroska")
+                self._send_cors_headers()
                 self.send_header("Connection", "close")
                 self.end_headers()
                 return
@@ -3509,6 +3543,7 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "video/x-matroska")
+                self._send_cors_headers()
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(first)
@@ -3587,6 +3622,7 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                             if k.lower() == "content-length":
                                 has_cl = True
                             self.send_header(k, v)
+                    self._send_cors_headers()
                     if not has_cl:
                         self.send_header("Connection", "close")
                         self.close_connection = True
@@ -3690,10 +3726,22 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                 return self._serve_cached_hls(path[len(cached_prefix):], body)
             if local_hdr is not None and path.startswith(local_hls_prefix):
                 return self._serve_local_hls(path[len(local_hls_prefix):], body)
+            if path == subtitles_vtt_path:
+                sub = src.selected_subtitle_track()
+                if not sub:
+                    return self._status(404)
+                return self._proxy(src.external_subtitle_url(sub.index, "vtt"), body)
             if path.startswith(src.prefix):
                 return self._proxy(src.upstream_for(self.path), body,
                                    playlist=path.lower().endswith(".m3u8"))
             return self._status(404)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._send_cors_headers()
+            self.send_header("Access-Control-Max-Age", "86400")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_HEAD(self):
             if urllib.parse.urlsplit(self.path).path == "/_internal/raw":
@@ -3818,15 +3866,1012 @@ def start_caffeinate() -> Optional[subprocess.Popen]:
         return None
 
 
+# ==========================================================================
+# Google Cast (CASTV2 + macOS dns-sd)
+# ==========================================================================
+CAST_DEFAULT_PORT = 8009
+CAST_DEFAULT_APP_ID = "CC1AD845"
+CAST_NS_CONNECTION = "urn:x-cast:com.google.cast.tp.connection"
+CAST_NS_HEARTBEAT = "urn:x-cast:com.google.cast.tp.heartbeat"
+CAST_NS_RECEIVER = "urn:x-cast:com.google.cast.receiver"
+CAST_NS_MEDIA = "urn:x-cast:com.google.cast.media"
+
+
+@dataclass
+class CastDevice:
+    name: str
+    host: str
+    port: int = CAST_DEFAULT_PORT
+    model: str = ""
+    uuid: str = ""
+    video_capable: bool = True
+    instance: str = ""
+
+    def addr_str(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{host}:{self.port}" if self.port != CAST_DEFAULT_PORT else host
+
+    def display_label(self) -> str:
+        addr = self.addr_str()
+        meta = []
+        if self.model:
+            meta.append(self.model)
+        if self.name != addr and self.name != self.host:
+            meta.append(addr)
+        suffix = f" ({' · '.join(meta)})" if meta else ""
+        audio_tag = " [audio only]" if not self.video_capable else ""
+        return f"{self.name}{suffix}{audio_tag}"
+
+    def picker_label(self) -> str:
+        return self.display_label()
+
+    def is_loopback(self) -> bool:
+        h = self.host.strip("[]").lower()
+        if h in ("127.0.0.1", "::1", "localhost"):
+            return True
+        try:
+            return ipaddress.ip_address(h).is_loopback
+        except ValueError:
+            return False
+
+
+def parse_cast_target(text: str) -> CastDevice:
+    raw = (text or "").strip()
+    if not raw:
+        raise ValueError("enter a Cast device IP address (e.g. 192.168.1.50)")
+    if "://" in raw:
+        raise ValueError("enter an IP or hostname without http:// (e.g. 192.168.1.50:8009)")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("Cast host must not contain spaces")
+
+    host = ""
+    port = CAST_DEFAULT_PORT
+    if raw.startswith("["):
+        m = re.match(r"^\[([^\]]+)\](?::(\d+))?$", raw)
+        if not m:
+            raise ValueError("invalid IPv6 address (use [::1] or [::1]:8009)")
+        host = m.group(1)
+        if m.group(2) is not None:
+            port = int(m.group(2))
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as e:
+            raise ValueError(f"invalid IPv6 address: {host}") from e
+    elif raw.count(":") > 1:
+        try:
+            ipaddress.IPv6Address(raw)
+        except ValueError as e:
+            raise ValueError(f"invalid IPv6 address: {raw}") from e
+        host = raw
+    elif ":" in raw:
+        host, port_s = raw.rsplit(":", 1)
+        if not host or not port_s.isdigit():
+            raise ValueError("use HOST:PORT (e.g. 192.168.1.50:8009)")
+        port = int(port_s)
+    else:
+        host = raw
+
+    if not (1 <= port <= 65535):
+        raise ValueError("Cast port must be between 1 and 65535")
+
+    is_ip = False
+    try:
+        ipaddress.ip_address(host)
+        is_ip = True
+    except ValueError:
+        pass
+    if not is_ip and not re.match(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$", host):
+        raise ValueError(f"invalid Cast host: {host}")
+
+    name = f"[{host}]:{port}" if (":" in host and port != CAST_DEFAULT_PORT) else (
+        f"{host}:{port}" if port != CAST_DEFAULT_PORT else host
+    )
+    return CastDevice(name=name, host=host, port=port)
+
+
+def _looks_like_cast_host(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw or "://" in raw or any(ch.isspace() for ch in raw):
+        return False
+    try:
+        dev = parse_cast_target(raw)
+    except ValueError:
+        return False
+    try:
+        ipaddress.ip_address(dev.host)
+        return True
+    except ValueError:
+        low = dev.host.lower().rstrip(".")
+        return low == "localhost" or low.endswith(".local")
+
+
+def _unescape_dnssd_bytes(text: str) -> bytes:
+    out = bytearray()
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            if i + 3 < n and text[i + 1:i + 4].isdigit():
+                val = int(text[i + 1:i + 4])
+                if 0 <= val <= 255:
+                    out.append(val)
+                    i += 4
+                    continue
+            out.extend(text[i + 1].encode("utf-8"))
+            i += 2
+        else:
+            out.extend(ch.encode("utf-8"))
+            i += 1
+    return bytes(out)
+
+
+def _unescape_dnssd_text(text: str) -> str:
+    return _unescape_dnssd_bytes(text).decode("utf-8", errors="replace")
+
+
+def _parse_dnssd_txt(line: str) -> dict[str, str]:
+    tokens: list[str] = []
+    cur: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(line[i + 1])
+            i += 2
+            continue
+        if ch in (" ", "\t"):
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if cur:
+        tokens.append("".join(cur))
+
+    txt: dict[str, str] = {}
+    for tok in tokens:
+        if "=" not in tok:
+            continue
+        decoded = _unescape_dnssd_text(tok)
+        k, v = decoded.split("=", 1)
+        if k:
+            txt[k] = v
+    return txt
+
+
+def _run_dnssd_lines(args: list[str], timeout: float, stop_predicate=None) -> list[str]:
+    dnssd = "/usr/bin/dns-sd"
+    if not os.path.exists(dnssd):
+        return []
+    try:
+        proc = subprocess.Popen(
+            [dnssd, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            bufsize=1,
+        )
+    except OSError:
+        return []
+
+    lines: list[str] = []
+    lock = threading.Lock()
+
+    def reader():
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                with lock:
+                    lines.append(line.rstrip("\r\n"))
+        except Exception:
+            pass
+
+    t = threading.Thread(target=reader, name="dns-sd-reader", daemon=True)
+    t.start()
+    deadline = time.monotonic() + timeout
+    grace_deadline: Optional[float] = None
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            if stop_predicate is not None:
+                with lock:
+                    snap = list(lines)
+                if stop_predicate(snap):
+                    if grace_deadline is None:
+                        grace_deadline = min(deadline, time.monotonic() + 0.35)
+                    elif time.monotonic() >= grace_deadline:
+                        break
+            time.sleep(0.05)
+    finally:
+        with contextlib.suppress(Exception):
+            proc.terminate()
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            with contextlib.suppress(Exception):
+                proc.kill()
+                proc.wait(timeout=0.5)
+        t.join(timeout=0.3)
+    with lock:
+        return list(lines)
+
+
+def _resolve_mdns_ipv4(hostname: str, port: int, timeout: float = 1.5) -> Optional[str]:
+    clean = hostname.strip().rstrip(".")
+    if not clean:
+        return None
+    try:
+        infos = socket.getaddrinfo(clean, port, socket.AF_INET, socket.SOCK_STREAM)
+        ips = [str(info[4][0]) for info in infos if info[4]]
+        non_ll = [ip for ip in ips if not ip.startswith("169.254.")]
+        if non_ll:
+            return non_ll[0]
+        if ips:
+            return ips[0]
+    except OSError:
+        pass
+
+    lines = _run_dnssd_lines(
+        ["-G", "v4", hostname],
+        timeout=timeout,
+        stop_predicate=lambda ls: any(re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", l) for l in ls),
+    )
+    for line in lines:
+        if " Add " not in line and not line.startswith("Add "):
+            continue
+        m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", line)
+        if m and m.group(1) != "0.0.0.0":
+            return m.group(1)
+    return None
+
+
+def _lookup_cast_instance(instance: str, timeout: float = 2.0) -> Optional[CastDevice]:
+    lines = _run_dnssd_lines(
+        ["-L", instance, "_googlecast._tcp", "local."],
+        timeout=timeout,
+        stop_predicate=lambda ls: (
+            any("can be reached at" in l for l in ls) and any("=" in l for l in ls)
+        ),
+    )
+    host = ""
+    port = CAST_DEFAULT_PORT
+    txt: dict[str, str] = {}
+    for line in lines:
+        m = re.search(r"can be reached at\s+(\S+):(\d+)\b", line)
+        if m:
+            host = m.group(1)
+            port = int(m.group(2))
+        elif "=" in line and not line.startswith("Lookup "):
+            parsed_txt = _parse_dnssd_txt(line)
+            if parsed_txt:
+                txt.update(parsed_txt)
+    if not host:
+        return None
+    ip = _resolve_mdns_ipv4(host, port) or host.rstrip(".")
+    ca_raw = txt.get("ca", "")
+    video_capable = bool(int(ca_raw) & 1) if ca_raw.isdigit() else True
+    friendly = txt.get("fn") or instance
+    return CastDevice(
+        name=friendly,
+        host=ip,
+        port=port,
+        model=txt.get("md", ""),
+        uuid=txt.get("id", ""),
+        video_capable=video_capable,
+        instance=instance,
+    )
+
+
+def discover_cast_devices(timeout: float = 2.5) -> list[CastDevice]:
+    add_re = re.compile(r"^\S+\s+Add\s+(\d+)\s+\d+\s+\S+\s+_googlecast\._tcp\.?\s+(.+)$")
+
+    def has_final_add(lines: list[str]) -> bool:
+        return any((m := add_re.match(l)) and int(m.group(1)) == 2 for l in lines)
+
+    lines = _run_dnssd_lines(["-B", "_googlecast._tcp", "local."], timeout=timeout,
+                             stop_predicate=has_final_add)
+    instances: list[str] = []
+    seen_inst: set[str] = set()
+    for line in lines:
+        m = add_re.match(line)
+        if not m:
+            continue
+        inst = _unescape_dnssd_text(m.group(2).strip())
+        if inst and inst not in seen_inst:
+            seen_inst.add(inst)
+            instances.append(inst)
+    if not instances:
+        return []
+
+    found: list[CastDevice] = []
+    lock = threading.Lock()
+
+    def worker(inst: str):
+        dev = _lookup_cast_instance(inst)
+        if dev is not None:
+            with lock:
+                found.append(dev)
+
+    threads = [threading.Thread(target=worker, args=(inst,), daemon=True) for inst in instances]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3.0)
+
+    dedup: list[CastDevice] = []
+    seen_addr: set[tuple[str, int]] = set()
+    seen_uuid: set[str] = set()
+    for dev in sorted(found, key=lambda d: (not d.video_capable, d.name.lower(), d.host)):
+        addr_key = (dev.host, dev.port)
+        if addr_key in seen_addr:
+            continue
+        if dev.uuid and dev.uuid in seen_uuid:
+            continue
+        seen_addr.add(addr_key)
+        if dev.uuid:
+            seen_uuid.add(dev.uuid)
+        dedup.append(dev)
+    return dedup
+
+
+def resolve_cast_device(spec: Optional[str], timeout: float = 3.0) -> CastDevice:
+    if spec and _looks_like_cast_host(spec):
+        return parse_cast_target(spec)
+    devices = discover_cast_devices(timeout=timeout)
+    if spec:
+        q = spec.strip().lower()
+        exact = [d for d in devices if d.name.lower() == q or d.instance.lower() == q]
+        matches = exact or [
+            d for d in devices
+            if q in d.name.lower() or q in d.model.lower() or q in d.instance.lower()
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            listing = "\n  ".join(d.display_label() for d in matches)
+            raise ValueError(f'Multiple Google Cast devices match "{spec}":\n  {listing}\n'
+                             "Pass a more specific name or IP with --cast-device.")
+        if devices:
+            listing = "\n  ".join(d.display_label() for d in devices)
+            raise ValueError(f'No Google Cast device matches "{spec}". Found:\n  {listing}')
+        raise ValueError(f'No Google Cast devices found matching "{spec}". '
+                         "Pass --cast-device IP to connect directly.")
+    vid = [d for d in devices if d.video_capable]
+    if len(vid) == 1:
+        return vid[0]
+    if not devices:
+        raise ValueError("No Google Cast devices found on your network. "
+                         "Pass --cast-device IP to connect directly.")
+    listing = "\n  ".join(d.display_label() for d in devices)
+    raise ValueError(f"Multiple Google Cast devices found:\n  {listing}\n"
+                     "Pass --cast-device NAME_OR_IP to pick one.")
+
+
+def _encode_varint(n: int) -> bytes:
+    if n < 0:
+        raise ValueError("negative varint")
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _decode_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        if pos >= len(buf):
+            raise ValueError("truncated varint")
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("varint too long")
+
+
+def encode_cast_message(source_id: str, destination_id: str, namespace: str,
+                        payload: dict | str) -> bytes:
+    if isinstance(payload, str):
+        payload_str = payload
+    else:
+        payload_str = json.dumps(payload, separators=(",", ":"))
+    src_b = source_id.encode("utf-8")
+    dst_b = destination_id.encode("utf-8")
+    ns_b = namespace.encode("utf-8")
+    pl_b = payload_str.encode("utf-8")
+    body = bytearray()
+    body.extend(b"\x08\x00")   # field 1: protocol_version = CASTV2_1_0 (0)
+    body.append(0x12)          # field 2: source_id
+    body.extend(_encode_varint(len(src_b)))
+    body.extend(src_b)
+    body.append(0x1A)          # field 3: destination_id
+    body.extend(_encode_varint(len(dst_b)))
+    body.extend(dst_b)
+    body.append(0x22)          # field 4: namespace
+    body.extend(_encode_varint(len(ns_b)))
+    body.extend(ns_b)
+    body.extend(b"\x28\x00")   # field 5: payload_type = STRING (0)
+    body.append(0x32)          # field 6: payload_utf8
+    body.extend(_encode_varint(len(pl_b)))
+    body.extend(pl_b)
+    return struct.pack(">I", len(body)) + bytes(body)
+
+
+def decode_cast_message(data: bytes) -> dict:
+    pos = 0
+    n = len(data)
+    protocol_version = 0
+    source_id = ""
+    destination_id = ""
+    namespace = ""
+    payload_type = 0
+    payload_raw: str | bytes = ""
+    while pos < n:
+        tag, pos = _decode_varint(data, pos)
+        field = tag >> 3
+        wire = tag & 0x07
+        if wire == 0:
+            val, pos = _decode_varint(data, pos)
+            if field == 1:
+                protocol_version = val
+            elif field == 5:
+                payload_type = val
+        elif wire == 2:
+            length, pos = _decode_varint(data, pos)
+            if pos + length > n:
+                raise ValueError("truncated length-delimited field")
+            chunk = data[pos:pos + length]
+            pos += length
+            if field == 2:
+                source_id = chunk.decode("utf-8", errors="replace")
+            elif field == 3:
+                destination_id = chunk.decode("utf-8", errors="replace")
+            elif field == 4:
+                namespace = chunk.decode("utf-8", errors="replace")
+            elif field == 6:
+                payload_raw = chunk.decode("utf-8", errors="replace")
+            elif field == 7:
+                payload_raw = chunk
+        elif wire == 1:
+            if pos + 8 > n:
+                raise ValueError("truncated 64-bit field")
+            pos += 8
+        elif wire == 5:
+            if pos + 4 > n:
+                raise ValueError("truncated 32-bit field")
+            pos += 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type: {wire}")
+
+    payload: dict | str | bytes = payload_raw
+    if payload_type == 0 and isinstance(payload_raw, str):
+        try:
+            parsed = json.loads(payload_raw)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except json.JSONDecodeError:
+            pass
+    return {
+        "protocol_version": protocol_version,
+        "source_id": source_id,
+        "destination_id": destination_id,
+        "namespace": namespace,
+        "payload_type": payload_type,
+        "payload": payload,
+    }
+
+
+@dataclass
+class CastSnapshot:
+    device_name: str
+    host: str
+    port: int
+    connected: bool
+    state: str
+    current_time: Optional[float]
+    duration: Optional[float]
+    volume: Optional[float]
+    muted: bool
+    error: Optional[str]
+
+
+class CastSession:
+    """Pure-stdlib CASTV2 TLS session targeting the Default Media Receiver (CC1AD845)."""
+
+    def __init__(self, device: CastDevice, log):
+        self.device = device
+        self.log = log
+        self.sender_id = f"sender-{uuid.uuid4().hex[:8]}"
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._send_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._sock: Optional[ssl.SSLSocket] = None
+        self._threads: list[threading.Thread] = []
+        self._req_id = 0
+        self.connected = False
+        self.state = "Connecting"
+        self.transport_id: Optional[str] = None
+        self.session_id: Optional[str] = None
+        self.media_session_id: Optional[int] = None
+        self.current_time: Optional[float] = None
+        self.duration: Optional[float] = None
+        self.playback_rate: float = 1.0
+        self._pos_updated_at: float = 0.0
+        self.volume_level: Optional[float] = None
+        self.muted: bool = False
+        self.error: Optional[str] = None
+
+    def _next_req_id(self) -> int:
+        with self._lock:
+            self._req_id += 1
+            return self._req_id
+
+    def _send(self, destination_id: str, namespace: str, payload: dict) -> bool:
+        with self._lock:
+            sock = self._sock
+        if sock is None:
+            return False
+        frame = encode_cast_message(self.sender_id, destination_id, namespace, payload)
+        with self._send_lock:
+            try:
+                sock.sendall(frame)
+                return True
+            except OSError:
+                return False
+
+    def start_playback(self, stream_url: str, title: str, use_fmp4: bool,
+                       subtitle_vtt_url: Optional[str] = None,
+                       subtitle_label: Optional[str] = None,
+                       subtitle_lang: Optional[str] = None) -> None:
+        t = threading.Thread(
+            target=self._connect_and_load,
+            args=(stream_url, title, use_fmp4, subtitle_vtt_url, subtitle_label, subtitle_lang),
+            name="cast-session",
+            daemon=True,
+        )
+        self._threads.append(t)
+        t.start()
+
+    def _connect_and_load(self, stream_url: str, title: str, use_fmp4: bool,
+                          subtitle_vtt_url: Optional[str],
+                          subtitle_label: Optional[str],
+                          subtitle_lang: Optional[str]) -> None:
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            raw_sock = socket.create_connection((self.device.host, self.device.port), timeout=6.0)
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=self.device.host)
+            tls_sock.settimeout(1.0)
+            if self._stop_event.is_set():
+                with contextlib.suppress(OSError):
+                    tls_sock.close()
+                return
+            with self._cond:
+                self._sock = tls_sock
+                self.connected = True
+                self.state = "Launching"
+                self._cond.notify_all()
+        except Exception as e:
+            msg = f"Couldn't connect to Cast device {self.device.addr_str()}: {_short_error(e)}"
+            with self._cond:
+                self.connected = False
+                self.state = "Error"
+                self.error = msg
+                self._cond.notify_all()
+            self.log(f"WARNING {msg}")
+            return
+
+        t_read = threading.Thread(target=self._reader_loop, name="cast-reader", daemon=True)
+        t_hb = threading.Thread(target=self._heartbeat_loop, name="cast-heartbeat", daemon=True)
+        self._threads.extend([t_read, t_hb])
+        t_read.start()
+        t_hb.start()
+
+        self.log(f"Cast connected to {self.device.display_label()}")
+        self._send("receiver-0", CAST_NS_CONNECTION, {"type": "CONNECT", "origin": {}})
+        self._send("receiver-0", CAST_NS_RECEIVER,
+                   {"type": "GET_STATUS", "requestId": self._next_req_id()})
+        self._send("receiver-0", CAST_NS_RECEIVER, {
+            "type": "LAUNCH",
+            "appId": CAST_DEFAULT_APP_ID,
+            "requestId": self._next_req_id(),
+        })
+
+        deadline = time.monotonic() + 15.0
+        with self._cond:
+            while not self.transport_id and not self.error and not self._stop_event.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cond.wait(rem)
+            transport_id = self.transport_id
+            err = self.error
+            stopped = self._stop_event.is_set()
+        if stopped:
+            return
+        if not transport_id:
+            msg = err or "Timed out launching Default Media Receiver on Cast device"
+            with self._cond:
+                self.state = "Error"
+                self.error = msg
+                self._cond.notify_all()
+            self.log(f"WARNING Cast: {msg}")
+            return
+
+        self._send(transport_id, CAST_NS_CONNECTION, {"type": "CONNECT", "origin": {}})
+        with self._cond:
+            self.state = "Loading"
+            self._cond.notify_all()
+
+        media: dict = {
+            "contentId": stream_url,
+            "streamType": "BUFFERED",
+            "contentType": "application/x-mpegurl",
+            "hlsSegmentFormat": "FMP4" if use_fmp4 else "TS",
+            "hlsVideoSegmentFormat": "FMP4" if use_fmp4 else "MPEG2_TS",
+            "metadata": {
+                "metadataType": 0,
+                "title": title or "Jellyfin Relay",
+            },
+        }
+        load_payload: dict = {
+            "type": "LOAD",
+            "requestId": self._next_req_id(),
+            "autoplay": True,
+            "currentTime": 0,
+            "media": media,
+        }
+        if subtitle_vtt_url:
+            media["tracks"] = [{
+                "trackId": 1,
+                "type": "TEXT",
+                "trackContentId": subtitle_vtt_url,
+                "trackContentType": "text/vtt",
+                "subtype": "SUBTITLES",
+                "name": subtitle_label or "Subtitles",
+                "language": subtitle_lang or "en",
+            }]
+            load_payload["activeTrackIds"] = [1]
+
+        self._send(transport_id, CAST_NS_MEDIA, load_payload)
+        self.log(f"Cast loading HLS ({'fMP4' if use_fmp4 else 'TS'}) on {self.device.name}")
+
+        deadline = time.monotonic() + 15.0
+        with self._cond:
+            while self.media_session_id is None and not self.error and not self._stop_event.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cond.wait(rem)
+            msid = self.media_session_id
+            err = self.error
+            stopped = self._stop_event.is_set()
+        if stopped:
+            return
+        if msid is None:
+            msg = err or "Timed out waiting for Cast media playback to start"
+            with self._cond:
+                self.state = "Error"
+                self.error = msg
+                self._cond.notify_all()
+            self.log(f"WARNING Cast: {msg}")
+        else:
+            self.log(f"Cast playing on {self.device.name} (media session {msid})")
+
+    def _recv_exact(self, sock: ssl.SSLSocket, size: int) -> Optional[bytes]:
+        buf = bytearray()
+        while len(buf) < size:
+            if self._stop_event.is_set():
+                return None
+            try:
+                chunk = sock.recv(size - len(buf))
+            except socket.timeout:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _reader_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._lock:
+                sock = self._sock
+            if sock is None:
+                return
+            hdr = self._recv_exact(sock, 4)
+            if hdr is None:
+                break
+            length = struct.unpack(">I", hdr)[0]
+            if length == 0 or length > 1_048_576:
+                break
+            body = self._recv_exact(sock, length)
+            if body is None:
+                break
+            try:
+                msg = decode_cast_message(body)
+            except ValueError:
+                continue
+            self._handle_message(msg)
+
+        if not self._stop_event.is_set():
+            with self._cond:
+                self.connected = False
+                if self.state != "Error":
+                    self.state = "Disconnected"
+                self._cond.notify_all()
+
+    def _handle_message(self, msg: dict) -> None:
+        ns = msg.get("namespace", "")
+        src_id = msg.get("source_id", "")
+        pl = msg.get("payload")
+        if not isinstance(pl, dict):
+            return
+        mtype = pl.get("type", "")
+
+        if ns == CAST_NS_HEARTBEAT:
+            if mtype == "PING":
+                self._send(src_id or "receiver-0", CAST_NS_HEARTBEAT, {"type": "PONG"})
+            return
+
+        if ns == CAST_NS_CONNECTION:
+            if mtype == "CLOSE" and not self._stop_event.is_set():
+                with self._cond:
+                    if src_id and src_id == self.transport_id:
+                        self.transport_id = None
+                        self.media_session_id = None
+                        self.state = "Closed"
+                    elif src_id == "receiver-0":
+                        self.connected = False
+                        self.state = "Disconnected"
+                    self._cond.notify_all()
+            return
+
+        if ns == CAST_NS_RECEIVER:
+            if mtype == "RECEIVER_STATUS":
+                status = pl.get("status") or {}
+                vol = status.get("volume") or {}
+                apps = status.get("applications") or []
+                with self._cond:
+                    if isinstance(vol.get("level"), (int, float)):
+                        self.volume_level = float(vol["level"])
+                    if isinstance(vol.get("muted"), bool):
+                        self.muted = vol["muted"]
+                    for app in apps:
+                        if app.get("appId") == CAST_DEFAULT_APP_ID:
+                            tid = app.get("transportId")
+                            sid = app.get("sessionId")
+                            if tid:
+                                self.transport_id = str(tid)
+                            if sid:
+                                self.session_id = str(sid)
+                            break
+                    self._cond.notify_all()
+            elif mtype == "LAUNCH_ERROR":
+                reason = str(pl.get("reason") or "unknown")
+                with self._cond:
+                    self.state = "Error"
+                    self.error = f"Cast launch error: {reason}"
+                    self._cond.notify_all()
+                self.log(f"WARNING Cast launch error: {reason}")
+            return
+
+        if ns == CAST_NS_MEDIA:
+            if mtype == "MEDIA_STATUS":
+                items = pl.get("status") or []
+                if not items:
+                    return
+                st = items[0]
+                with self._cond:
+                    if isinstance(st.get("mediaSessionId"), int):
+                        self.media_session_id = st["mediaSessionId"]
+                    pstate = st.get("playerState")
+                    if isinstance(pstate, str) and pstate:
+                        idle_reason = st.get("idleReason")
+                        self.state = (f"IDLE ({idle_reason})"
+                                      if pstate == "IDLE" and idle_reason else pstate)
+                    if isinstance(st.get("currentTime"), (int, float)):
+                        self.current_time = float(st["currentTime"])
+                        self._pos_updated_at = time.monotonic()
+                    if isinstance(st.get("playbackRate"), (int, float)):
+                        self.playback_rate = float(st["playbackRate"])
+                    media = st.get("media")
+                    if isinstance(media, dict) and isinstance(media.get("duration"), (int, float)):
+                        self.duration = float(media["duration"])
+                    vol = st.get("volume")
+                    if isinstance(vol, dict):
+                        if isinstance(vol.get("level"), (int, float)):
+                            self.volume_level = float(vol["level"])
+                        if isinstance(vol.get("muted"), bool):
+                            self.muted = vol["muted"]
+                    self._cond.notify_all()
+            elif mtype in ("LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST"):
+                reason = str(pl.get("detailedErrorCode") or pl.get("reason") or mtype)
+                msg_err = f"Cast {mtype}: {reason}"
+                with self._cond:
+                    self.state = "Error"
+                    self.error = msg_err
+                    self._cond.notify_all()
+                self.log(f"WARNING {msg_err}")
+
+    def _heartbeat_loop(self) -> None:
+        ticks = 0
+        while not self._stop_event.wait(5.0):
+            self._send("receiver-0", CAST_NS_HEARTBEAT, {"type": "PING"})
+            ticks += 1
+            if ticks % 2 == 0:
+                with self._lock:
+                    tid = self.transport_id
+                    msid = self.media_session_id
+                if tid and msid is not None:
+                    self._send(tid, CAST_NS_MEDIA, {
+                        "type": "GET_STATUS",
+                        "requestId": self._next_req_id(),
+                    })
+
+    def _estimated_position(self) -> Optional[float]:
+        pos = self.current_time
+        if pos is None:
+            return None
+        if self.state == "PLAYING" and self._pos_updated_at > 0:
+            pos += max(0.0, time.monotonic() - self._pos_updated_at) * self.playback_rate
+        if self.duration is not None and self.duration > 0:
+            pos = min(pos, self.duration)
+        return max(0.0, pos)
+
+    def toggle_pause(self) -> bool:
+        with self._lock:
+            tid = self.transport_id
+            msid = self.media_session_id
+            state = self.state
+        if not tid or msid is None:
+            self.log("WARNING Cast isn't ready yet")
+            return False
+        cmd = "PAUSE" if state == "PLAYING" else "PLAY"
+        ok = self._send(tid, CAST_NS_MEDIA, {
+            "type": cmd,
+            "mediaSessionId": msid,
+            "requestId": self._next_req_id(),
+        })
+        if ok:
+            self.log(f"Cast: {cmd.title()}")
+        return ok
+
+    def seek_relative(self, delta_secs: float) -> bool:
+        with self._lock:
+            tid = self.transport_id
+            msid = self.media_session_id
+            pos = self._estimated_position()
+            dur = self.duration
+        if not tid or msid is None:
+            self.log("WARNING Cast isn't ready yet")
+            return False
+        target = max(0.0, (pos or 0.0) + delta_secs)
+        if dur is not None and dur > 1.0:
+            target = min(target, dur - 1.0)
+        ok = self._send(tid, CAST_NS_MEDIA, {
+            "type": "SEEK",
+            "mediaSessionId": msid,
+            "currentTime": round(target, 2),
+            "requestId": self._next_req_id(),
+        })
+        if ok:
+            self.log(f"Cast: seek to {fmt_duration(target)}")
+        return ok
+
+    def adjust_volume(self, delta: float) -> bool:
+        with self._lock:
+            base = self.volume_level if self.volume_level is not None else 0.5
+        new_level = round(max(0.0, min(1.0, base + delta)), 2)
+        ok = self._send("receiver-0", CAST_NS_RECEIVER, {
+            "type": "SET_VOLUME",
+            "volume": {"level": new_level},
+            "requestId": self._next_req_id(),
+        })
+        if ok:
+            with self._lock:
+                self.volume_level = new_level
+            self.log(f"Cast: volume {int(round(new_level * 100))}%")
+        return ok
+
+    def toggle_mute(self) -> bool:
+        with self._lock:
+            new_muted = not self.muted
+        ok = self._send("receiver-0", CAST_NS_RECEIVER, {
+            "type": "SET_VOLUME",
+            "volume": {"muted": new_muted},
+            "requestId": self._next_req_id(),
+        })
+        if ok:
+            with self._lock:
+                self.muted = new_muted
+            self.log("Cast: muted" if new_muted else "Cast: unmuted")
+        return ok
+
+    def snapshot(self) -> CastSnapshot:
+        with self._lock:
+            return CastSnapshot(
+                device_name=self.device.name,
+                host=self.device.host,
+                port=self.device.port,
+                connected=self.connected,
+                state=self.state,
+                current_time=self._estimated_position(),
+                duration=self.duration,
+                volume=self.volume_level,
+                muted=self.muted,
+                error=self.error,
+            )
+
+    def stop_and_close(self) -> None:
+        with self._cond:
+            tid = self.transport_id
+            sid = self.session_id
+            msid = self.media_session_id
+            sock = self._sock
+            already_stopped = self._stop_event.is_set()
+        if not already_stopped and sock is not None:
+            if tid and msid is not None:
+                self._send(tid, CAST_NS_MEDIA, {
+                    "type": "STOP",
+                    "mediaSessionId": msid,
+                    "requestId": self._next_req_id(),
+                })
+            if sid:
+                self._send("receiver-0", CAST_NS_RECEIVER, {
+                    "type": "STOP",
+                    "sessionId": sid,
+                    "requestId": self._next_req_id(),
+                })
+            if tid:
+                self._send(tid, CAST_NS_CONNECTION, {"type": "CLOSE"})
+            self._send("receiver-0", CAST_NS_CONNECTION, {"type": "CLOSE"})
+
+        self._stop_event.set()
+        with self._cond:
+            self.connected = False
+            self._sock = None
+            self._cond.notify_all()
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+        for t in self._threads:
+            t.join(timeout=1.5)
+
+
 class RelayServer:
     """Owns the HTTP server thread. Raises OSError (port busy) or RuntimeError."""
 
-    def __init__(self, mode: str, src: JellyfinSource, log):
+    def __init__(self, mode: str, src: JellyfinSource, log,
+                 cast_device: Optional[CastDevice] = None):
         self.mode, self.src, self.log = mode, src, log
+        self.cast_device: Optional[CastDevice] = cast_device
+        self.cast_session: Optional[CastSession] = None
         self.lan_ip = get_lan_ip()
         if mode == "airplay" and not self.lan_ip:
             raise RuntimeError("Couldn't detect this Mac's Wi-Fi IP. AirPlay needs it (the TV "
                                "can't reach 'localhost'). Check Wi-Fi or use URL mode.")
+        if mode == "cast" and not self.lan_ip and not (cast_device and cast_device.is_loopback()):
+            raise RuntimeError("Couldn't detect this Mac's Wi-Fi IP. Google Cast needs it so your "
+                               "TV can reach this Mac. Check Wi-Fi or use URL mode.")
         self.session_dir: Optional[Path] = None
         self.hls_buffer: Optional[DiskHlsBuffer] = None
         self.file_buffer: Optional[DiskFileBuffer] = None
@@ -3894,11 +4939,60 @@ class RelayServer:
     def local_player_url(self) -> str:
         return f"{self.local_base}/player"
 
+    def cast_base_for(self, device: CastDevice) -> str:
+        return self.local_base if device.is_loopback() else self.base
+
+    def cast_stream_url(self, device: CastDevice) -> str:
+        return f"{self.cast_base_for(device)}{self.src.prefix}master.m3u8"
+
+    def cast_subtitle_info(self, device: CastDevice) -> tuple[Optional[str], Optional[str], Optional[str]]:
+        if self.src.s.video_codec != "direct" or self.src.dr_plan == "hdr_to_sdr_tonemap":
+            return (None, None, None)
+        sub = self.src.selected_subtitle_track()
+        if not sub or not sub.is_text:
+            return (None, None, None)
+        vtt_url = f"{self.cast_base_for(device)}{self.src.prefix}subtitles.vtt"
+        return (vtt_url, sub.label, sub.language or "en")
+
+    def start_cast(self, device: CastDevice) -> None:
+        self.stop_cast()
+        self.cast_device = device
+        if self.hls_buffer is not None:
+            self.hls_buffer.start()
+        sub_url, sub_label, sub_lang = self.cast_subtitle_info(device)
+        session = CastSession(device, self.log)
+        self.cast_session = session
+        session.start_playback(
+            stream_url=self.cast_stream_url(device),
+            title=self.src.title or "Jellyfin Relay",
+            use_fmp4=self.src.uses_fmp4_hls(),
+            subtitle_vtt_url=sub_url,
+            subtitle_label=sub_label,
+            subtitle_lang=sub_lang,
+        )
+
+    def stop_cast(self) -> None:
+        session = self.cast_session
+        self.cast_session = None
+        if session is not None:
+            session.stop_and_close()
+
+    def cast_snapshot(self) -> Optional[CastSnapshot]:
+        session = self.cast_session
+        return session.snapshot() if session is not None else None
+
     def endpoints(self):
         b = self.base
         buffered_hls_vlc = (self.src.s.buffer_mode == "disk"
                             and (self.hls_buffer is not None or self.local_hdr is not None)
                             and not self.src.is_static_direct())
+        if self.mode == "cast" or self.cast_session is not None:
+            dev_label = self.cast_device.display_label() if self.cast_device else "No device selected"
+            vlc_val = (f"{b}   (buffered HLS - seekable)" if buffered_hls_vlc
+                       else f"{b}   (or {b}/stream.mkv)")
+            return [("Google Cast", dev_label),
+                    ("HLS (cast URL)", f"{b}{self.src.prefix}master.m3u8"),
+                    ("VLC / browser", vlc_val)]
         if self.mode == "airplay":
             vlc_val = (f"{b}   (buffered HLS - seekable)" if buffered_hls_vlc
                        else f"{b}   (or {b}/stream.mkv)")
@@ -3939,8 +5033,11 @@ class RelayServer:
                 self.log(f"WARNING couldn't start Mac HDR transcoder: {e}")
         if self.mode == "airplay":
             open_in_safari(self.player_url)
+        elif self.mode == "cast" and self.cast_device is not None:
+            self.start_cast(self.cast_device)
 
     def stop(self) -> None:
+        self.stop_cast()
         if self._caffeinate is not None:
             proc = self._caffeinate
             self._caffeinate = None
@@ -4107,13 +5204,15 @@ def make_sparkline(history: list[int], width: int) -> str:
 
 class TUI:
     def __init__(self, scr, settings: StreamSettings, mode: str, store: PresetStore,
-                 cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None):
+                 cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None,
+                 cast_device: Optional[CastDevice] = None):
         self.scr = scr
         self.settings = settings
         self.mode = mode
         self.store = store
         self.cli_api_key = (cli_api_key or "").strip()
         self.cli_server_url = (cli_server_url or "").strip()
+        self.cast_device: Optional[CastDevice] = cast_device
         self.url = ""
         self.url_api_key = ""
         self.stream_origin = ""           # "" | "url" | "search"
@@ -4195,6 +5294,11 @@ class TUI:
         if self.url:
             return self.url
         return "‹ press Enter (or u) to paste a URL or search Jellyfin ›"
+
+    def cast_device_label(self) -> str:
+        if self.cast_device:
+            return self.cast_device.display_label()
+        return "‹ press Enter (or g) to scan for Cast devices or enter IP ›"
 
     def server_label(self) -> str:
         if self.cli_server_url:
@@ -4285,11 +5389,17 @@ class TUI:
         abit_val = "Original (Audio is Direct)" if a_direct else fmt_kbps(s.audio_bitrate)
         bahead_val = "— (Live proxy)" if b_live else fmt_buffer_ahead(s.buffer_ahead_mins)
         dlcap_val = "— (Live proxy)" if b_live else fmt_download_limit(s.download_limit_bps)
-        return [
+        source_rows = [
             ("header", "Source", ""),
             ("mode", "Mode", MODES[self.mode]),
+        ]
+        if self.mode == "cast":
+            source_rows.append(("castdev", "Cast device", self.cast_device_label()))
+        source_rows.extend([
             ("stream", "Stream", self.stream_label()),
             ("title", "Title", self.title_label()),
+        ])
+        return source_rows + [
             ("header", "Stream settings", ""),
             ("codec", "Video codec", CODECS[s.video_codec]),
             ("resolution", "Resolution", res_val),
@@ -4370,6 +5480,7 @@ class TUI:
                 lab_attr = (self.a("accent") if key == "start"
                             else self.a("dim") if (key == "title" or locked) else curses.A_NORMAL)
                 dim_val = ((key == "stream" and not self.parsed)
+                           or (key == "castdev" and not self.cast_device)
                            or key in ("presets", "server", "apikey", "uninstall")
                            or locked)
                 val_attr = (self.a("warn") if (key == "apikey" and not self.effective_api_key())
@@ -4390,7 +5501,8 @@ class TUI:
             pass
         put(scr, h - 2, 1, ell(self.status, w - 2), self.a(self.status_kind))
         ep_hint = "  n/N ep" if self.episode_context else ""
-        put(scr, h - 1, 1, ell(f"↑↓ move  ←→ change  Enter select  u stream  / search{ep_hint}  "
+        cast_hint = "  g cast" if self.mode == "cast" else ""
+        put(scr, h - 1, 1, ell(f"↑↓ move  ←→ change  Enter select  u stream  / search{ep_hint}{cast_hint}  "
                                "d HDR/SDR  b buffer  a audio  t subs  p presets  k key  s start  q quit", w - 2),
             self.a("dim"))
         scr.noutrefresh()
@@ -4406,12 +5518,14 @@ class TUI:
         return win
 
     # ---------------------------------------------------------------- widgets
-    def pick(self, title, options, current=0, hint="↑↓ move   Enter select   Esc cancel"):
+    def pick(self, title, options, current=0, hint="↑↓ move   Enter select   Esc cancel",
+             bg_draw=None):
         if not options:
             return None
+        draw_bg = bg_draw or self.draw_home
         sel, top = max(0, min(current, len(options) - 1)), 0
         while True:
-            self.draw_home()
+            draw_bg()
             h, w = self.scr.getmaxyx()
             bw = min(w - 4, max(44, len(title) + 8, max(len(o) for o in options) + 8))
             bh = min(h - 2, len(options) + 4)
@@ -4453,7 +5567,8 @@ class TUI:
             elif ch in ("\x1b", "q"):
                 return None
 
-    def prompt_text(self, title, initial="", hint="", validate=None):
+    def prompt_text(self, title, initial="", hint="", validate=None, bg_draw=None):
+        draw_bg = bg_draw or self.draw_home
         buf, error = list(initial), ""
         try:
             curses.curs_set(1)
@@ -4461,7 +5576,7 @@ class TUI:
             pass
         try:
             while True:
-                self.draw_home()
+                draw_bg()
                 h, w = self.scr.getmaxyx()
                 bw = min(w - 4, 100)
                 win = self._box(8, bw, title)
@@ -4534,8 +5649,8 @@ class TUI:
             if ch in ("n", "N", "\x1b", "\n", "\r", curses.KEY_ENTER):
                 return False
 
-    def busy(self, message):
-        self.draw_home()
+    def busy(self, message, bg_draw=None):
+        (bg_draw or self.draw_home)()
         self._message_box("Please wait", message, "", None)
 
     # ---------------------------------------------------------------- main loop
@@ -4584,6 +5699,12 @@ class TUI:
                 self.step_episode(-1)
             elif ch in ("m", "M"):
                 self.cycle("mode", 1)
+            elif ch in ("g", "G"):
+                dev = self.pick_cast_device()
+                if isinstance(dev, CastDevice):
+                    self.cast_device = dev
+                    self.mode = "cast"
+                    self.flash(f"Google Cast target set to {dev.display_label()}.", "ok")
             elif ch in ("q", "Q"):
                 return None
             if action:
@@ -4673,6 +5794,11 @@ class TUI:
             i = self.pick("Streaming mode", [MODES[k] for k in keys], keys.index(self.mode))
             if i is not None:
                 self.mode = keys[i]
+        elif key == "castdev":
+            dev = self.pick_cast_device()
+            if isinstance(dev, CastDevice):
+                self.cast_device = dev
+                self.flash(f"Google Cast target set to {dev.display_label()}.", "ok")
         elif key == "stream":
             self.choose_stream_source()
         elif key == "search_direct":
@@ -5115,11 +6241,59 @@ class TUI:
         if i is not None:
             self.settings.subtitle_index = None if i == 0 else tracks[i - 1].index
 
+    def pick_cast_device(self, allow_disconnect: bool = False, bg_draw=None):
+        while True:
+            self.busy("Scanning local network for Google Cast devices…", bg_draw=bg_draw)
+            devices = discover_cast_devices(timeout=2.5)
+            opts = [d.picker_label() for d in devices]
+            rescan_idx = len(opts)
+            opts.append("↻  Scan again…")
+            manual_idx = len(opts)
+            opts.append("Enter Cast IP address manually…")
+            disconnect_idx = -1
+            if allow_disconnect:
+                disconnect_idx = len(opts)
+                opts.append("■  Disconnect Cast")
+            cur = 0
+            if self.cast_device:
+                for i, d in enumerate(devices):
+                    if d.host == self.cast_device.host and d.port == self.cast_device.port:
+                        cur = i
+                        break
+            title = (f"Google Cast devices ({len(devices)} found)"
+                     if devices else "Google Cast devices (none found)")
+            idx = self.pick(title, opts, cur, bg_draw=bg_draw)
+            if idx is None:
+                return None
+            if idx == rescan_idx:
+                continue
+            if idx == manual_idx:
+                initial = self.cast_device.addr_str() if self.cast_device else ""
+                text = self.prompt_text(
+                    "Google Cast IP address",
+                    initial,
+                    "e.g. 192.168.1.50 or 192.168.1.50:8009",
+                    _validator(parse_cast_target),
+                    bg_draw=bg_draw,
+                )
+                if text is not None:
+                    return parse_cast_target(text)
+                continue
+            if idx == disconnect_idx:
+                return "disconnect"
+            return devices[idx]
+
     # ---------------------------------------------------------------- streaming
     def start(self):
         if not self.parsed:
             self.flash("Choose a Stream first (press u to paste a URL or / to search).", "err")
             return
+        if self.mode == "cast" and self.cast_device is None:
+            dev = self.pick_cast_device()
+            if not isinstance(dev, CastDevice):
+                self.flash("Select a Google Cast device (press g) before starting.", "warn")
+                return
+            self.cast_device = dev
         if not self.effective_api_key():
             self.edit_api_key()
             if not self.effective_api_key():
@@ -5148,8 +6322,9 @@ class TUI:
             logs.append(f"{time.strftime('%H:%M:%S')}  {message}")
 
         self.busy("Starting the relay…")
+        target_cast = self.cast_device if self.mode == "cast" else None
         try:
-            server = RelayServer(self.mode, src, log)
+            server = RelayServer(self.mode, src, log, cast_device=target_cast)
         except OSError as e:
             alt = find_free_port(settings.port) if e.errno == errno.EADDRINUSE else None
             if alt and self.confirm(
@@ -5161,7 +6336,7 @@ class TUI:
                 src.s.port = alt
                 self.busy(f"Starting the relay on port {alt}…")
                 try:
-                    server = RelayServer(self.mode, src, log)
+                    server = RelayServer(self.mode, src, log, cast_device=target_cast)
                 except (OSError, RuntimeError) as e2:
                     self.alert("Can't start", str(e2))
                     return
@@ -5213,6 +6388,37 @@ class TUI:
                 elif ch in ("o", "O"):
                     open_in_safari(server.local_player_url)
                     server.log(f"Opened {server.local_player_url} in Safari")
+                elif ch in ("g", "G"):
+                    self.scr.timeout(-1)
+                    try:
+                        picked = self.pick_cast_device(
+                            allow_disconnect=server.cast_session is not None,
+                            bg_draw=lambda: self.draw_running(server, logs),
+                        )
+                    finally:
+                        self.scr.timeout(500)
+                    if picked == "disconnect":
+                        server.stop_cast()
+                        server.log("Cast disconnected")
+                    elif isinstance(picked, CastDevice):
+                        self.cast_device = picked
+                        if not server.lan_ip and not picked.is_loopback():
+                            server.log("WARNING couldn't detect this Mac's Wi-Fi IP for Cast")
+                        else:
+                            server.start_cast(picked)
+                elif server.cast_session is not None:
+                    if ch in (" ", "p", "P"):
+                        server.cast_session.toggle_pause()
+                    elif ch == curses.KEY_LEFT:
+                        server.cast_session.seek_relative(-15)
+                    elif ch == curses.KEY_RIGHT:
+                        server.cast_session.seek_relative(15)
+                    elif ch in ("+", "="):
+                        server.cast_session.adjust_volume(0.10)
+                    elif ch in ("-", "_"):
+                        server.cast_session.adjust_volume(-0.10)
+                    elif ch in ("m", "M"):
+                        server.cast_session.toggle_mute()
         finally:
             self.scr.timeout(-1)
 
@@ -5258,10 +6464,40 @@ class TUI:
                                "ipconfig getifaddr en0", w - 6), self.a("warn"))
             y += 1
 
+        # Google Cast status
+        cast_snap = server.cast_snapshot()
+        if cast_snap is not None:
+            if h >= 28:
+                y += 1
+            put(scr, y, 2, "GOOGLE CAST", self.a("title"))
+            try:
+                scr.hline(y, 14, curses.ACS_HLINE, max(0, w - 16))
+            except curses.error:
+                pass
+            y += 1
+            c_parts = [cast_snap.device_name, cast_snap.state]
+            if cast_snap.current_time is not None and cast_snap.duration:
+                c_parts.append(f"{fmt_duration(cast_snap.current_time)} / {fmt_duration(cast_snap.duration)}")
+            elif cast_snap.current_time is not None:
+                c_parts.append(fmt_duration(cast_snap.current_time))
+            if cast_snap.muted:
+                c_parts.append("MUTED")
+            elif cast_snap.volume is not None:
+                c_parts.append(f"Vol {int(round(cast_snap.volume * 100))}%")
+            c_attr = (self.a("ok") if cast_snap.state == "PLAYING"
+                      else self.a("err") if cast_snap.state == "Error"
+                      else self.a("warn") if cast_snap.state in ("PAUSED", "BUFFERING", "Disconnected", "Closed")
+                      else curses.A_NORMAL)
+            put(scr, y, 4, ell("  ·  ".join(c_parts), w - 6), c_attr)
+            y += 1
+            if cast_snap.error:
+                put(scr, y, 4, ell(cast_snap.error, w - 6), self.a("err"))
+                y += 1
+
         # Disk buffer telemetry
         snap = server.buffer_snapshot()
         if snap is not None:
-            if h >= 27:
+            if h >= (31 if cast_snap is not None else 27):
                 y += 1
             put(scr, y, 2, "DISK BUFFER", self.a("title"))
             try:
@@ -5351,7 +6587,10 @@ class TUI:
             scr.hline(h - 2, 0, curses.ACS_HLINE, w)
         except curses.error:
             pass
-        footer = "c copy URL   v open VLC   o open Safari   q stop streaming   Ctrl+C stop"
+        if cast_snap is not None:
+            footer = "Space play/pause   ←→ ±15s   +- vol   m mute   g Cast   q stop"
+        else:
+            footer = "c copy URL   v open VLC   o open Safari   g Cast to TV   q stop   Ctrl+C stop"
         put(scr, h - 1, 1, ell(footer, w - 2), self.a("dim"))
         scr.noutrefresh()
         curses.doupdate()
@@ -5419,7 +6658,7 @@ class TUI:
     def uninstall_flow(self):
         if not is_installed():
             self.alert("Not installed", f"{APP_NAME} isn't installed. Install it with:\n"
-                                        f"  python3 {Path(__file__).resolve()} --install", "warn")
+                                        f"  python3 {shlex.quote(str(Path(__file__).resolve()))} --install", "warn")
             return None
         if not self.confirm("Uninstall",
                             f"Remove the '{APP_NAME}' command ({LAUNCHER}) and its directory ({APP_DIR})?"):
@@ -5436,7 +6675,8 @@ class TUI:
 
 
 def run_tui(settings: StreamSettings, mode: str, store: PresetStore,
-            cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None) -> None:
+            cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None,
+            cast_device: Optional[CastDevice] = None) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit("The interactive TUI needs a terminal. Pass a Jellyfin URL to run headless "
                  f"(see {APP_NAME} --help).")
@@ -5447,7 +6687,8 @@ def run_tui(settings: StreamSettings, mode: str, store: PresetStore,
     os.environ.setdefault("ESCDELAY", "25")
     try:
         message = curses.wrapper(
-            lambda scr: TUI(scr, settings, mode, store, cli_api_key, cli_server_url).run()
+            lambda scr: TUI(scr, settings, mode, store, cli_api_key, cli_server_url,
+                            cast_device=cast_device).run()
         )
     except curses.error as e:
         sys.exit(f"Couldn't start the TUI ({e}). Check $TERM, or pass a URL to run headless.")
@@ -5540,8 +6781,20 @@ def list_presets(store: PresetStore) -> None:
     print('\n  * = applied at startup ("default" in presets.json)')
 
 
+def cli_cast_scan() -> None:
+    print("Scanning local network for Google Cast devices...")
+    devices = discover_cast_devices(timeout=3.0)
+    if not devices:
+        print("No Google Cast devices found.")
+        print("Tip: you can also connect directly with --cast-device IP (port defaults to 8009).")
+        return
+    print(f"\nFound {len(devices)} Google Cast device(s):\n")
+    for d in devices:
+        print(f"  - {d.display_label()}")
+
+
 def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore,
-                 api_key: str) -> None:
+                 api_key: str, cast_device: Optional[CastDevice] = None) -> None:
     for warning in store.warnings:
         print(f"Warning (presets.json): {warning}", file=sys.stderr)
     base_url, item_id = parsed
@@ -5564,7 +6817,7 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
         sys.stderr.write(f"  {time.strftime('%H:%M:%S')}  {message}\n")
 
     try:
-        server = RelayServer(mode, src, log)
+        server = RelayServer(mode, src, log, cast_device=cast_device)
     except OSError as e:
         sys.exit(f"Error: can't listen on port {settings.port} ({e.strerror or e}). "
                  "Is another relay already running? Try --port.")
@@ -5595,6 +6848,8 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     if mode == "airplay":
         print("\n  Safari is opening the player - click the AirPlay icon (or 'AirPlay to TV') "
               "and pick your TV.")
+    elif mode == "cast" and cast_device is not None:
+        print(f"\n  Casting HLS stream to {cast_device.display_label()}...")
     print("\nPress Ctrl+C to stop.\n", flush=True)
     server.start()
     try:
@@ -5612,11 +6867,13 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=APP_NAME,
-        description="Relay a Jellyfin video to a TV via URL (VLC / web browser) or AirPlay.",
+        description="Relay a Jellyfin video to a TV via URL (VLC / web browser), AirPlay, or Google Cast.",
         epilog="Run without arguments for the full-screen TUI.")
     p.add_argument("url", nargs="?", help="Jellyfin stream URL - runs headless (no TUI)")
-    p.add_argument("--mode", choices=("url", "airplay"), default="url",
-                   help="streaming mode (default: url)")
+    p.add_argument("--mode", choices=("url", "airplay", "cast"), default=None,
+                   help="streaming mode (default: url, or cast when --cast-device is set)")
+    p.add_argument("--cast-device", metavar="NAME_OR_IP",
+                   help="Google Cast device name or IP[:port] (implies --mode cast)")
     p.add_argument("--preset", metavar="NAME", help="apply a saved preset (see --list-presets)")
     p.add_argument("--codec", type=_argtype(parse_codec),
                    help="direct, h264 or hevc (default: h264)")
@@ -5648,6 +6905,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-key", type=_argtype(parse_api_key), metavar="KEY",
                    help="Jellyfin API key for this run (overrides saved key)")
     g = p.add_argument_group("management")
+    g.add_argument("--cast-scan", action="store_true",
+                   help="scan the local network for Google Cast devices and exit")
     g.add_argument("--search", metavar="QUERY",
                    help="search your Jellyfin library and exit")
     g.add_argument("--set-server", type=_argtype(parse_server_url), metavar="URL",
@@ -5683,6 +6942,9 @@ def main() -> None:
         return
     if args.uninstall:
         cli_uninstall(args.yes, args.keep_presets)
+        return
+    if args.cast_scan:
+        cli_cast_scan()
         return
     store = PresetStore()
     if args.set_server is not None:
@@ -5732,6 +6994,8 @@ def main() -> None:
                   "(use --codec direct to preserve HDR).", file=sys.stderr)
         settings.dynamic_range = "sdr"
 
+    mode = args.mode or ("cast" if args.cast_device else "url")
+
     if args.tracks or args.url:
         if not args.url:
             sys.exit("Error: --tracks needs a Jellyfin URL.")
@@ -5742,9 +7006,21 @@ def main() -> None:
         if args.tracks:
             print_tracks(parsed, api_key)
         else:
-            run_headless(args.mode, parsed, settings, store, api_key)
+            cast_dev = None
+            if mode == "cast":
+                try:
+                    cast_dev = resolve_cast_device(args.cast_device)
+                except ValueError as e:
+                    sys.exit(f"Error: {e}")
+            run_headless(mode, parsed, settings, store, api_key, cast_device=cast_dev)
         return
-    run_tui(settings, args.mode, store, args.api_key, args.server)
+    cast_dev = None
+    if args.cast_device:
+        try:
+            cast_dev = resolve_cast_device(args.cast_device)
+        except ValueError as e:
+            sys.exit(f"Error: {e}")
+    run_tui(settings, mode, store, args.api_key, args.server, cast_device=cast_dev)
 
 
 if __name__ == "__main__":

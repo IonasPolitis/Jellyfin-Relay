@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import fcntl
 import http.client
+import importlib.util
 import json
 import os
 import pty
@@ -8,6 +9,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -16,6 +18,7 @@ import termios
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -198,6 +201,312 @@ def parse_m3u_target(data: bytes) -> str:
         if s and not s.startswith("#"):
             return s
     return ""
+
+
+def _mcast_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | 0x80 if n else b)
+        if not n:
+            return bytes(out)
+
+
+def _mcast_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+
+
+def _mcast_encode(src: str, dst: str, ns: str, payload: dict) -> bytes:
+    body = bytearray(b"\x08\x00")
+    for field_tag, s in ((0x12, src), (0x1A, dst), (0x22, ns)):
+        sb = s.encode("utf-8")
+        body.append(field_tag)
+        body.extend(_mcast_varint(len(sb)))
+        body.extend(sb)
+    body.extend(b"\x28\x00")
+    pb = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    body.append(0x32)
+    body.extend(_mcast_varint(len(pb)))
+    body.extend(pb)
+    return struct.pack(">I", len(body)) + bytes(body)
+
+
+def _mcast_decode(data: bytes) -> dict:
+    pos = 0
+    out = {"source_id": "", "destination_id": "", "namespace": "", "payload": {}}
+    while pos < len(data):
+        tag, pos = _mcast_read_varint(data, pos)
+        field, wire = tag >> 3, tag & 7
+        if wire == 0:
+            _, pos = _mcast_read_varint(data, pos)
+        elif wire == 2:
+            ln, pos = _mcast_read_varint(data, pos)
+            val = data[pos:pos + ln].decode("utf-8", errors="replace")
+            pos += ln
+            if field == 2:
+                out["source_id"] = val
+            elif field == 3:
+                out["destination_id"] = val
+            elif field == 4:
+                out["namespace"] = val
+            elif field == 6:
+                out["payload"] = json.loads(val)
+        elif wire == 1:
+            pos += 8
+        elif wire == 5:
+            pos += 4
+    return out
+
+
+class MockCastReceiver:
+    """Minimal independent TLS CASTV2 receiver with CORS media probing."""
+
+    def __init__(self, port: int = 18009):
+        self.port = port
+        self.cert_dir = Path(tempfile.mkdtemp(prefix="jf_cast_cert_"))
+        temp_dirs.append(self.cert_dir)
+        cert = self.cert_dir / "cert.pem"
+        key = self.cert_dir / "key.pem"
+        openssl = shutil.which("openssl") or "/opt/homebrew/bin/openssl"
+        subprocess.run(
+            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(key), "-out", str(cert),
+             "-days", "1", "-subj", "/CN=127.0.0.1"],
+            check=True, capture_output=True, text=True, timeout=15,
+        )
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(str(cert), str(key))
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.messages: list[dict] = []
+        self.probes: list[dict] = []
+        self.volume = 0.5
+        self.muted = False
+        self.player_state = "IDLE"
+        self.current_time = 0.0
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.thread.start()
+
+    def clear(self):
+        with self.lock:
+            self.messages.clear()
+            self.probes.clear()
+            self.volume = 0.5
+            self.muted = False
+            self.player_state = "IDLE"
+            self.current_time = 0.0
+
+    def close(self):
+        self.stop_event.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=2.0)
+
+    def _http_probe(self, method: str, url: str) -> dict:
+        u = urllib.parse.urlsplit(url)
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=8)
+        try:
+            target = u.path + (f"?{u.query}" if u.query else "")
+            hdrs = {"Origin": "https://www.gstatic.com"}
+            if method == "OPTIONS":
+                hdrs["Access-Control-Request-Method"] = "GET"
+                hdrs["Access-Control-Request-Headers"] = "Range"
+            conn.request(method, target, headers=hdrs)
+            resp = conn.getresponse()
+            body = resp.read()
+            rec = {
+                "method": method,
+                "url": url,
+                "status": resp.status,
+                "acao": resp.getheader("Access-Control-Allow-Origin"),
+                "acam": resp.getheader("Access-Control-Allow-Methods"),
+                "acah": resp.getheader("Access-Control-Allow-Headers"),
+                "ctype": resp.getheader("Content-Type"),
+                "body": body,
+            }
+            with self.lock:
+                self.probes.append(rec)
+            return rec
+        finally:
+            conn.close()
+
+    def _probe_loaded_media(self, media: dict):
+        content_id = media.get("contentId", "")
+        if content_id:
+            self._http_probe("OPTIONS", content_id)
+            master = self._http_probe("GET", content_id)
+            if master["status"] == 200:
+                m_uri = parse_m3u_target(master["body"])
+                if m_uri:
+                    idx_url = urllib.parse.urljoin(content_id, m_uri)
+                    idx = self._http_probe("GET", idx_url)
+                    if idx["status"] == 200:
+                        txt = idx["body"].decode("utf-8", errors="replace")
+                        seg_uri = ""
+                        for line in txt.splitlines():
+                            s = line.strip()
+                            if s.startswith("#EXT-X-MAP:"):
+                                m = re.search(r'URI="([^"]+)"', s)
+                                if m:
+                                    seg_uri = m.group(1)
+                                    break
+                            if s and not s.startswith("#"):
+                                seg_uri = s
+                                break
+                        if seg_uri:
+                            self._http_probe("GET", urllib.parse.urljoin(idx_url, seg_uri))
+        for tr in media.get("tracks") or []:
+            turl = tr.get("trackContentId", "")
+            if turl:
+                self._http_probe("OPTIONS", turl)
+                self._http_probe("GET", turl)
+
+    def _accept_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                raw, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            t = threading.Thread(target=self._handle_client, args=(raw,), daemon=True)
+            t.start()
+
+    def _recv_exact(self, conn, n: int):
+        buf = bytearray()
+        while len(buf) < n and not self.stop_event.is_set():
+            try:
+                chunk = conn.recv(n - len(buf))
+            except socket.timeout:
+                continue
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf) if len(buf) == n else None
+
+    def _handle_client(self, raw):
+        try:
+            conn = self.ctx.wrap_socket(raw, server_side=True)
+            conn.settimeout(0.3)
+        except OSError:
+            raw.close()
+            return
+        send_lock = threading.Lock()
+
+        def send_msg(src, dst, ns, payload):
+            frame = _mcast_encode(src, dst, ns, payload)
+            with send_lock:
+                try:
+                    conn.sendall(frame)
+                except OSError:
+                    pass
+
+        def media_status(dst, req_id=0):
+            send_msg("app-1", dst, "urn:x-cast:com.google.cast.media", {
+                "type": "MEDIA_STATUS",
+                "requestId": req_id,
+                "status": [{
+                    "mediaSessionId": 42,
+                    "playerState": self.player_state,
+                    "currentTime": self.current_time,
+                    "playbackRate": 1.0,
+                    "media": {"duration": 240.0},
+                }],
+            })
+
+        def recv_status(dst, req_id=0, launched=False):
+            status = {"volume": {"level": self.volume, "muted": self.muted}}
+            if launched:
+                status["applications"] = [{
+                    "appId": "CC1AD845",
+                    "sessionId": "sess-1",
+                    "transportId": "app-1",
+                }]
+            send_msg("receiver-0", dst, "urn:x-cast:com.google.cast.receiver", {
+                "type": "RECEIVER_STATUS",
+                "requestId": req_id,
+                "status": status,
+            })
+
+        try:
+            while not self.stop_event.is_set():
+                hdr = self._recv_exact(conn, 4)
+                if not hdr:
+                    break
+                ln = struct.unpack(">I", hdr)[0]
+                body = self._recv_exact(conn, ln)
+                if not body:
+                    break
+                msg = _mcast_decode(body)
+                with self.lock:
+                    self.messages.append(msg)
+                src = msg["source_id"]
+                ns = msg["namespace"]
+                pl = msg["payload"]
+                mt = pl.get("type")
+                req_id = pl.get("requestId", 0)
+                if ns == "urn:x-cast:com.google.cast.tp.heartbeat" and mt == "PING":
+                    send_msg("receiver-0", src, ns, {"type": "PONG"})
+                elif ns == "urn:x-cast:com.google.cast.receiver":
+                    if mt == "GET_STATUS":
+                        recv_status(src, req_id, launched=False)
+                    elif mt == "LAUNCH":
+                        recv_status(src, req_id, launched=True)
+                    elif mt == "SET_VOLUME":
+                        vol = pl.get("volume") or {}
+                        with self.lock:
+                            if "level" in vol:
+                                self.volume = float(vol["level"])
+                            if "muted" in vol:
+                                self.muted = bool(vol["muted"])
+                        recv_status(src, req_id, launched=True)
+                elif ns == "urn:x-cast:com.google.cast.media":
+                    if mt == "LOAD":
+                        try:
+                            self._probe_loaded_media(pl.get("media") or {})
+                        except Exception:
+                            pass
+                        with self.lock:
+                            self.player_state = "PLAYING"
+                            self.current_time = 0.0
+                        media_status(src, req_id)
+                    elif mt == "PAUSE":
+                        with self.lock:
+                            self.player_state = "PAUSED"
+                        media_status(src, req_id)
+                    elif mt == "PLAY":
+                        with self.lock:
+                            self.player_state = "PLAYING"
+                        media_status(src, req_id)
+                    elif mt == "SEEK":
+                        with self.lock:
+                            self.current_time = float(pl.get("currentTime", 0.0))
+                        media_status(src, req_id)
+                    elif mt == "GET_STATUS":
+                        media_status(src, req_id)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 def main():
@@ -519,8 +828,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.7'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.7",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.8'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.8",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -1318,6 +1627,311 @@ def main():
             except OSError:
                 pass
             t_read.join(timeout=1.0)
+
+        # ================================================================
+        # 9) Google Cast (CORS, CASTV2 codec, dns-sd parser, headless & TUI)
+        # ================================================================
+        # 9a) CORS & OPTIONS preflight on Relay (+ /subtitles.vtt route)
+        clear_log()
+        home_cors = make_home()
+        p_cors = start_relay(
+            [URL_NO_KEY, "--api-key", "CORSKEY1",
+             "--subtitle-track", "3", "--port", "18086"],
+            home_cors, port=18086,
+        )
+        try:
+            ok9a_port = True
+            opt_conn = http.client.HTTPConnection("127.0.0.1", 18086, timeout=5)
+            opt_conn.request("OPTIONS", f"{MASTER_PATH}", headers={
+                "Origin": "https://www.gstatic.com",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "Range",
+            })
+            opt_r = opt_conn.getresponse()
+            opt_hdrs = {k.lower(): v for k, v in opt_r.getheaders()}
+            opt_r.read()
+            opt_conn.close()
+            st_m, h_m, _ = fetch(f"http://127.0.0.1:18086{MASTER_PATH}") if ok9a_port else (0, {}, b"")
+            st_i, h_i, _ = fetch(f"http://127.0.0.1:18086/Videos/{ITEM_ID}/cached-hls/index.m3u8") if ok9a_port else (0, {}, b"")
+            st_s, h_s, _ = fetch(f"http://127.0.0.1:18086/Videos/{ITEM_ID}/cached-hls/seg_00000.ts") if ok9a_port else (0, {}, b"")
+            st_vtt, h_vtt, b_vtt = fetch(f"http://127.0.0.1:18086/Videos/{ITEM_ID}/subtitles.vtt") if ok9a_port else (0, {}, b"")
+            h_m = {k.lower(): v for k, v in h_m.items()}
+            h_i = {k.lower(): v for k, v in h_i.items()}
+            h_s = {k.lower(): v for k, v in h_s.items()}
+            h_vtt = {k.lower(): v for k, v in h_vtt.items()}
+            check(
+                "9a) Relay returns CORS headers + 204 OPTIONS preflight on manifests, segments & subtitles.vtt",
+                ok9a_port
+                and opt_r.status == 204
+                and opt_hdrs.get("access-control-allow-origin") == "*"
+                and "OPTIONS" in (opt_hdrs.get("access-control-allow-methods") or "")
+                and "Range" in (opt_hdrs.get("access-control-allow-headers") or "")
+                and st_m == 200 and h_m.get("access-control-allow-origin") == "*"
+                and st_i == 200 and h_i.get("access-control-allow-origin") == "*"
+                and st_s == 200 and h_s.get("access-control-allow-origin") == "*"
+                and st_vtt == 200 and h_vtt.get("access-control-allow-origin") == "*"
+                and b"WEBVTT" in b_vtt,
+                f"opt={opt_r.status}/{opt_hdrs}, m={st_m}/{h_m.get('access-control-allow-origin')}, "
+                f"i={st_i}/{h_i.get('access-control-allow-origin')}, s={st_s}/{h_s.get('access-control-allow-origin')}, "
+                f"vtt={st_vtt}/{h_vtt.get('access-control-allow-origin')}",
+            )
+        finally:
+            stop_proc(p_cors)
+
+        # 9b) CASTV2 protobuf codec, dns-sd TXT parser & Cast target parser
+        spec_mod = importlib.util.spec_from_file_location("jf_relay_v28_mod", APP)
+        assert spec_mod and spec_mod.loader
+        jf_mod = importlib.util.module_from_spec(spec_mod)
+        sys.modules["jf_relay_v28_mod"] = jf_mod
+        spec_mod.loader.exec_module(jf_mod)
+        sample_pl = {"type": "LOAD", "title": "Ελληνικά — 4K", "pad": "x" * 200}
+        wire = jf_mod.encode_cast_message("sender-1", "receiver-0", jf_mod.CAST_NS_MEDIA, sample_pl)
+        wire_len = struct.unpack(">I", wire[:4])[0]
+        # Append unknown fields of wire types 0, 1, 2, 5 to verify forward compatibility
+        extra = b"\x50\x01\x59" + (b"\x00" * 8) + b"\x62\x02hi\x6d" + (b"\x00" * 4)
+        decoded = jf_mod.decode_cast_message(wire[4:] + extra)
+        txt_parsed = jf_mod._parse_dnssd_txt(
+            r"id=abc123 fn=Caf\195\169\ TV md=Chromecast\ Ultra ca=198661"
+        )
+        txt_audio = jf_mod._parse_dnssd_txt(r"fn=Speaker ca=198660")
+        t_v4 = jf_mod.parse_cast_target("192.168.1.50")
+        t_v4p = jf_mod.parse_cast_target("192.168.1.50:8010")
+        t_v6p = jf_mod.parse_cast_target("[::1]:18009")
+        bad_targets = 0
+        for bad in ("", "http://192.168.1.50", "192.168.1.50:99999", "bad host"):
+            try:
+                jf_mod.parse_cast_target(bad)
+            except ValueError:
+                bad_targets += 1
+        check(
+            "9b) CASTV2 codec (Unicode + multi-byte varint + unknown fields), dns-sd TXT & target parser",
+            wire_len == len(wire) - 4
+            and decoded["source_id"] == "sender-1"
+            and decoded["destination_id"] == "receiver-0"
+            and decoded["namespace"] == jf_mod.CAST_NS_MEDIA
+            and decoded["payload"] == sample_pl
+            and txt_parsed.get("fn") == "Café TV"
+            and txt_parsed.get("md") == "Chromecast Ultra"
+            and bool(int(txt_parsed["ca"]) & 1) is True
+            and bool(int(txt_audio["ca"]) & 1) is False
+            and (t_v4.host, t_v4.port) == ("192.168.1.50", 8009)
+            and (t_v4p.host, t_v4p.port) == ("192.168.1.50", 8010)
+            and (t_v6p.host, t_v6p.port) == ("::1", 18009)
+            and bad_targets == 4,
+            f"decoded={decoded}, txt={txt_parsed}, bad={bad_targets}",
+        )
+
+        # 9c) Headless Google Cast (TS HLS + disk buffer + CORS probe + clean STOP)
+        mock_cast = MockCastReceiver(port=18009)
+        try:
+            clear_log()
+            mock_cast.clear()
+            home_c1 = make_home()
+            p_c1 = start_relay(
+                [URL_NO_KEY, "--api-key", "CASTKEY1",
+                 "--mode", "cast", "--cast-device", "127.0.0.1:18009", "--port", "18087"],
+                home_c1, port=18087,
+            )
+            try:
+                deadline = time.monotonic() + 12.0
+                load_msg = None
+                while time.monotonic() < deadline:
+                    with mock_cast.lock:
+                        loads = [m for m in mock_cast.messages if m["payload"].get("type") == "LOAD"]
+                        if loads and any(p["method"] == "GET" and "seg_00000" in p["url"] for p in mock_cast.probes):
+                            load_msg = loads[0]
+                            break
+                    time.sleep(0.1)
+                with mock_cast.lock:
+                    msgs_c1 = list(mock_cast.messages)
+                    probes_c1 = list(mock_cast.probes)
+                seq_types = [(m["destination_id"], m["payload"].get("type")) for m in msgs_c1]
+                launch_ok = any(m["payload"].get("type") == "LAUNCH" and m["payload"].get("appId") == "CC1AD845"
+                                for m in msgs_c1)
+                idx_conn_r = next((i for i, x in enumerate(seq_types) if x == ("receiver-0", "CONNECT")), -1)
+                idx_launch = next((i for i, x in enumerate(seq_types) if x == ("receiver-0", "LAUNCH")), -1)
+                idx_conn_a = next((i for i, x in enumerate(seq_types) if x == ("app-1", "CONNECT")), -1)
+                idx_load = next((i for i, x in enumerate(seq_types) if x == ("app-1", "LOAD")), -1)
+                media_c1 = (load_msg["payload"].get("media") or {}) if load_msg else {}
+                opt_ok_c1 = any(p["method"] == "OPTIONS" and p["status"] == 204 and p["acao"] == "*" for p in probes_c1)
+                seg_ok_c1 = any(p["method"] == "GET" and "seg_00000.ts" in p["url"]
+                                and p["status"] == 200 and p["acao"] == "*" for p in probes_c1)
+            finally:
+                stop_proc(p_c1)
+            time.sleep(0.3)
+            with mock_cast.lock:
+                stop_sent_c1 = any(m["payload"].get("type") == "STOP" for m in mock_cast.messages)
+            dels_c1 = [l for l in read_log() if l.startswith("DELETE /Videos/ActiveEncodings")]
+            check(
+                "9c) Headless Google Cast runs CONNECT->LAUNCH(CC1AD845)->CONNECT->LOAD (TS HLS), CORS ok, clean STOP",
+                load_msg is not None and launch_ok
+                and 0 <= idx_conn_r < idx_launch < idx_conn_a < idx_load
+                and media_c1.get("contentType") == "application/x-mpegurl"
+                and media_c1.get("hlsSegmentFormat") == "TS"
+                and media_c1.get("hlsVideoSegmentFormat") == "MPEG2_TS"
+                and (media_c1.get("metadata") or {}).get("title") == "Test Movie (2023)"
+                and opt_ok_c1 and seg_ok_c1
+                and stop_sent_c1 and len(dels_c1) >= 2 and not session_dirs(home_c1),
+                f"seq={seq_types[:8]}, media={media_c1}, opt={opt_ok_c1}, seg={seg_ok_c1}, "
+                f"stop={stop_sent_c1}, dels={len(dels_c1)}, dirs={session_dirs(home_c1)}",
+            )
+
+            # 9d) Direct HDR fMP4 Google Cast + WebVTT sidecar subtitle + auto --mode cast
+            clear_log()
+            mock_cast.clear()
+            home_c2 = make_home()
+            p_c2 = start_relay(
+                [URL_HDR, "--api-key", "CASTKEY2",
+                 "--cast-device", "127.0.0.1:18009", "--codec", "direct",
+                 "--dynamic-range", "hdr", "--subtitle-track", "2", "--port", "18088"],
+                home_c2, port=18088,
+            )
+            try:
+                deadline = time.monotonic() + 12.0
+                load_hdr = None
+                while time.monotonic() < deadline:
+                    with mock_cast.lock:
+                        loads = [m for m in mock_cast.messages if m["payload"].get("type") == "LOAD"]
+                        if loads and any(p["method"] == "GET" and p["url"].endswith("/subtitles.vtt")
+                                         for p in mock_cast.probes):
+                            load_hdr = loads[0]
+                            break
+                    time.sleep(0.1)
+                with mock_cast.lock:
+                    probes_c2 = list(mock_cast.probes)
+                media_c2 = (load_hdr["payload"].get("media") or {}) if load_hdr else {}
+                tracks_c2 = media_c2.get("tracks") or []
+                vtt_probe = next((p for p in probes_c2
+                                  if p["method"] == "GET" and p["url"].endswith("/subtitles.vtt")), None)
+            finally:
+                stop_proc(p_c2)
+            time.sleep(0.3)
+            with mock_cast.lock:
+                stop_sent_c2 = any(m["payload"].get("type") == "STOP" for m in mock_cast.messages)
+            check(
+                "9d) Direct HDR fMP4 Cast auto-enables --mode cast, sends FMP4 + WebVTT track & CORS ok",
+                load_hdr is not None
+                and media_c2.get("hlsSegmentFormat") == "FMP4"
+                and media_c2.get("hlsVideoSegmentFormat") == "FMP4"
+                and load_hdr["payload"].get("activeTrackIds") == [1]
+                and len(tracks_c2) == 1
+                and tracks_c2[0].get("trackContentId", "").endswith(f"/Videos/{HDR_ID}/subtitles.vtt")
+                and vtt_probe is not None and vtt_probe["status"] == 200
+                and vtt_probe["acao"] == "*" and b"WEBVTT" in vtt_probe["body"]
+                and stop_sent_c2 and not session_dirs(home_c2),
+                f"media={media_c2}, vtt={bool(vtt_probe)}, stop={stop_sent_c2}, dirs={session_dirs(home_c2)}",
+            )
+
+            # 9e) Interactive TUI Google Cast remote controls (PTY)
+            clear_log()
+            mock_cast.clear()
+            home_c3 = make_home()
+            subprocess.run([sys.executable, APP, "--set-api-key", "CASTUI99"],
+                           env=env_for(home_c3), capture_output=True, text=True, timeout=10, check=True)
+            m_fd, s_fd = pty.openpty()
+            fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 100, 0, 0))
+            p_c3 = subprocess.Popen(
+                [sys.executable, APP, "--mode", "cast", "--cast-device", "127.0.0.1:18009",
+                 "--port", "18089"],
+                env=env_for(home_c3, {"TERM": "xterm-256color"}),
+                stdin=s_fd, stdout=s_fd, stderr=s_fd, close_fds=True,
+            )
+            active_procs.append(p_c3)
+            os.close(s_fd)
+            c3_chunks = []
+            c3_lock = threading.Lock()
+
+            def c3_reader():
+                while True:
+                    try:
+                        data = os.read(m_fd, 4096)
+                        if not data:
+                            break
+                        with c3_lock:
+                            c3_chunks.append(data.decode("utf-8", errors="ignore"))
+                    except OSError:
+                        break
+
+            t_c3 = threading.Thread(target=c3_reader, daemon=True)
+            t_c3.start()
+
+            def c3_screen() -> str:
+                with c3_lock:
+                    return strip_ansi("".join(c3_chunks))
+
+            def c3_wait(subs, timeout=8.0, all_req=False) -> bool:
+                dl = time.monotonic() + timeout
+                while time.monotonic() < dl:
+                    txt = c3_screen()
+                    ok = all(s in txt for s in subs) if all_req else any(s in txt for s in subs)
+                    if ok:
+                        return True
+                    if p_c3.poll() is not None:
+                        return False
+                    time.sleep(0.1)
+                return False
+
+            def c3_wait_msg(pred, timeout=5.0) -> bool:
+                dl = time.monotonic() + timeout
+                while time.monotonic() < dl:
+                    with mock_cast.lock:
+                        if any(pred(m) for m in mock_cast.messages):
+                            return True
+                    time.sleep(0.1)
+                return False
+
+            try:
+                ok_home = c3_wait(["Google Cast", "127.0.0.1:18009"], 5.0, all_req=True)
+                os.write(m_fd, b"u")
+                time.sleep(0.3)
+                os.write(m_fd, b"\r")  # Paste Stream URL
+                time.sleep(0.3)
+                os.write(m_fd, URL_NO_KEY.encode("utf-8"))
+                time.sleep(0.2)
+                os.write(m_fd, b"\r")
+                ok_loaded = c3_wait(['Loaded "Test Movie (2023)"'], 8.0)
+                os.write(m_fd, b"s")
+                ok_playing = c3_wait(["GOOGLE CAST", "PLAYING"], 12.0, all_req=True)
+                os.write(m_fd, b" ")
+                ok_pause = c3_wait_msg(lambda m: m["payload"].get("type") == "PAUSE") and c3_wait(["PAUSED"], 5.0)
+                os.write(m_fd, b" ")
+                ok_resume = c3_wait_msg(lambda m: m["payload"].get("type") == "PLAY")
+                os.write(m_fd, b"\x1bOC")
+                ok_seek = c3_wait_msg(lambda m: m["payload"].get("type") == "SEEK"
+                                      and m["payload"].get("currentTime", 0) >= 10)
+                os.write(m_fd, b"+")
+                ok_vol = c3_wait_msg(lambda m: m["payload"].get("type") == "SET_VOLUME"
+                                     and abs((m["payload"].get("volume") or {}).get("level", -1) - 0.6) < 0.01)
+                os.write(m_fd, b"m")
+                ok_mute = c3_wait_msg(lambda m: m["payload"].get("type") == "SET_VOLUME"
+                                      and (m["payload"].get("volume") or {}).get("muted") is True)
+                os.write(m_fd, b"q")
+                ok_stop_msg = c3_wait_msg(lambda m: m["payload"].get("type") == "STOP")
+                ok_stopped = c3_wait(["Stream stopped"], 5.0)
+                time.sleep(0.2)
+                os.write(m_fd, b"q")
+                try:
+                    rc_c3 = p_c3.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    rc_c3 = -999
+                scr_c3 = c3_screen()
+                check(
+                    "9e) TUI Google Cast remote controls (Space pause/play, Right seek, + vol, m mute, q stop)",
+                    ok_home and ok_loaded and ok_playing and ok_pause and ok_resume
+                    and ok_seek and ok_vol and ok_mute and ok_stop_msg and ok_stopped
+                    and rc_c3 == 0 and "Traceback" not in scr_c3 and not session_dirs(home_c3),
+                    f"home={ok_home}, loaded={ok_loaded}, playing={ok_playing}, pause={ok_pause}, "
+                    f"resume={ok_resume}, seek={ok_seek}, vol={ok_vol}, mute={ok_mute}, "
+                    f"stop={ok_stop_msg}, stopped={ok_stopped}, rc={rc_c3}, dirs={session_dirs(home_c3)}",
+                )
+            finally:
+                try:
+                    os.close(m_fd)
+                except OSError:
+                    pass
+                t_c3.join(timeout=1.0)
+        finally:
+            mock_cast.close()
 
     finally:
         for p in active_procs:
