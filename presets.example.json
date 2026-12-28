@@ -10,10 +10,12 @@
       "video_bitrate_mbps": 5,
       "dynamic_range": "sdr",
       "audio_codec": "aac",
+      "audio_channels": "2.0",
       "audio_bitrate_kbps": 192,
       "port": 8080,
       "buffer": "disk",
       "buffer_ahead_mins": 0,
+      "cast_prebuffer_secs": 20,
       "download_limit_mbps": 0
     },
     {
@@ -29,7 +31,18 @@
       "video_bitrate_mbps": 8,
       "dynamic_range": "sdr",
       "audio_codec": "aac",
+      "audio_channels": "2.0",
       "audio_bitrate_kbps": 192
+    },
+    {
+      "name": "1080p - 8 Mbps Surround (E-AC-3 5.1)",
+      "resolution": "1080p",
+      "video_codec": "h264",
+      "video_bitrate_mbps": 8,
+      "dynamic_range": "sdr",
+      "audio_codec": "eac3",
+      "audio_channels": "5.1",
+      "audio_bitrate_kbps": 448
     },
     {
       "name": "720p - Low bandwidth 3 Mbps",

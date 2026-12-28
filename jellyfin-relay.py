@@ -59,7 +59,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.8"
+VERSION = "2.9"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -104,13 +104,84 @@ CODEC_ALIASES = {
 }
 AUDIO_CODECS = {
     "direct": "Direct (no transcode)",
-    "aac": "AAC stereo",
+    "aac": "AAC",
+    "ac3": "Dolby Digital (AC-3)",
+    "eac3": "Dolby Digital Plus (E-AC-3)",
+    "opus": "Opus",
+    "mp3": "MP3 (stereo)",
+}
+AUDIO_CODEC_SHORT = {
+    "aac": "AAC",
+    "ac3": "AC-3",
+    "eac3": "E-AC-3",
+    "opus": "Opus",
+    "mp3": "MP3",
 }
 AUDIO_CODEC_ALIASES = {
     "direct": "direct", "copy": "direct", "original": "direct",
     "passthrough": "direct", "none": "direct",
     "aac": "aac", "mp4a": "aac",
+    "ac3": "ac3", "ac-3": "ac3", "dolby": "ac3", "dd": "ac3", "dolbydigital": "ac3",
+    "eac3": "eac3", "e-ac3": "eac3", "e-ac-3": "eac3", "ec3": "eac3", "ec-3": "eac3",
+    "dd+": "eac3", "ddp": "eac3", "dolbydigitalplus": "eac3",
+    "opus": "opus",
+    "mp3": "mp3", "mpeg": "mp3", "lame": "mp3",
 }
+AUDIO_CHANNELS = {
+    "2.0": "2.0 Stereo",
+    "2.1": "2.1 Stereo + Sub",
+    "2.2": "2.2 Stereo + Dual Sub (2.1 LFE)",
+    "5.1": "5.1 Surround",
+    "5.2": "5.2 Surround + Dual Sub (5.1 LFE)",
+    "7.1": "7.1 Surround",
+    "7.2": "7.2 Surround + Dual Sub (7.1 LFE)",
+}
+AUDIO_CHANNEL_ALIASES = {
+    "2": "2.0", "2.0": "2.0", "stereo": "2.0",
+    "2.1": "2.1", "3": "2.1",
+    "2.2": "2.2",
+    "5.1": "5.1", "6": "5.1", "surround": "5.1",
+    "5.2": "5.2",
+    "7.1": "7.1", "8": "7.1",
+    "7.2": "7.2",
+}
+AUDIO_CHANNEL_COUNTS = {
+    "2.0": 2,
+    "2.1": 3,
+    "2.2": 3,   # Standard codecs encode 1 LFE track; dual-sub AVRs split .1
+    "5.1": 6,
+    "5.2": 6,
+    "7.1": 8,
+    "7.2": 8,
+}
+# Empirically verified against FFmpeg encoders:
+# - aac supports 2, 3 (2.1), 6 (5.1), 8 (7.1)
+# - ac3 / eac3 support 2, 3 (2.1), 6 (5.1) — FFmpeg eac3/ac3 cap at 5.1
+# - libopus supports 2, 6 (5.1), 8 (7.1) — Vorbis mapping family 1 has no 2.1
+# - libmp3lame supports 2 (stereo) only
+AUDIO_CODEC_SUPPORTED_CHANNELS = {
+    "aac": (2, 3, 6, 8),
+    "ac3": (2, 3, 6),
+    "eac3": (2, 3, 6),
+    "opus": (2, 6, 8),
+    "mp3": (2,),
+}
+AUDIO_CODEC_MAX_BITRATE = {
+    "aac": 1_536_000,
+    "ac3": 640_000,
+    "eac3": 1_536_000,
+    "opus": 1_536_000,
+    "mp3": 320_000,
+}
+FFMPEG_AUDIO_ENCODERS = {
+    "aac": "aac",
+    "ac3": "ac3",
+    "eac3": "eac3",
+    "opus": "libopus",
+    "mp3": "libmp3lame",
+}
+DEFAULT_CAST_PREBUFFER_SECS = 20
+CAST_PREBUFFER_CHOICES = [0, 10, 20, 30, 60]
 DYNAMIC_RANGES = {
     "sdr": "SDR (tonemap HDR → SDR)",
     "hdr": "HDR (preserve HDR)",
@@ -124,7 +195,7 @@ DYNAMIC_RANGE_ALIASES = {
 ALLOW_LOCAL_HDR_TRANSCODE = False
 DIRECT_HLS_VIDEO_CODECS = "h264,hevc"
 DIRECT_MKV_VIDEO_CODECS = "h264,hevc,av1,vp9,mpeg4,mpeg2video,vc1"
-DIRECT_HLS_AUDIO_CODECS = "aac,ac3,eac3,alac,mp3"
+DIRECT_HLS_AUDIO_CODECS = "aac,ac3,eac3,opus,alac,mp3"
 DIRECT_MKV_AUDIO_CODECS = "aac,mp3,ac3,eac3,flac,opus,dts,truehd"
 HDR_RANGE_TYPES_HEVC = (
     "SDR,HDR10,HDR10Plus,HLG,DOVI,DOVIWithHDR10,DOVIWithHDR10Plus,"
@@ -136,13 +207,14 @@ FMP4_AUDIO_CODECS = {
     "aac": "mp4a.40.2",
     "ac3": "ac-3",
     "eac3": "ec-3",
+    "opus": "Opus",
     "alac": "alac",
     "flac": "fLaC",
     "mp3": "mp4a.40.34",
 }
 
 VIDEO_BITRATES_MBPS = [1.5, 3, 5, 8, 10, 15, 20, 30, 40]
-AUDIO_BITRATES_KBPS = [128, 192, 256, 320, 384]
+AUDIO_BITRATES_KBPS = [128, 192, 256, 320, 384, 448, 512, 640, 768]
 BUFFER_MODES = {
     "disk": "Disk buffer (download ahead)",
     "live": "Live proxy (no disk cache)",
@@ -184,7 +256,9 @@ Relay one Jellyfin video from your Tailnet to a TV (VLC, TV web browser, AirPlay
 
   jellyfin-relay                         full-screen TUI (paste Stream URL or search library)
   jellyfin-relay "JELLYFIN_STREAM_URL"   headless; add --mode airplay|cast, --cast-device,
-                                         --preset NAME, --codec direct, --audio-codec direct,
+                                         --cast-prebuffer SECS, --preset NAME, --codec direct,
+                                         --audio-codec direct|aac|ac3|eac3|opus|mp3,
+                                         --audio-channels 2.0|2.1|2.2|5.1|5.2|7.1|7.2,
                                          --dynamic-range sdr|hdr, --resolution 1080p,
                                          --buffer disk|live, --no-buffer,
                                          --buffer-ahead MINS, --download-limit MBPS,
@@ -216,11 +290,13 @@ presets.json format
        "dynamic_range": "sdr", "audio_codec": "direct"}
     ]
   }
-  video_codec: direct | h264 | hevc            audio_codec: direct | aac
+  video_codec: direct | h264 | hevc            audio_codec: direct | aac | ac3 | eac3 | opus | mp3
+  audio_channels: 2.0 | 2.1 | 2.2 | 5.1 | 5.2 | 7.1 | 7.2
   dynamic_range: sdr | hdr (default: sdr; hdr requires video_codec: direct)
   resolution: 720p | 1080p | 1440p | 4K        video_bitrate_mbps: 0.5-120
-  audio_bitrate_kbps: 64-640
+  audio_bitrate_kbps: 64-1536 (auto-capped per codec, e.g. MP3 320, AC-3 640)
   buffer: disk | live (default: disk)          buffer_ahead_mins: 0 (full) or 1-600
+  cast_prebuffer_secs: 0 (immediate) or 1-300 (default: 20)
   download_limit_mbps: 0 (unlimited) or 0.5-500
   port (optional): 1024-65535
 """
@@ -239,6 +315,10 @@ def fmt_kbps(bps: int) -> str:
 
 def fmt_buffer_ahead(mins: int) -> str:
     return "Full video" if mins <= 0 else f"{mins} min"
+
+
+def fmt_cast_prebuffer(secs: int) -> str:
+    return "Immediate (no delay)" if secs <= 0 else f"{secs}s (buffer before casting)"
 
 
 def fmt_download_limit(bps: int) -> str:
@@ -397,8 +477,50 @@ def parse_codec(text) -> str:
 def parse_audio_codec(text) -> str:
     key = AUDIO_CODEC_ALIASES.get(str(text).strip().lower())
     if not key:
-        raise ValueError("choose direct or aac")
+        raise ValueError("choose direct, aac, ac3, eac3, opus or mp3")
     return key
+
+
+def parse_audio_channels(text) -> str:
+    key = AUDIO_CHANNEL_ALIASES.get(str(text).strip().lower())
+    if not key:
+        raise ValueError("choose 2.0, 2.1, 2.2, 5.1, 5.2, 7.1 or 7.2")
+    return key
+
+
+def parse_cast_prebuffer(text) -> int:
+    raw = str(text).strip().lower()
+    if raw in ("", "0", "off", "none", "immediate"):
+        return 0
+    raw = re.sub(r"\s*(?:seconds?|secs?|s)$", "", raw)
+    try:
+        secs = int(raw)
+    except ValueError:
+        raise ValueError("cast pre-buffer must be 0 (immediate) or 1-300 seconds") from None
+    if not 0 <= secs <= 300:
+        raise ValueError("cast pre-buffer must be 0 (immediate) or 1-300 seconds")
+    return secs
+
+
+def resolve_audio_channels(audio_codec: str, audio_channels: str) -> tuple[int, Optional[str]]:
+    if audio_codec == "direct":
+        return 6, None
+    req_ch = AUDIO_CHANNEL_COUNTS.get(audio_channels, 2)
+    supported = AUDIO_CODEC_SUPPORTED_CHANNELS.get(audio_codec, (2,))
+    if req_ch in supported:
+        return req_ch, None
+    if audio_codec == "mp3":
+        return 2, "MP3 is stereo-only → 2.0"
+    if audio_codec == "opus" and req_ch == 3:
+        return 6, "Opus has no 2.1 → 5.1 to keep LFE"
+    clamped = max(c for c in supported if c <= req_ch)
+    clamped_name = {2: "2.0", 3: "2.1", 6: "5.1", 8: "7.1"}.get(clamped, f"{clamped}ch")
+    short = AUDIO_CODEC_SHORT.get(audio_codec, audio_codec.upper())
+    return clamped, f"{short} max is {clamped_name}"
+
+
+def effective_audio_bitrate(audio_codec: str, audio_bitrate: int) -> int:
+    return min(audio_bitrate, AUDIO_CODEC_MAX_BITRATE.get(audio_codec, audio_bitrate))
 
 
 def parse_dynamic_range(text) -> str:
@@ -462,8 +584,8 @@ def parse_audio_bitrate(text) -> int:
         kbps = int(float(re.sub(r"\s*kbps$", "", str(text).strip().lower())))
     except ValueError:
         raise ValueError("enter kbps as a number, e.g. 192") from None
-    if not 64 <= kbps <= 640:
-        raise ValueError("audio bitrate must be between 64 and 640 kbps")
+    if not 64 <= kbps <= 1536:
+        raise ValueError("audio bitrate must be between 64 and 1536 kbps")
     return kbps * 1000
 
 
@@ -510,11 +632,13 @@ class StreamSettings:
     video_codec: str = "h264"              # direct | h264 | hevc
     video_bitrate: int = 5_000_000         # bps
     dynamic_range: str = "sdr"             # sdr | hdr
-    audio_codec: str = "aac"               # direct | aac
+    audio_codec: str = "aac"               # direct | aac | ac3 | eac3 | opus | mp3
+    audio_channels: str = "2.0"            # 2.0 | 2.1 | 2.2 | 5.1 | 5.2 | 7.1 | 7.2
     audio_bitrate: int = 192_000           # bps
     port: int = 8080
     buffer_mode: str = "disk"              # disk | live
     buffer_ahead_mins: int = 0             # 0 = full video
+    cast_prebuffer_secs: int = DEFAULT_CAST_PREBUFFER_SECS
     download_limit_bps: int = 0            # 0 = unlimited
     audio_index: Optional[int] = None      # None = Jellyfin's default audio track
     subtitle_index: Optional[int] = None   # None = no subtitles
@@ -530,7 +654,19 @@ class StreamSettings:
     def audio_summary(self) -> str:
         if self.audio_codec == "direct":
             return "Direct (original audio, no transcode)"
-        return f"{fmt_kbps(self.audio_bitrate)} AAC stereo"
+        eff_ch, ch_note = resolve_audio_channels(self.audio_codec, self.audio_channels)
+        eff_ab = effective_audio_bitrate(self.audio_codec, self.audio_bitrate)
+        short = AUDIO_CODEC_SHORT.get(self.audio_codec, self.audio_codec.upper())
+        layout = "2.0 stereo" if self.audio_channels == "2.0" else self.audio_channels
+        notes = []
+        if ch_note:
+            notes.append(ch_note)
+        if eff_ab < self.audio_bitrate:
+            notes.append(f"capped from {fmt_kbps(self.audio_bitrate)}")
+        if self.audio_channels.endswith(".2") and eff_ch >= 3:
+            notes.append("dual-sub AVR splits .1")
+        suffix = f" ({'; '.join(notes)})" if notes else ""
+        return f"{fmt_kbps(eff_ab)} {short} {layout}{suffix}"
 
     def buffer_summary(self) -> str:
         if self.buffer_mode != "disk":
@@ -550,11 +686,13 @@ class Preset:
     video_bitrate: int = 5_000_000
     dynamic_range: str = "sdr"
     audio_codec: str = "aac"
+    audio_channels: str = "2.0"
     audio_bitrate: int = 192_000
     port: Optional[int] = None
     buffer_mode: str = "disk"
     buffer_ahead_mins: int = 0
     download_limit_bps: int = 0
+    cast_prebuffer_secs: Optional[int] = None
 
     @classmethod
     def from_dict(cls, d) -> "Preset":
@@ -566,6 +704,8 @@ class Preset:
         try:
             vcodec = parse_codec(d.get("video_codec", "h264"))
             acodec = parse_audio_codec(d.get("audio_codec", "aac"))
+            raw_ac = d.get("audio_channels")
+            achannels = parse_audio_channels(raw_ac) if raw_ac not in (None, "") else "2.0"
             raw_res = d.get("resolution")
             res = parse_resolution(raw_res) if raw_res not in (None, "") else "4K"
             raw_vb = d.get("video_bitrate_mbps")
@@ -581,9 +721,13 @@ class Preset:
             bahead = parse_buffer_ahead(raw_ba) if raw_ba not in (None, "") else 0
             raw_dl = d.get("download_limit_mbps")
             dlim = parse_download_limit(raw_dl) if raw_dl not in (None, "") else 0
+            raw_cp = d.get("cast_prebuffer_secs")
+            cpb = parse_cast_prebuffer(raw_cp) if raw_cp not in (None, "") else None
             return cls(name=name, resolution=res, video_codec=vcodec, video_bitrate=vbit,
-                       dynamic_range=drange, audio_codec=acodec, audio_bitrate=abit, port=port,
-                       buffer_mode=bmode, buffer_ahead_mins=bahead, download_limit_bps=dlim)
+                       dynamic_range=drange, audio_codec=acodec, audio_channels=achannels,
+                       audio_bitrate=abit, port=port, buffer_mode=bmode,
+                       buffer_ahead_mins=bahead, download_limit_bps=dlim,
+                       cast_prebuffer_secs=cpb)
         except ValueError as e:
             raise ValueError(f'"{name}": {e}') from None
 
@@ -591,9 +735,13 @@ class Preset:
     def from_settings(cls, name: str, s: StreamSettings) -> "Preset":
         return cls(name=name, resolution=s.resolution, video_codec=s.video_codec,
                    video_bitrate=s.video_bitrate, dynamic_range=s.dynamic_range,
-                   audio_codec=s.audio_codec, audio_bitrate=s.audio_bitrate, port=s.port,
+                   audio_codec=s.audio_codec, audio_channels=s.audio_channels,
+                   audio_bitrate=s.audio_bitrate, port=s.port,
                    buffer_mode=s.buffer_mode, buffer_ahead_mins=s.buffer_ahead_mins,
-                   download_limit_bps=s.download_limit_bps)
+                   download_limit_bps=s.download_limit_bps,
+                   cast_prebuffer_secs=(s.cast_prebuffer_secs
+                                        if s.cast_prebuffer_secs != DEFAULT_CAST_PREBUFFER_SECS
+                                        else None))
 
     def to_dict(self) -> dict:
         d: dict = {"name": self.name, "video_codec": self.video_codec}
@@ -604,6 +752,7 @@ class Preset:
         d["dynamic_range"] = self.dynamic_range
         d["audio_codec"] = self.audio_codec
         if self.audio_codec != "direct":
+            d["audio_channels"] = self.audio_channels
             d["audio_bitrate_kbps"] = self.audio_bitrate // 1000
         if self.port is not None:
             d["port"] = self.port
@@ -611,6 +760,8 @@ class Preset:
         d["buffer_ahead_mins"] = self.buffer_ahead_mins
         dl_mbps = self.download_limit_bps / 1_000_000
         d["download_limit_mbps"] = int(dl_mbps) if dl_mbps.is_integer() else dl_mbps
+        if self.cast_prebuffer_secs is not None:
+            d["cast_prebuffer_secs"] = self.cast_prebuffer_secs
         return d
 
     def apply(self, s: StreamSettings) -> None:
@@ -623,12 +774,15 @@ class Preset:
             s.dynamic_range = "sdr"
         s.audio_codec = self.audio_codec
         if self.audio_codec != "direct":
+            s.audio_channels = self.audio_channels
             s.audio_bitrate = self.audio_bitrate
         if self.port is not None:
             s.port = self.port
         s.buffer_mode = self.buffer_mode
         s.buffer_ahead_mins = self.buffer_ahead_mins
         s.download_limit_bps = self.download_limit_bps
+        if self.cast_prebuffer_secs is not None:
+            s.cast_prebuffer_secs = self.cast_prebuffer_secs
 
     def describe(self) -> str:
         if self.video_codec == "direct":
@@ -636,8 +790,13 @@ class Preset:
         else:
             eff_dr = self.dynamic_range.upper() if ALLOW_LOCAL_HDR_TRANSCODE else "SDR"
             vpart = f"{self.resolution}, {CODECS[self.video_codec]}, {fmt_mbps(self.video_bitrate)}, {eff_dr}"
-        apart = ("audio Direct" if self.audio_codec == "direct"
-                 else f"audio {fmt_kbps(self.audio_bitrate)} AAC")
+        if self.audio_codec == "direct":
+            apart = "audio Direct"
+        else:
+            short = AUDIO_CODEC_SHORT.get(self.audio_codec, self.audio_codec.upper())
+            eff_ab = effective_audio_bitrate(self.audio_codec, self.audio_bitrate)
+            ch_part = f" {self.audio_channels}" if self.audio_channels != "2.0" else ""
+            apart = f"audio {fmt_kbps(eff_ab)} {short}{ch_part}"
         extra = f", port {self.port}" if self.port else ""
         if self.buffer_mode == "live":
             extra += ", live proxy"
@@ -646,6 +805,8 @@ class Preset:
                 extra += f", ahead {self.buffer_ahead_mins} min"
             if self.download_limit_bps > 0:
                 extra += f", cap {fmt_mbps(self.download_limit_bps)}"
+        if self.cast_prebuffer_secs is not None:
+            extra += f", cast prebuf {self.cast_prebuffer_secs}s"
         return f"{vpart}, {apart}{extra}"
 
 
@@ -1444,11 +1605,15 @@ class JellyfinSource:
             else:
                 q["audioCodec"] = DIRECT_MKV_AUDIO_CODECS
         else:
+            eff_ch, _ = resolve_audio_channels(self.s.audio_codec, self.s.audio_channels)
+            eff_ab = effective_audio_bitrate(self.s.audio_codec, self.s.audio_bitrate)
             q["allowAudioStreamCopy"] = "false"
-            q["audioCodec"] = "aac"
-            q["audioBitRate"] = self.s.audio_bitrate
-            if for_hls:
-                q["transcodingMaxAudioChannels"] = 2
+            q["audioCodec"] = self.s.audio_codec
+            q["audioBitRate"] = eff_ab
+            q["audioChannels"] = eff_ch
+            q["transcodingMaxAudioChannels"] = eff_ch
+            if for_hls and self.s.audio_codec == "aac" and eff_ch > 2:
+                q["aac-audiochannels"] = str(eff_ch)
 
         if self.s.audio_index is not None:
             q["audioStreamIndex"] = self.s.audio_index
@@ -1467,12 +1632,18 @@ class JellyfinSource:
              "playSessionId": self.mkv_session, "api_key": self.api_key}
         return f"{self.base_url}{self.prefix}stream.mkv?{urllib.parse.urlencode(q)}"
 
+    def effective_audio_channels(self) -> int:
+        if self.s.audio_codec == "direct":
+            return 6
+        return resolve_audio_channels(self.s.audio_codec, self.s.audio_channels)[0]
+
     def uses_fmp4_hls(self) -> bool:
         eff_vcodec = ("h264" if (self.dr_plan == "hdr_to_sdr_tonemap" and self.s.video_codec == "direct")
                       else self.s.video_codec)
         return (self.dr_plan == "hdr_direct"
                 or eff_vcodec in ("direct", "hevc")
-                or self.s.audio_codec == "direct")
+                or self.s.audio_codec in ("direct", "opus", "eac3")
+                or (self.s.audio_codec != "direct" and self.effective_audio_channels() > 2))
 
     def hls_master_url(self) -> str:
         use_fmp4 = self.uses_fmp4_hls()
@@ -2150,6 +2321,49 @@ class DiskHlsBuffer:
                 self.cond.wait(min(0.25, rem))
             return self.ready and not self.failed and not self.unusable
 
+    def wait_buffered_secs(self, target_secs: float, timeout: float = 120.0,
+                           stop_event: Optional[threading.Event] = None,
+                           progress_cb=None) -> tuple[bool, float]:
+        """Wait until at least target_secs (capped to clip length) are buffered contiguously from seg 0."""
+        deadline = time.monotonic() + timeout
+        if progress_cb is not None:
+            progress_cb(0.0, float(target_secs))
+        last_reported = -1
+        while True:
+            rem = deadline - time.monotonic()
+            if stop_event is not None and stop_event.is_set():
+                return False, 0.0
+            with self.cond:
+                if self.failed or self.unusable or self.stop_event.is_set():
+                    return False, 0.0
+                if not self.ready:
+                    if rem <= 0:
+                        return False, 0.0
+                    self.cond.wait(min(0.25, rem))
+                    continue
+                eff_target = min(float(target_secs), self.total_secs) if self.total_secs > 0 else float(target_secs)
+                cap_s = self.src.s.buffer_ahead_mins * 60
+                if cap_s > 0:
+                    eff_target = min(eff_target, float(cap_s))
+                init_ok = self.init is None or self.init["state"] == 1
+                contiguous = 0.0
+                for seg in self.segments:
+                    if seg["state"] != 1:
+                        break
+                    contiguous += seg["dur"]
+                done = (init_ok and contiguous >= eff_target) or self.complete
+            if progress_cb is not None:
+                cur_int = int(contiguous)
+                if cur_int != last_reported or done:
+                    last_reported = cur_int
+                    progress_cb(contiguous, eff_target)
+            if done:
+                return True, contiguous
+            if rem <= 0:
+                return False, contiguous
+            with self.cond:
+                self.cond.wait(min(0.25, max(0.05, deadline - time.monotonic())))
+
     def get_segment(self, name: str, timeout: float = 90.0) -> Optional[Path]:
         if not self.wait_ready(timeout=min(30.0, timeout)):
             return None
@@ -2706,7 +2920,7 @@ class LocalHdrTranscoder:
     def _hls_uses_aac(self) -> tuple[bool, str]:
         """Return (transcode_to_aac, rfc6381_audio_codec_or_empty)."""
         if self.src.s.audio_codec != "direct":
-            return True, "mp4a.40.2"
+            return False, FMP4_AUDIO_CODECS.get(self.src.s.audio_codec, "mp4a.40.2")
         at = self.src.selected_audio_track()
         codec = at.codec if at else ""
         if codec == "aac" and at and at.channels and at.channels > 6:
@@ -2800,7 +3014,10 @@ class LocalHdrTranscoder:
                                  "for fMP4 HDR HLS compatibility")
                     return args + ["-c:a", "aac", "-b:a", "256000", "-ac", "2"]
             return args + ["-c:a", "copy"]
-        return args + ["-c:a", "aac", "-b:a", str(s.audio_bitrate), "-ac", "2"]
+        enc = FFMPEG_AUDIO_ENCODERS.get(s.audio_codec, "aac")
+        eff_ab = effective_audio_bitrate(s.audio_codec, s.audio_bitrate)
+        eff_ch, _ = resolve_audio_channels(s.audio_codec, s.audio_channels)
+        return args + ["-c:a", enc, "-b:a", str(eff_ab), "-ac", str(eff_ch)]
 
     def build_hls_command(self, out_dir: Path) -> list[str]:
         args = self._input_args(use_loopback=True)
@@ -4438,10 +4655,13 @@ class CastSession:
     def start_playback(self, stream_url: str, title: str, use_fmp4: bool,
                        subtitle_vtt_url: Optional[str] = None,
                        subtitle_label: Optional[str] = None,
-                       subtitle_lang: Optional[str] = None) -> None:
+                       subtitle_lang: Optional[str] = None,
+                       hls_buffer: Optional[DiskHlsBuffer] = None,
+                       prebuffer_secs: int = 0) -> None:
         t = threading.Thread(
             target=self._connect_and_load,
-            args=(stream_url, title, use_fmp4, subtitle_vtt_url, subtitle_label, subtitle_lang),
+            args=(stream_url, title, use_fmp4, subtitle_vtt_url, subtitle_label,
+                  subtitle_lang, hls_buffer, prebuffer_secs),
             name="cast-session",
             daemon=True,
         )
@@ -4451,7 +4671,38 @@ class CastSession:
     def _connect_and_load(self, stream_url: str, title: str, use_fmp4: bool,
                           subtitle_vtt_url: Optional[str],
                           subtitle_label: Optional[str],
-                          subtitle_lang: Optional[str]) -> None:
+                          subtitle_lang: Optional[str],
+                          hls_buffer: Optional[DiskHlsBuffer],
+                          prebuffer_secs: int) -> None:
+        if hls_buffer is not None and prebuffer_secs > 0:
+            with self._cond:
+                self.state = f"Pre-buffering 0s / {prebuffer_secs}s"
+                self._cond.notify_all()
+            self.log(f"Cast waiting for {prebuffer_secs}s disk buffer before casting to {self.device.name}...")
+
+            def _on_progress(have_s: float, need_s: float) -> None:
+                need_i = max(1, int(round(need_s))) if need_s > 0 else prebuffer_secs
+                have_i = min(need_i, int(have_s))
+                with self._lock:
+                    if not self._stop_event.is_set():
+                        self.state = f"Pre-buffering {have_i}s / {need_i}s"
+
+            ready, buffered_s = hls_buffer.wait_buffered_secs(
+                prebuffer_secs, timeout=120.0, stop_event=self._stop_event,
+                progress_cb=_on_progress,
+            )
+            if self._stop_event.is_set():
+                return
+            if ready:
+                self.log(f"Cast pre-buffer ready ({int(round(buffered_s))}s cached) — "
+                         f"connecting to {self.device.name}")
+            else:
+                self.log(f"WARNING Cast pre-buffer ended early ({int(round(buffered_s))}s cached) — "
+                         f"connecting to {self.device.name}")
+            with self._cond:
+                self.state = "Connecting"
+                self._cond.notify_all()
+
         try:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             ctx.check_hostname = False
@@ -4969,6 +5220,8 @@ class RelayServer:
             subtitle_vtt_url=sub_url,
             subtitle_label=sub_label,
             subtitle_lang=sub_lang,
+            hls_buffer=self.hls_buffer,
+            prebuffer_secs=self.src.s.cast_prebuffer_secs,
         )
 
     def stop_cast(self) -> None:
@@ -5156,8 +5409,8 @@ def cli_uninstall(yes: bool, keep_presets: bool) -> None:
 # ==========================================================================
 MIN_W, MIN_H = 64, 22
 LABEL_W = 18
-CHOICE_KEYS = {"mode", "codec", "resolution", "vbitrate", "drange", "acodec", "abitrate",
-               "buffer", "bahead", "dlcap", "audio", "subs"}
+CHOICE_KEYS = {"mode", "castbuf", "codec", "resolution", "vbitrate", "drange",
+               "acodec", "achannels", "abitrate", "buffer", "bahead", "dlcap", "audio", "subs"}
 STATIC_KEYS = {"header", "title"}
 
 
@@ -5367,14 +5620,22 @@ class TUI:
         track = next((t for t in self.info.subtitles if t.index == idx), None) if self.info else None
         return f"#{track.index} {track.label}" if track else f"Track #{idx}"
 
+    def audio_channels_label(self) -> str:
+        s = self.settings
+        if s.audio_codec == "direct":
+            return "Original (Audio is Direct)"
+        label = AUDIO_CHANNELS[s.audio_channels]
+        _, note = resolve_audio_channels(s.audio_codec, s.audio_channels)
+        return f"{label}  ({note})" if note else label
+
     def _is_locked_by_direct(self, key: str) -> bool:
         if key in ("resolution", "vbitrate") and self.settings.video_codec == "direct":
             return True
         if key == "drange" and not ALLOW_LOCAL_HDR_TRANSCODE and self.settings.video_codec != "direct":
             return True
-        if key == "abitrate" and self.settings.audio_codec == "direct":
+        if key in ("achannels", "abitrate") and self.settings.audio_codec == "direct":
             return True
-        if key in ("bahead", "dlcap") and self.settings.buffer_mode != "disk":
+        if key in ("bahead", "dlcap", "castbuf") and self.settings.buffer_mode != "disk":
             return True
         return False
 
@@ -5386,15 +5647,24 @@ class TUI:
         b_live = s.buffer_mode != "disk"
         res_val = "Original (Video is Direct)" if v_direct else f"up to {s.resolution}  ({w}x{h})"
         vbit_val = "Original (Video is Direct)" if v_direct else fmt_mbps(s.video_bitrate)
-        abit_val = "Original (Audio is Direct)" if a_direct else fmt_kbps(s.audio_bitrate)
+        if a_direct:
+            abit_val = "Original (Audio is Direct)"
+        else:
+            eff_ab = effective_audio_bitrate(s.audio_codec, s.audio_bitrate)
+            if eff_ab < s.audio_bitrate:
+                abit_val = f"{fmt_kbps(eff_ab)}  (capped for {AUDIO_CODEC_SHORT[s.audio_codec]})"
+            else:
+                abit_val = fmt_kbps(s.audio_bitrate)
         bahead_val = "— (Live proxy)" if b_live else fmt_buffer_ahead(s.buffer_ahead_mins)
         dlcap_val = "— (Live proxy)" if b_live else fmt_download_limit(s.download_limit_bps)
+        castbuf_val = "— (Live proxy)" if b_live else fmt_cast_prebuffer(s.cast_prebuffer_secs)
         source_rows = [
             ("header", "Source", ""),
             ("mode", "Mode", MODES[self.mode]),
         ]
         if self.mode == "cast":
             source_rows.append(("castdev", "Cast device", self.cast_device_label()))
+            source_rows.append(("castbuf", "Cast pre-buffer", castbuf_val))
         source_rows.extend([
             ("stream", "Stream", self.stream_label()),
             ("title", "Title", self.title_label()),
@@ -5406,6 +5676,7 @@ class TUI:
             ("vbitrate", "Video bitrate", vbit_val),
             ("drange", "Dynamic range", self.dynamic_range_label()),
             ("acodec", "Audio codec", AUDIO_CODECS[s.audio_codec]),
+            ("achannels", "Audio channels", self.audio_channels_label()),
             ("abitrate", "Audio bitrate", abit_val),
             ("port", "Port", str(s.port)),
             ("buffer", "Buffer", BUFFER_MODES[s.buffer_mode]),
@@ -5734,11 +6005,11 @@ class TUI:
             self.flash("HDR transcoding is disabled (too slow). Switch Video codec to Direct for HDR.",
                        "warn")
             return True
-        if key == "abitrate" and self.settings.audio_codec == "direct":
-            self.flash("Audio codec is Direct (no audio transcode). Switch Audio codec to AAC stereo first.",
-                       "warn")
+        if key in ("achannels", "abitrate") and self.settings.audio_codec == "direct":
+            self.flash("Audio codec is Direct (no audio transcode). Switch Audio codec to AAC, "
+                       "AC-3, E-AC-3, Opus or MP3 first.", "warn")
             return True
-        if key in ("bahead", "dlcap") and self.settings.buffer_mode != "disk":
+        if key in ("bahead", "dlcap", "castbuf") and self.settings.buffer_mode != "disk":
             self.flash("Buffer is Live proxy (no disk cache). Switch Buffer to Disk buffer first.",
                        "warn")
             return True
@@ -5750,6 +6021,8 @@ class TUI:
         s = self.settings
         if key == "mode":
             self.mode = cycle_value(list(MODES), self.mode, step)
+        elif key == "castbuf":
+            s.cast_prebuffer_secs = cycle_value(CAST_PREBUFFER_CHOICES, s.cast_prebuffer_secs, step)
         elif key == "codec":
             s.video_codec = cycle_value(list(CODECS), s.video_codec, step)
             if not ALLOW_LOCAL_HDR_TRANSCODE and s.video_codec != "direct":
@@ -5763,6 +6036,8 @@ class TUI:
             s.dynamic_range = cycle_value(list(DYNAMIC_RANGES), s.dynamic_range, step)
         elif key == "acodec":
             s.audio_codec = cycle_value(list(AUDIO_CODECS), s.audio_codec, step)
+        elif key == "achannels":
+            s.audio_channels = cycle_value(list(AUDIO_CHANNELS), s.audio_channels, step)
         elif key == "abitrate":
             s.audio_bitrate = cycle_value([k * 1000 for k in AUDIO_BITRATES_KBPS],
                                           s.audio_bitrate, step)
@@ -5799,6 +6074,13 @@ class TUI:
             if isinstance(dev, CastDevice):
                 self.cast_device = dev
                 self.flash(f"Google Cast target set to {dev.display_label()}.", "ok")
+        elif key == "castbuf":
+            value = self._pick_number(
+                "Cast pre-buffer delay", CAST_PREBUFFER_CHOICES, s.cast_prebuffer_secs,
+                fmt_cast_prebuffer, "Custom Cast pre-buffer", str(s.cast_prebuffer_secs),
+                "seconds, 0 = immediate, 1-300 (default: 20)", parse_cast_prebuffer)
+            if value is not None:
+                s.cast_prebuffer_secs = value
         elif key == "stream":
             self.choose_stream_source()
         elif key == "search_direct":
@@ -5841,15 +6123,33 @@ class TUI:
             keys = list(AUDIO_CODECS)
             opts = [
                 "Direct (no transcode) - keeps original audio stream untouched",
-                "AAC stereo - compatible with all TV browsers and AirPlay",
+                "AAC - universal compatibility (2.0, 2.1, 5.1, 7.1)",
+                "Dolby Digital (AC-3) - wide TV/AVR surround support (up to 5.1)",
+                "Dolby Digital Plus (E-AC-3) - modern surround & Chromecast/TVs (up to 5.1)",
+                "Opus - high-efficiency lossy codec (2.0, 5.1, 7.1)",
+                "MP3 - legacy stereo compatibility (2.0 only, max 320 kbps)",
             ]
             i = self.pick("Audio codec", opts, keys.index(s.audio_codec))
             if i is not None:
                 s.audio_codec = keys[i]
+        elif key == "achannels":
+            keys = list(AUDIO_CHANNELS)
+            opts = [
+                "2.0  Stereo (L + R)",
+                "2.1  Stereo + Subwoofer (L + R + LFE)",
+                "2.2  Stereo + Dual Subwoofer (encodes 2.1 LFE; dual-sub AVR splits)",
+                "5.1  Surround (FL + FR + C + LFE + SL + SR)",
+                "5.2  Surround + Dual Subwoofer (encodes 5.1 LFE; dual-sub AVR splits)",
+                "7.1  Surround (5.1 + Rear L/R)",
+                "7.2  Surround + Dual Subwoofer (encodes 7.1 LFE; dual-sub AVR splits)",
+            ]
+            i = self.pick("Audio channels & subwoofer layout", opts, keys.index(s.audio_channels))
+            if i is not None:
+                s.audio_channels = keys[i]
         elif key == "abitrate":
             value = self._pick_number(
                 "Audio bitrate", [k * 1000 for k in AUDIO_BITRATES_KBPS], s.audio_bitrate,
-                fmt_kbps, "Custom audio bitrate", str(s.audio_bitrate // 1000), "kbps, 64-640",
+                fmt_kbps, "Custom audio bitrate", str(s.audio_bitrate // 1000), "kbps, 64-1536",
                 parse_audio_bitrate)
             if value is not None:
                 s.audio_bitrate = value
@@ -6486,7 +6786,10 @@ class TUI:
                 c_parts.append(f"Vol {int(round(cast_snap.volume * 100))}%")
             c_attr = (self.a("ok") if cast_snap.state == "PLAYING"
                       else self.a("err") if cast_snap.state == "Error"
-                      else self.a("warn") if cast_snap.state in ("PAUSED", "BUFFERING", "Disconnected", "Closed")
+                      else self.a("warn") if (
+                          cast_snap.state in ("PAUSED", "BUFFERING", "Disconnected", "Closed")
+                          or cast_snap.state.startswith("Pre-buffering")
+                      )
                       else curses.A_NORMAL)
             put(scr, y, 4, ell("  ·  ".join(c_parts), w - 6), c_attr)
             y += 1
@@ -6830,6 +7133,19 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     if src.video:
         print(f"  Source video     : {src.video.describe()}")
     print(f"  Buffer           : {settings.buffer_summary()}")
+    if mode == "cast":
+        cp_label = ("— (Live proxy)" if settings.buffer_mode != "disk"
+                    else fmt_cast_prebuffer(settings.cast_prebuffer_secs))
+        print(f"  Cast pre-buffer  : {cp_label}")
+    if settings.audio_codec != "direct":
+        _, ch_note = resolve_audio_channels(settings.audio_codec, settings.audio_channels)
+        eff_ab = effective_audio_bitrate(settings.audio_codec, settings.audio_bitrate)
+        if ch_note:
+            print(f"Note: {ch_note}.", file=sys.stderr)
+        if eff_ab < settings.audio_bitrate:
+            print(f"Note: {AUDIO_CODEC_SHORT[settings.audio_codec]} bitrate capped to "
+                  f"{fmt_kbps(eff_ab)} (requested {fmt_kbps(settings.audio_bitrate)}).",
+                  file=sys.stderr)
     if server.session_dir:
         print(f"  Cache            : {server.session_dir}")
     if settings.audio_index is not None:
@@ -6874,6 +7190,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="streaming mode (default: url, or cast when --cast-device is set)")
     p.add_argument("--cast-device", metavar="NAME_OR_IP",
                    help="Google Cast device name or IP[:port] (implies --mode cast)")
+    p.add_argument("--cast-prebuffer", type=_argtype(parse_cast_prebuffer), metavar="SECS",
+                   help=f"seconds to buffer before casting (default: {DEFAULT_CAST_PREBUFFER_SECS}; 0 = immediate)")
     p.add_argument("--preset", metavar="NAME", help="apply a saved preset (see --list-presets)")
     p.add_argument("--codec", type=_argtype(parse_codec),
                    help="direct, h264 or hevc (default: h264)")
@@ -6884,9 +7202,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dynamic-range", type=_argtype(parse_dynamic_range), metavar="RANGE",
                    help="sdr or hdr (default: sdr; hdr requires --codec direct)")
     p.add_argument("--audio-codec", type=_argtype(parse_audio_codec),
-                   help="direct or aac (default: aac)")
+                   help="direct, aac, ac3, eac3, opus or mp3 (default: aac)")
+    p.add_argument("--audio-channels", type=_argtype(parse_audio_channels), metavar="LAYOUT",
+                   help="2.0, 2.1, 2.2, 5.1, 5.2, 7.1 or 7.2 (default: 2.0; ignored when --audio-codec direct)")
     p.add_argument("--audio-bitrate", type=_argtype(parse_audio_bitrate), metavar="KBPS",
-                   help="audio bitrate in kbps (default: 192; ignored when --audio-codec direct)")
+                   help="audio bitrate in kbps, 64-1536 (default: 192; ignored when --audio-codec direct)")
     p.add_argument("--port", type=_argtype(parse_port), help="listen port (default: 8080)")
     p.add_argument("--buffer", type=_argtype(parse_buffer_mode), metavar="MODE",
                    help="disk (download ahead to ~/.jellyfin-relay/cache, default) or live")
@@ -6978,9 +7298,12 @@ def main() -> None:
         preset.apply(settings)
     for attr, value in (("video_codec", args.codec), ("resolution", args.resolution),
                         ("video_bitrate", args.bitrate), ("dynamic_range", args.dynamic_range),
-                        ("audio_codec", args.audio_codec), ("audio_bitrate", args.audio_bitrate),
+                        ("audio_codec", args.audio_codec),
+                        ("audio_channels", args.audio_channels),
+                        ("audio_bitrate", args.audio_bitrate),
                         ("port", args.port), ("buffer_mode", args.buffer),
                         ("buffer_ahead_mins", args.buffer_ahead),
+                        ("cast_prebuffer_secs", args.cast_prebuffer),
                         ("download_limit_bps", args.download_limit),
                         ("audio_index", args.audio_track),
                         ("subtitle_index", args.subtitle_track)):

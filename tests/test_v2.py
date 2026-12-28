@@ -828,8 +828,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.8'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.8",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.9'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.9",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -1732,6 +1732,7 @@ def main():
                  "--mode", "cast", "--cast-device", "127.0.0.1:18009", "--port", "18087"],
                 home_c1, port=18087,
             )
+            err_c1 = ""
             try:
                 deadline = time.monotonic() + 12.0
                 load_msg = None
@@ -1757,7 +1758,7 @@ def main():
                 seg_ok_c1 = any(p["method"] == "GET" and "seg_00000.ts" in p["url"]
                                 and p["status"] == 200 and p["acao"] == "*" for p in probes_c1)
             finally:
-                stop_proc(p_c1)
+                _, err_c1 = stop_proc(p_c1)
             time.sleep(0.3)
             with mock_cast.lock:
                 stop_sent_c1 = any(m["payload"].get("type") == "STOP" for m in mock_cast.messages)
@@ -1773,7 +1774,7 @@ def main():
                 and opt_ok_c1 and seg_ok_c1
                 and stop_sent_c1 and len(dels_c1) >= 2 and not session_dirs(home_c1),
                 f"seq={seq_types[:8]}, media={media_c1}, opt={opt_ok_c1}, seg={seg_ok_c1}, "
-                f"stop={stop_sent_c1}, dels={len(dels_c1)}, dirs={session_dirs(home_c1)}",
+                f"stop={stop_sent_c1}, dels={len(dels_c1)}, dirs={session_dirs(home_c1)}, err={err_c1!r}",
             )
 
             # 9d) Direct HDR fMP4 Google Cast + WebVTT sidecar subtitle + auto --mode cast
@@ -1924,12 +1925,210 @@ def main():
                     f"resume={ok_resume}, seek={ok_seek}, vol={ok_vol}, mute={ok_mute}, "
                     f"stop={ok_stop_msg}, stopped={ok_stopped}, rc={rc_c3}, dirs={session_dirs(home_c3)}",
                 )
+                # 10c checks TUI Cast pre-buffer + Audio channels labels directly from scr_c3
+                ok_10c_tui = ("Cast pre-buffer" in scr_c3 and "20s" in scr_c3
+                              and "Audio channels" in scr_c3 and "2.0 Stereo" in scr_c3)
             finally:
                 try:
                     os.close(m_fd)
                 except OSError:
                     pass
                 t_c3.join(timeout=1.0)
+
+            # ================================================================
+            # 10) v2.9 Lossy audio codecs & surround/subwoofer layouts ({2,5,7}.{1,2})
+            # ================================================================
+            # 10a) Unit tests for parsers, channel/bitrate clamping, and .2 dual-sub notes
+            bad_audio = 0
+            for fn, val in (
+                (jf_mod.parse_audio_codec, "flac"),
+                (jf_mod.parse_audio_channels, "4.1"),
+                (jf_mod.parse_audio_bitrate, "2000"),
+                (jf_mod.parse_cast_prebuffer, "301"),
+            ):
+                try:
+                    fn(val)
+                except ValueError:
+                    bad_audio += 1
+            ch_checks = (
+                jf_mod.resolve_audio_channels("aac", "2.0") == (2, None)
+                and jf_mod.resolve_audio_channels("aac", "2.1") == (3, None)
+                and jf_mod.resolve_audio_channels("aac", "2.2") == (3, None)
+                and jf_mod.resolve_audio_channels("aac", "5.1") == (6, None)
+                and jf_mod.resolve_audio_channels("aac", "5.2") == (6, None)
+                and jf_mod.resolve_audio_channels("aac", "7.1") == (8, None)
+                and jf_mod.resolve_audio_channels("aac", "7.2") == (8, None)
+                and jf_mod.resolve_audio_channels("ac3", "5.1") == (6, None)
+                and jf_mod.resolve_audio_channels("ac3", "7.1")[0] == 6
+                and jf_mod.resolve_audio_channels("eac3", "7.2")[0] == 6
+                and jf_mod.resolve_audio_channels("opus", "2.1")[0] == 6
+                and jf_mod.resolve_audio_channels("opus", "7.2") == (8, None)
+                and jf_mod.resolve_audio_channels("mp3", "5.1")[0] == 2
+            )
+            br_checks = (
+                jf_mod.effective_audio_bitrate("mp3", 448_000) == 320_000
+                and jf_mod.effective_audio_bitrate("ac3", 768_000) == 640_000
+                and jf_mod.effective_audio_bitrate("eac3", 768_000) == 768_000
+                and jf_mod.effective_audio_bitrate("opus", 768_000) == 768_000
+                and jf_mod.effective_audio_bitrate("aac", 768_000) == 768_000
+            )
+            s_52 = jf_mod.StreamSettings(audio_codec="eac3", audio_channels="5.2", audio_bitrate=640_000)
+            check(
+                "10a) Audio codecs, {2,5,7}.{1,2} layouts, dual-sub LFE note, bitrate/channel caps & prebuffer parser",
+                jf_mod.parse_audio_codec("dd+") == "eac3"
+                and jf_mod.parse_audio_codec("AC-3") == "ac3"
+                and jf_mod.parse_audio_codec("opus") == "opus"
+                and jf_mod.parse_audio_codec("mp3") == "mp3"
+                and jf_mod.parse_audio_channels("7.2") == "7.2"
+                and jf_mod.parse_audio_bitrate("768") == 768_000
+                and jf_mod.parse_cast_prebuffer("20s") == 20
+                and jf_mod.parse_cast_prebuffer("immediate") == 0
+                and bad_audio == 4 and ch_checks and br_checks
+                and "dual-sub AVR splits .1" in s_52.audio_summary(),
+                f"bad={bad_audio}, ch={ch_checks}, br={br_checks}, sum={s_52.audio_summary()!r}",
+            )
+
+            # 10b) End-to-end Jellyfin query params for eac3 5.2, opus 7.2, ac3 2.1 (cap), and mp3 (stereo + cap)
+            audio_cases = [
+                (["--audio-codec", "eac3", "--audio-channels", "5.2", "--audio-bitrate", "640", "--port", "18092"],
+                 18092, ("audioCodec=eac3", "audioChannels=6", "transcodingMaxAudioChannels=6",
+                         "audioBitRate=640000", "segmentContainer=mp4")),
+                (["--audio-codec", "opus", "--audio-channels", "7.2", "--audio-bitrate", "512", "--port", "18093"],
+                 18093, ("audioCodec=opus", "audioChannels=8", "transcodingMaxAudioChannels=8",
+                         "audioBitRate=512000", "segmentContainer=mp4")),
+                (["--audio-codec", "ac3", "--audio-channels", "2.1", "--audio-bitrate", "768", "--port", "18094"],
+                 18094, ("audioCodec=ac3", "audioChannels=3", "transcodingMaxAudioChannels=3",
+                         "audioBitRate=640000", "segmentContainer=mp4")),
+                (["--audio-codec", "mp3", "--audio-channels", "5.1", "--audio-bitrate", "448", "--port", "18095"],
+                 18095, ("audioCodec=mp3", "audioChannels=2", "transcodingMaxAudioChannels=2",
+                         "audioBitRate=320000", "segmentContainer=ts")),
+            ]
+            ok_10b = True
+            detail_10b = []
+            for extra_args, port_a, expected in audio_cases:
+                clear_log()
+                home_a = make_home()
+                p_a = start_relay(
+                    [URL_NO_KEY, "--api-key", "AUDKEY1", "--buffer", "live", *extra_args],
+                    home_a, port=port_a,
+                )
+                try:
+                    fetch(f"http://127.0.0.1:{port_a}{MASTER_PATH}")
+                    lines_a = [l for l in read_log() if f"/Videos/{ITEM_ID}/master.m3u8" in l]
+                finally:
+                    stop_proc(p_a)
+                matched = any(all(tok in l for tok in expected) for l in lines_a)
+                if not matched:
+                    ok_10b = False
+                detail_10b.append((port_a, matched, lines_a[:1]))
+            check(
+                "10b) Jellyfin HLS query params for eac3 5.2, opus 7.2, ac3 2.1 (640k cap) & mp3 (2.0/320k cap)",
+                ok_10b,
+                f"cases={detail_10b}",
+            )
+
+            # 10c) Presets + TUI display for v2.9 audio & Cast pre-buffer
+            home_pr = make_home()
+            pr_path = home_pr / ".jellyfin-relay" / "presets.json"
+            pr_path.parent.mkdir(parents=True, exist_ok=True)
+            pr_path.write_text(json.dumps({
+                "default": "SurroundCast",
+                "presets": [{
+                    "name": "SurroundCast",
+                    "resolution": "1080p",
+                    "video_codec": "h264",
+                    "video_bitrate_mbps": 8,
+                    "audio_codec": "eac3",
+                    "audio_channels": "5.2",
+                    "audio_bitrate_kbps": 640,
+                    "cast_prebuffer_secs": 30,
+                }],
+            }), encoding="utf-8")
+            r_pr = subprocess.run([sys.executable, APP, "--list-presets"],
+                                  env=env_for(home_pr), capture_output=True, text=True, timeout=10)
+            check(
+                "10c) Presets parse audio_channels/eac3/cast_prebuffer_secs & TUI shows Cast pre-buffer + Audio channels",
+                r_pr.returncode == 0
+                and "640 kbps E-AC-3 5.2" in r_pr.stdout
+                and "cast prebuf 30s" in r_pr.stdout
+                and ok_10c_tui,
+                f"rc={r_pr.returncode}, out={r_pr.stdout!r}, tui={ok_10c_tui}",
+            )
+
+            # 9f) Google Cast 20s pre-buffer delay gate (holds CONNECT/LAUNCH/LOAD until >=10 segs cached)
+            stop_proc(mock, signal.SIGTERM)
+            mock = start_mock(items_fail=False, extra_env={"MOCK_SEGMENT_DELAY": "0.12"})
+            clear_log()
+            mock_cast.clear()
+            home_c4 = make_home()
+            p_c4 = start_relay(
+                [URL_NO_KEY, "--api-key", "CASTPB20",
+                 "--mode", "cast", "--cast-device", "127.0.0.1:18009", "--port", "18090"],
+                home_c4, port=18090,
+            )
+            try:
+                saw_early_buffering = False
+                premature_cast = False
+                load_after_20s = None
+                segs_at_load = 0
+                dl = time.monotonic() + 15.0
+                while time.monotonic() < dl:
+                    lines_now = read_log()
+                    seg_nums = {
+                        int(m.group(1)) for l in lines_now
+                        if (m := re.search(r"/hls1/main/(\d+)\.ts", l))
+                    }
+                    with mock_cast.lock:
+                        msgs_now = list(mock_cast.messages)
+                    if 1 <= len(seg_nums) <= 8:
+                        saw_early_buffering = True
+                        if msgs_now:
+                            premature_cast = True
+                    loads = [m for m in msgs_now if m["payload"].get("type") == "LOAD"]
+                    if loads:
+                        load_after_20s = loads[0]
+                        segs_at_load = len(seg_nums)
+                        break
+                    time.sleep(0.03)
+            finally:
+                stop_proc(p_c4)
+            check(
+                "9f) Google Cast delays CONNECT/LAUNCH/LOAD until at least 20s (10x2s segs) are buffered",
+                saw_early_buffering and not premature_cast
+                and load_after_20s is not None and segs_at_load >= 10,
+                f"early={saw_early_buffering}, premature={premature_cast}, "
+                f"loaded={load_after_20s is not None}, segs_at_load={segs_at_load}",
+            )
+
+            # 9g) Google Cast pre-buffer caps cleanly to short clip length (4x2s = 8s < 20s)
+            stop_proc(mock, signal.SIGTERM)
+            mock = start_mock(items_fail=False, extra_env={"MOCK_SEGMENTS": "4"})
+            clear_log()
+            mock_cast.clear()
+            home_c5 = make_home()
+            p_c5 = start_relay(
+                [URL_NO_KEY, "--api-key", "CASTSHRT",
+                 "--mode", "cast", "--cast-device", "127.0.0.1:18009", "--port", "18091"],
+                home_c5, port=18091,
+            )
+            err_c5 = ""
+            try:
+                dl = time.monotonic() + 8.0
+                load_short = None
+                while time.monotonic() < dl:
+                    with mock_cast.lock:
+                        loads = [m for m in mock_cast.messages if m["payload"].get("type") == "LOAD"]
+                        if loads:
+                            load_short = loads[0]
+                            break
+                    time.sleep(0.05)
+            finally:
+                _, err_c5 = stop_proc(p_c5)
+            check(
+                "9g) Google Cast pre-buffer caps cleanly on short clip (8s < 20s) without stalling",
+                load_short is not None and not session_dirs(home_c5),
+                f"loaded={load_short is not None}, dirs={session_dirs(home_c5)}, err={err_c5!r}",
+            )
         finally:
             mock_cast.close()
 

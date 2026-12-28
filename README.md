@@ -5,10 +5,10 @@ A zero-dependency Python terminal app and HTTP relay for streaming a single Jell
 ## Features
 
 - **Full-screen curses TUI & headless CLI** — run `jellyfin-relay` for the interactive interface or pass a URL and flags for scripting.
-- **Google Cast (Chromecast / Google TV)** — zero-dependency pure-stdlib CASTV2 TLS client with macOS `/usr/bin/dns-sd` discovery, manual IP fallback, CORS-enabled HLS relay (TS & fMP4), sidecar WebVTT subtitles, live playback state, and remote controls (`Space` play/pause, `←`/`→` seek ±15 s, `+`/`-` volume, `m` mute, `g` switch/cast on the fly).
+- **Google Cast (Chromecast / Google TV)** — zero-dependency pure-stdlib CASTV2 TLS client with macOS `/usr/bin/dns-sd` discovery, manual IP fallback, 20-second disk pre-buffer delay (`--cast-prebuffer SECS`), CORS-enabled HLS relay (TS & fMP4), sidecar WebVTT subtitles, live playback state, and remote controls (`Space` play/pause, `←`/`→` seek ±15 s, `+`/`-` volume, `m` mute, `g` switch/cast on the fly).
 - **Built-in Jellyfin library search & Web UI URL parsing** — paste a stream/download/Web UI URL or search your server directly.
 - **Disk-backed download-ahead buffer** — buffers media to disk (`~/.jellyfin-relay/cache`, auto-cleaned on exit) with configurable look-ahead and download rate limits, plus a live proxy mode (`--no-buffer` / `--buffer live`).
-- **Transcoding & Direct playback** — supports `direct`, `h264`, and `hevc` video (`720p`, `1080p`, `1440p`, `4K`), `direct` and `aac` audio, and SDR/HDR dynamic range selection (default `sdr`; local Mac HDR transcoding is currently disabled pending performance improvements).
+- **Transcoding & Direct playback** — supports `direct`, `h264`, and `hevc` video (`720p`, `1080p`, `1440p`, `4K`), `direct`, `aac`, `ac3`, `eac3`, `opus`, and `mp3` audio (`2.0`, `2.1`, `2.2`, `5.1`, `5.2`, `7.1`, `7.2` layouts; note standard codecs carry a single `.1` LFE track split by dual-sub AVRs, AC-3/E-AC-3 cap at 5.1, MP3 is stereo-only, and Opus promotes 2.1 to 5.1 to keep LFE), and SDR/HDR dynamic range selection (default `sdr`; local Mac HDR transcoding is currently disabled pending performance improvements).
 - **Audio & subtitle track selection** — inspect and choose tracks before starting playback.
 - **Live playback telemetry** — bitrate sparkline, buffer ETA, quick actions (`c` copy URL, `v` open VLC, `o` open Safari), and `n`/`N` TV episode stepping.
 - **VLC-friendly titles & macOS sleep prevention** — exposes media titles via an M3U wrapper/route for VLC, uses `caffeinate` on macOS to prevent idle sleep while relaying, and keeps HTTP/1.1 connections alive.
@@ -78,13 +78,15 @@ jellyfin-relay "https://jellyfin.example.com/Items/<ITEM_ID>/Download" --cast-de
 | --- | --- |
 | `--mode {url,airplay,cast}` | Streaming mode (default: `url`, or `cast` when `--cast-device` is set) |
 | `--cast-device NAME_OR_IP` | Google Cast device name or `IP[:port]` (implies `--mode cast`) |
+| `--cast-prebuffer SECS` | Seconds to buffer on disk before casting (default: `20`; `0` = immediate) |
 | `--preset NAME` | Apply a saved preset (see `--list-presets`) |
 | `--codec CODEC` | `direct`, `h264`, or `hevc` (default: `h264`) |
 | `--resolution RES` | `720p`, `1080p`, `1440p`, or `4K` (default: `4K`; ignored for `--codec direct`) |
 | `--bitrate MBPS` | Max video bitrate in Mbps (default: `5`; ignored for `--codec direct`) |
 | `--dynamic-range RANGE` | `sdr` or `hdr` (default: `sdr`; `hdr` requires `--codec direct`) |
-| `--audio-codec CODEC` | `direct` or `aac` (default: `aac`) |
-| `--audio-bitrate KBPS` | Audio bitrate in kbps (default: `192`; ignored for `--audio-codec direct`) |
+| `--audio-codec CODEC` | `direct`, `aac`, `ac3`, `eac3`, `opus`, or `mp3` (default: `aac`) |
+| `--audio-channels LAYOUT` | `2.0`, `2.1`, `2.2`, `5.1`, `5.2`, `7.1`, or `7.2` (default: `2.0`; ignored for `--audio-codec direct`) |
+| `--audio-bitrate KBPS` | Audio bitrate in kbps, `64–1536` (default: `192`, auto-capped per codec; ignored for `--audio-codec direct`) |
 | `--port PORT` | Listen port (default: `8080`) |
 | `--buffer MODE` | `disk` (download ahead, default) or `live` |
 | `--no-buffer` | Disable disk buffer (same as `--buffer live`) |
