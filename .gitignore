@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# macOS
+.DS_Store
+._*
+
+# Local secrets, runtime cache, logs & generated test fixtures
+presets.json
+config.json
+cache/
+*.log
+*.pdf
+tests/mock.log
+tests/sample_*.mkv

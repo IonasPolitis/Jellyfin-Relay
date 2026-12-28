@@ -1,0 +1,53 @@
+{
+  "server_url": "",
+  "api_key": "",
+  "default": "Default - 4K H.264 5 Mbps",
+  "presets": [
+    {
+      "name": "Default - 4K H.264 5 Mbps",
+      "resolution": "4K",
+      "video_codec": "h264",
+      "video_bitrate_mbps": 5,
+      "dynamic_range": "sdr",
+      "audio_codec": "aac",
+      "audio_bitrate_kbps": 192,
+      "port": 8080,
+      "buffer": "disk",
+      "buffer_ahead_mins": 0,
+      "download_limit_mbps": 0
+    },
+    {
+      "name": "Direct - Original Video & Audio",
+      "video_codec": "direct",
+      "dynamic_range": "sdr",
+      "audio_codec": "direct"
+    },
+    {
+      "name": "1080p - 8 Mbps",
+      "resolution": "1080p",
+      "video_codec": "h264",
+      "video_bitrate_mbps": 8,
+      "dynamic_range": "sdr",
+      "audio_codec": "aac",
+      "audio_bitrate_kbps": 192
+    },
+    {
+      "name": "720p - Low bandwidth 3 Mbps",
+      "resolution": "720p",
+      "video_codec": "h264",
+      "video_bitrate_mbps": 3,
+      "dynamic_range": "sdr",
+      "audio_codec": "aac",
+      "audio_bitrate_kbps": 128
+    },
+    {
+      "name": "4K HEVC - 10 Mbps",
+      "resolution": "4K",
+      "video_codec": "hevc",
+      "video_bitrate_mbps": 10,
+      "dynamic_range": "sdr",
+      "audio_codec": "aac",
+      "audio_bitrate_kbps": 256
+    }
+  ]
+}

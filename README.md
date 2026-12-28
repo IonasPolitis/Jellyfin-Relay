@@ -1,0 +1,123 @@
+# Jellyfin Relay
+
+A zero-dependency Python terminal app and HTTP relay for streaming a single Jellyfin video from a Tailnet to a TV or media player that cannot run Tailscale — either over your local LAN URL (VLC / TV web browser) or via AirPlay from Safari on macOS.
+
+## Features
+
+- **Full-screen curses TUI & headless CLI** — run `jellyfin-relay` for the interactive interface or pass a URL and flags for scripting.
+- **Built-in Jellyfin library search & Web UI URL parsing** — paste a stream/download/Web UI URL or search your server directly.
+- **Disk-backed download-ahead buffer** — buffers media to disk (`~/.jellyfin-relay/cache`, auto-cleaned on exit) with configurable look-ahead and download rate limits, plus a live proxy mode (`--no-buffer` / `--buffer live`).
+- **Transcoding & Direct playback** — supports `direct`, `h264`, and `hevc` video (`720p`, `1080p`, `1440p`, `4K`), `direct` and `aac` audio, and SDR/HDR dynamic range selection (default `sdr`; local Mac HDR transcoding is currently disabled pending performance improvements).
+- **Audio & subtitle track selection** — inspect and choose tracks before starting playback.
+- **Live playback telemetry** — bitrate sparkline, buffer ETA, quick actions (`c` copy URL, `v` open VLC, `o` open Safari), and `n`/`N` TV episode stepping.
+- **VLC-friendly titles & macOS sleep prevention** — exposes media titles via an M3U wrapper/route for VLC, uses `caffeinate` on macOS to prevent idle sleep while relaying, and keeps HTTP/1.1 connections alive.
+- **Saved presets & credentials** — store your Jellyfin server URL, API key, and custom presets in `~/.jellyfin-relay/presets.json`.
+
+## Requirements
+
+- macOS (AirPlay and `caffeinate` are macOS-specific; URL relay mode works anywhere with Python 3)
+- Python 3.10+ (standard library only — no `pip` packages required)
+- Optional: `ffmpeg` / `ffprobe` for running the automated test suite
+
+## Installation
+
+Install `jellyfin-relay` into `~/.jellyfin-relay/` with a launcher at `~/.local/bin/jellyfin-relay`:
+
+```sh
+python3 "jellyfin-relay.py" --install
+```
+
+Make sure `~/.local/bin` is on your `PATH`. To uninstall:
+
+```sh
+jellyfin-relay --uninstall
+```
+
+Add `--keep-presets` to preserve `~/.jellyfin-relay/presets.json`, or `-y` / `--yes` to skip confirmation prompts.
+
+## Configuration
+
+Save your Jellyfin server URL and API key locally (stored in `~/.jellyfin-relay/presets.json`, never committed to Git):
+
+```sh
+jellyfin-relay --set-server "https://jellyfin.example.com"
+jellyfin-relay --set-api-key "YOUR_JELLYFIN_API_KEY"
+```
+
+You can also copy [`presets.example.json`](presets.example.json) to `~/.jellyfin-relay/presets.json` and customize the presets and default profile. Inspect your current configuration with:
+
+```sh
+jellyfin-relay --list-presets
+```
+
+## Usage
+
+Launch the full-screen TUI:
+
+```sh
+jellyfin-relay
+```
+
+Run headless against a Jellyfin URL:
+
+```sh
+jellyfin-relay "https://jellyfin.example.com/Items/<ITEM_ID>/Download" --preset "1080p - 8 Mbps"
+```
+
+### CLI Options
+
+| Flag | Description |
+| --- | --- |
+| `--mode {url,airplay}` | Streaming mode (default: `url`) |
+| `--preset NAME` | Apply a saved preset (see `--list-presets`) |
+| `--codec CODEC` | `direct`, `h264`, or `hevc` (default: `h264`) |
+| `--resolution RES` | `720p`, `1080p`, `1440p`, or `4K` (default: `4K`; ignored for `--codec direct`) |
+| `--bitrate MBPS` | Max video bitrate in Mbps (default: `5`; ignored for `--codec direct`) |
+| `--dynamic-range RANGE` | `sdr` or `hdr` (default: `sdr`; `hdr` requires `--codec direct`) |
+| `--audio-codec CODEC` | `direct` or `aac` (default: `aac`) |
+| `--audio-bitrate KBPS` | Audio bitrate in kbps (default: `192`; ignored for `--audio-codec direct`) |
+| `--port PORT` | Listen port (default: `8080`) |
+| `--buffer MODE` | `disk` (download ahead, default) or `live` |
+| `--no-buffer` | Disable disk buffer (same as `--buffer live`) |
+| `--buffer-ahead MINS` | Buffer look-ahead in minutes (`0` = full video, default) |
+| `--download-limit MBPS` | Upstream download cap in Mbps (`0` = unlimited, default) |
+| `--audio-track INDEX` | Audio stream index (see `--tracks`) |
+| `--subtitle-track INDEX` | Subtitle stream index (see `--tracks`) |
+| `--server URL` | Jellyfin server URL for this run (overrides saved server) |
+| `--api-key KEY` | Jellyfin API key for this run (overrides saved key) |
+
+### Management Flags
+
+| Flag | Description |
+| --- | --- |
+| `--search QUERY` | Search your Jellyfin library and exit |
+| `--tracks` | List the URL's audio and subtitle tracks and exit |
+| `--list-presets` | Show saved presets, server URL, and API key status |
+| `--set-server URL` | Save your Jellyfin server URL to `presets.json` |
+| `--set-api-key KEY` | Save your Jellyfin API key to `presets.json` |
+| `--install` | Install as the `jellyfin-relay` command in `~/.jellyfin-relay` |
+| `--uninstall` | Remove the installed command (`-y`/`--yes`, `--keep-presets`) |
+| `--version` | Show version and exit |
+
+## Repository Layout
+
+```text
+Jellyfin Relay/
+├── jellyfin-relay.py       # Single-file stdlib application
+├── presets.example.json    # Sanitized presets template
+├── README.md
+├── .gitignore
+└── tests/
+    ├── mock_jellyfin_v2.py # Local mock Jellyfin server
+    └── test_v2.py          # Automated end-to-end test suite
+```
+
+## Running Tests
+
+The test suite runs entirely against a local mock server and temporary `HOME` directories — it never contacts your real Jellyfin server or modifies `~/.jellyfin-relay/presets.json`.
+
+```sh
+python3 tests/test_v2.py
+```
+
+Generated test artifacts (`tests/mock.log`, `tests/sample_*.mkv`) are ignored by `.gitignore`.

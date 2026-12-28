@@ -1,0 +1,5751 @@
+#!/usr/bin/env python3
+"""
+jellyfin-relay - relay ONE Jellyfin video from your Tailnet to a TV that can't
+run Tailscale: via VLC / the TV's web browser (URL mode) or AirPlay.
+
+  jellyfin-relay                          full-screen TUI (paste URL or search)
+  jellyfin-relay "URL" [options]          headless (no TUI)
+  jellyfin-relay --search "QUERY"         search your Jellyfin library
+  jellyfin-relay --tracks "URL"           list audio / subtitle tracks
+  jellyfin-relay --list-presets           show saved presets & server/API status
+  jellyfin-relay --set-server URL         save your Jellyfin server URL
+  jellyfin-relay --set-api-key KEY        save your Jellyfin API key
+  jellyfin-relay --install | --uninstall  manage the installed command
+
+Installed layout
+  ~/.jellyfin-relay/jellyfin-relay.py     the program
+  ~/.jellyfin-relay/presets.json          server URL, API key & saved presets
+  ~/.local/bin/jellyfin-relay             launcher
+"""
+from __future__ import annotations
+
+import argparse
+import atexit
+import collections
+import contextlib
+import curses
+import errno
+import hmac
+import html as html_lib
+import http.client
+import io
+import ipaddress
+import json
+import locale
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass, replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional
+
+APP_NAME = "jellyfin-relay"
+VERSION = "2.7"
+APP_DIR = Path.home() / ".jellyfin-relay"
+APP_FILE = APP_DIR / "jellyfin-relay.py"
+PRESETS_FILE = APP_DIR / "presets.json"
+LEGACY_CONFIG_FILE = APP_DIR / "config.json"
+README_FILE = APP_DIR / "README.txt"
+CACHE_DIR = APP_DIR / "cache"
+BIN_DIR = Path.home() / ".local" / "bin"
+LAUNCHER = BIN_DIR / APP_NAME
+LAUNCHER_MARKER = "# jellyfin-relay launcher"
+
+DEVICE_ID = "mac-relay"
+KEEP = ("content-type", "content-length", "content-range", "accept-ranges")
+CHUNK = 65536
+UPSTREAM_TIMEOUT = 60
+MIN_FREE_DISK_BYTES = 1_000_000_000
+FILE_BLOCK = 256 * 1024
+URL_RE = re.compile(
+    r"^(https?://.+?)/(?:Items|Videos)/([a-fA-F0-9-]{32,36})\b", re.IGNORECASE
+)
+ITEM_ID_RE = re.compile(
+    r"^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$"
+)
+
+RESOLUTIONS = {"720p": (1280, 720), "1080p": (1920, 1080),
+               "1440p": (2560, 1440), "4K": (3840, 2160)}
+RESOLUTION_ALIASES = {
+    "720": "720p", "720p": "720p", "hd": "720p",
+    "1080": "1080p", "1080p": "1080p", "fhd": "1080p",
+    "1440": "1440p", "1440p": "1440p", "2k": "1440p", "qhd": "1440p",
+    "4k": "4K", "2160": "4K", "2160p": "4K", "uhd": "4K",
+}
+CODECS = {
+    "direct": "Direct (no transcode)",
+    "h264": "H.264",
+    "hevc": "HEVC (H.265)",
+}
+CODEC_ALIASES = {
+    "direct": "direct", "copy": "direct", "original": "direct",
+    "passthrough": "direct", "none": "direct",
+    "h264": "h264", "h.264": "h264", "avc": "h264", "x264": "h264",
+    "hevc": "hevc", "h265": "hevc", "h.265": "hevc", "x265": "hevc",
+}
+AUDIO_CODECS = {
+    "direct": "Direct (no transcode)",
+    "aac": "AAC stereo",
+}
+AUDIO_CODEC_ALIASES = {
+    "direct": "direct", "copy": "direct", "original": "direct",
+    "passthrough": "direct", "none": "direct",
+    "aac": "aac", "mp4a": "aac",
+}
+DYNAMIC_RANGES = {
+    "sdr": "SDR (tonemap HDR → SDR)",
+    "hdr": "HDR (preserve HDR)",
+}
+DYNAMIC_RANGE_ALIASES = {
+    "hdr": "hdr", "hdr10": "hdr", "preserve": "hdr", "high": "hdr",
+    "sdr": "sdr", "standard": "sdr", "tonemap": "sdr",
+}
+# Local Mac 10-bit HEVC HDR transcoding (Case 4B) is disabled for now: pulling full
+# high-bitrate 4K HDR remuxes over Tailscale before encoding is too slow for live playback.
+ALLOW_LOCAL_HDR_TRANSCODE = False
+DIRECT_HLS_VIDEO_CODECS = "h264,hevc"
+DIRECT_MKV_VIDEO_CODECS = "h264,hevc,av1,vp9,mpeg4,mpeg2video,vc1"
+DIRECT_HLS_AUDIO_CODECS = "aac,ac3,eac3,alac,mp3"
+DIRECT_MKV_AUDIO_CODECS = "aac,mp3,ac3,eac3,flac,opus,dts,truehd"
+HDR_RANGE_TYPES_HEVC = (
+    "SDR,HDR10,HDR10Plus,HLG,DOVI,DOVIWithHDR10,DOVIWithHDR10Plus,"
+    "DOVIWithHLG,DOVIWithSDR,DOVIWithEL,DOVIWithELHDR10Plus"
+)
+HDR_RANGE_TYPES_VP9 = "SDR,HDR10,HDR10Plus,HLG"
+TEXT_SUBTITLE_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "vtt", "mov_text", "text", "ttml", "smi"}
+FMP4_AUDIO_CODECS = {
+    "aac": "mp4a.40.2",
+    "ac3": "ac-3",
+    "eac3": "ec-3",
+    "alac": "alac",
+    "flac": "fLaC",
+    "mp3": "mp4a.40.34",
+}
+
+VIDEO_BITRATES_MBPS = [1.5, 3, 5, 8, 10, 15, 20, 30, 40]
+AUDIO_BITRATES_KBPS = [128, 192, 256, 320, 384]
+BUFFER_MODES = {
+    "disk": "Disk buffer (download ahead)",
+    "live": "Live proxy (no disk cache)",
+}
+BUFFER_MODE_ALIASES = {
+    "disk": "disk", "buffer": "disk", "buffered": "disk", "on": "disk",
+    "live": "live", "proxy": "live", "off": "live", "none": "live",
+}
+BUFFER_AHEAD_MINS = [0, 5, 15, 30, 60]
+DOWNLOAD_LIMITS_MBPS = [0, 5, 10, 15, 25, 50]
+MODES = {"url": "Proxy via URL (VLC / TV web browser)",
+         "airplay": "AirPlay (Safari on this Mac → TV)"}
+SPARK_CHARS = "·▁▂▃▄▅▆▇█"
+
+DEFAULT_PRESETS = {
+    "server_url": "",
+    "api_key": "",
+    "default": "Default - 4K H.264 5 Mbps",
+    "presets": [
+        {"name": "Default - 4K H.264 5 Mbps", "resolution": "4K", "video_codec": "h264",
+         "video_bitrate_mbps": 5, "audio_codec": "aac", "audio_bitrate_kbps": 192, "port": 8080},
+        {"name": "Direct - Original Video & Audio", "video_codec": "direct",
+         "audio_codec": "direct"},
+        {"name": "1080p - 8 Mbps", "resolution": "1080p", "video_codec": "h264",
+         "video_bitrate_mbps": 8, "audio_codec": "aac", "audio_bitrate_kbps": 192},
+        {"name": "720p - Low bandwidth 3 Mbps", "resolution": "720p", "video_codec": "h264",
+         "video_bitrate_mbps": 3, "audio_codec": "aac", "audio_bitrate_kbps": 128},
+        {"name": "4K HEVC - 10 Mbps", "resolution": "4K", "video_codec": "hevc",
+         "video_bitrate_mbps": 10, "audio_codec": "aac", "audio_bitrate_kbps": 256},
+    ],
+}
+
+README_TEXT = """jellyfin-relay
+==============
+Relay one Jellyfin video from your Tailnet to a TV (VLC, TV web browser or AirPlay).
+
+  jellyfin-relay                         full-screen TUI (paste Stream URL or search library)
+  jellyfin-relay "JELLYFIN_STREAM_URL"   headless; add --mode airplay, --preset NAME,
+                                         --codec direct, --audio-codec direct,
+                                         --dynamic-range sdr|hdr, --resolution 1080p,
+                                         --buffer disk|live, --no-buffer,
+                                         --buffer-ahead MINS, --download-limit MBPS,
+                                         --audio-track N, --subtitle-track N ...
+  jellyfin-relay --search "QUERY"        search your Jellyfin library from the terminal
+  jellyfin-relay --set-server URL        save your Jellyfin server URL to presets.json
+  jellyfin-relay --set-api-key KEY       save your Jellyfin API key to presets.json
+  jellyfin-relay --tracks "URL"          list the file's audio / subtitle tracks
+  jellyfin-relay --list-presets          show presets, server URL & API key status
+  jellyfin-relay --uninstall             remove the command (or "Uninstall..." in the TUI)
+
+Files in this directory
+  jellyfin-relay.py   the program
+  presets.json        your Jellyfin server URL ("server_url"), API key ("api_key") and presets
+  cache/              temporary session buffer (auto-deleted when streaming stops)
+
+presets.json format
+  {
+    "server_url": "https://jellyfin.example.com",
+    "api_key": "YOUR_JELLYFIN_API_KEY",
+    "default": "1080p - 8 Mbps",           <- preset applied at startup (or null)
+    "presets": [
+      {"name": "1080p - 8 Mbps", "resolution": "1080p", "video_codec": "h264",
+       "video_bitrate_mbps": 8, "dynamic_range": "sdr",
+       "audio_codec": "aac", "audio_bitrate_kbps": 192, "port": 8080,
+       "buffer": "disk", "buffer_ahead_mins": 0, "download_limit_mbps": 0},
+      {"name": "Direct - Original Video & Audio", "video_codec": "direct",
+       "dynamic_range": "sdr", "audio_codec": "direct"}
+    ]
+  }
+  video_codec: direct | h264 | hevc            audio_codec: direct | aac
+  dynamic_range: sdr | hdr (default: sdr; hdr requires video_codec: direct)
+  resolution: 720p | 1080p | 1440p | 4K        video_bitrate_mbps: 0.5-120
+  audio_bitrate_kbps: 64-640
+  buffer: disk | live (default: disk)          buffer_ahead_mins: 0 (full) or 1-600
+  download_limit_mbps: 0 (unlimited) or 0.5-500
+  port (optional): 1024-65535
+"""
+
+
+# ==========================================================================
+# Small helpers
+# ==========================================================================
+def fmt_mbps(bps: int) -> str:
+    return f"{bps / 1_000_000:g} Mbps"
+
+
+def fmt_kbps(bps: int) -> str:
+    return f"{bps // 1000} kbps"
+
+
+def fmt_buffer_ahead(mins: int) -> str:
+    return "Full video" if mins <= 0 else f"{mins} min"
+
+
+def fmt_download_limit(bps: int) -> str:
+    return "Unlimited" if bps <= 0 else fmt_mbps(bps)
+
+
+def fmt_rate(bps: int) -> str:
+    if bps <= 0:
+        return "0.00 Mbps"
+    if bps < 1_000_000:
+        return f"{bps / 1000:.0f} kbps"
+    return f"{bps / 1_000_000:.2f} Mbps"
+
+
+def fmt_bytes(n: int) -> str:
+    size = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} B" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+def fmt_duration(seconds: float) -> str:
+    h, rem = divmod(int(seconds), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def fmt_runtime_ticks(ticks) -> str:
+    if not isinstance(ticks, (int, float)) or ticks <= 0:
+        return ""
+    total_mins = int(round(ticks / 600_000_000))
+    if total_mins <= 0:
+        secs = max(1, int(round(ticks / 10_000_000)))
+        return f"{secs}s"
+    h, m = divmod(total_mins, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m"
+
+
+def mask_api_key(key: str) -> str:
+    k = key.strip()
+    if not k:
+        return ""
+    if len(k) <= 4:
+        return "•" * len(k)
+    return f"••••••••{k[-4:]}"
+
+
+def auth_headers(api_key: str) -> dict:
+    return {"Authorization": f'MediaBrowser Token="{api_key}"'} if api_key else {}
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), None
+    except FileNotFoundError:
+        return default, None
+    except (OSError, ValueError) as e:
+        return default, f"couldn't read {path.name}: {e}"
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+# ==========================================================================
+# Settings, parsers, presets & saved server / API key
+# ==========================================================================
+def parse_jellyfin_url(url: str):
+    """Return (base_url, item_id) from a Jellyfin stream, item, or Web UI URL, or None."""
+    clean = url.strip().strip("'\"")
+    m = URL_RE.search(clean)
+    if m:
+        base_url, raw_id = m.groups()
+        norm_id = raw_id.replace("-", "")
+        if len(norm_id) == 32:
+            return base_url.rstrip("/"), norm_id
+    try:
+        parts = urllib.parse.urlsplit(clean)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return None
+    query_blobs = [parts.query]
+    if "?" in parts.fragment:
+        query_blobs.append(parts.fragment.split("?", 1)[1])
+    elif "=" in parts.fragment:
+        query_blobs.append(parts.fragment.lstrip("#!/"))
+    found_id = ""
+    for blob in query_blobs:
+        if not blob:
+            continue
+        qs = urllib.parse.parse_qs(blob)
+        for k, vals in qs.items():
+            if k.lower() in ("id", "itemid") and vals:
+                cand = vals[0].strip()
+                if ITEM_ID_RE.match(cand):
+                    found_id = cand.replace("-", "")
+                    break
+        if found_id:
+            break
+    if not found_id:
+        return None
+    base_path = re.sub(r"/web(?:/.*)?$", "", parts.path, flags=re.IGNORECASE).rstrip("/")
+    return f"{parts.scheme.lower()}://{parts.netloc}{base_path}", found_id
+
+
+def parse_server_url(text: str) -> str:
+    val = str(text).strip().strip("'\"")
+    if not val:
+        return ""
+    if any(ch.isspace() for ch in val):
+        raise ValueError("server URL cannot contain spaces")
+    if "://" not in val:
+        host_part = val.split("/", 1)[0].lower()
+        is_local_or_ip = (
+            host_part.startswith(("localhost", "127.", "10.", "192.168.", "100.", "172.", "["))
+            or ":" in host_part
+        )
+        val = ("http://" if is_local_or_ip else "https://") + val
+    parsed_item = parse_jellyfin_url(val)
+    if parsed_item:
+        return parsed_item[0]
+    parts = urllib.parse.urlsplit(val)
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        raise ValueError("enter a valid server URL, e.g. https://jellyfin.example.com")
+    path = re.sub(r"/web(?:/.*)?$", "", parts.path, flags=re.IGNORECASE).rstrip("/")
+    return f"{parts.scheme.lower()}://{parts.netloc}{path}"
+
+
+def parse_resolution(text) -> str:
+    key = RESOLUTION_ALIASES.get(str(text).strip().lower())
+    if not key:
+        raise ValueError("choose 720p, 1080p, 1440p or 4K")
+    return key
+
+
+def parse_codec(text) -> str:
+    key = CODEC_ALIASES.get(str(text).strip().lower())
+    if not key:
+        raise ValueError("choose direct, h264 or hevc")
+    return key
+
+
+def parse_audio_codec(text) -> str:
+    key = AUDIO_CODEC_ALIASES.get(str(text).strip().lower())
+    if not key:
+        raise ValueError("choose direct or aac")
+    return key
+
+
+def parse_dynamic_range(text) -> str:
+    key = DYNAMIC_RANGE_ALIASES.get(str(text).strip().lower())
+    if not key:
+        raise ValueError("choose hdr or sdr")
+    return key
+
+
+def parse_buffer_mode(text) -> str:
+    key = BUFFER_MODE_ALIASES.get(str(text).strip().lower())
+    if not key:
+        raise ValueError("choose disk or live")
+    return key
+
+
+def parse_buffer_ahead(text) -> int:
+    raw = str(text).strip().lower()
+    if raw in ("", "0", "full", "all", "unlimited"):
+        return 0
+    raw = re.sub(r"\s*(?:mins?|m)$", "", raw)
+    try:
+        mins = int(raw)
+    except ValueError:
+        raise ValueError("buffer ahead must be 0 (full video) or 1-600 minutes") from None
+    if mins == 0:
+        return 0
+    if not 1 <= mins <= 600:
+        raise ValueError("buffer ahead must be 0 (full video) or 1-600 minutes")
+    return mins
+
+
+def parse_download_limit(text) -> int:
+    raw = str(text).strip().lower()
+    if raw in ("", "0", "unlimited", "none", "off"):
+        return 0
+    raw = re.sub(r"\s*mbps$", "", raw)
+    try:
+        mbps = float(raw)
+    except ValueError:
+        raise ValueError("download limit must be 0 (unlimited) or 0.5-500 Mbps") from None
+    if mbps == 0:
+        return 0
+    if not 0.5 <= mbps <= 500:
+        raise ValueError("download limit must be 0 (unlimited) or 0.5-500 Mbps")
+    return int(round(mbps * 1_000_000))
+
+
+def parse_video_bitrate(text) -> int:
+    try:
+        mbps = float(re.sub(r"\s*mbps$", "", str(text).strip().lower()))
+    except ValueError:
+        raise ValueError("enter Mbps as a number, e.g. 5 or 8.5") from None
+    if not 0.5 <= mbps <= 120:
+        raise ValueError("video bitrate must be between 0.5 and 120 Mbps")
+    return int(round(mbps * 1_000_000))
+
+
+def parse_audio_bitrate(text) -> int:
+    try:
+        kbps = int(float(re.sub(r"\s*kbps$", "", str(text).strip().lower())))
+    except ValueError:
+        raise ValueError("enter kbps as a number, e.g. 192") from None
+    if not 64 <= kbps <= 640:
+        raise ValueError("audio bitrate must be between 64 and 640 kbps")
+    return kbps * 1000
+
+
+def parse_port(text) -> int:
+    try:
+        port = int(str(text).strip())
+    except ValueError:
+        raise ValueError("enter a port number, e.g. 8080") from None
+    if not 1024 <= port <= 65535:
+        raise ValueError("port must be between 1024 and 65535")
+    return port
+
+
+def parse_api_key(text: str) -> str:
+    val = str(text).strip().strip("'\"")
+    if val and (any(ch.isspace() for ch in val) or "://" in val):
+        raise ValueError("paste only the API key token (no spaces or full URL)")
+    return val
+
+
+def _validator(parser):
+    def check(text):
+        try:
+            parser(text)
+            return None
+        except ValueError as e:
+            return str(e)
+    return check
+
+
+def _argtype(parser):
+    def convert(text):
+        try:
+            return parser(text)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(str(e))
+    convert.__name__ = parser.__name__
+    return convert
+
+
+@dataclass
+class StreamSettings:
+    resolution: str = "4K"
+    video_codec: str = "h264"              # direct | h264 | hevc
+    video_bitrate: int = 5_000_000         # bps
+    dynamic_range: str = "sdr"             # sdr | hdr
+    audio_codec: str = "aac"               # direct | aac
+    audio_bitrate: int = 192_000           # bps
+    port: int = 8080
+    buffer_mode: str = "disk"              # disk | live
+    buffer_ahead_mins: int = 0             # 0 = full video
+    download_limit_bps: int = 0            # 0 = unlimited
+    audio_index: Optional[int] = None      # None = Jellyfin's default audio track
+    subtitle_index: Optional[int] = None   # None = no subtitles
+
+    def video_summary(self) -> str:
+        if self.video_codec == "direct":
+            return f"Direct (original video, {self.dynamic_range.upper()})"
+        eff_dr = self.dynamic_range.upper() if ALLOW_LOCAL_HDR_TRANSCODE else "SDR"
+        w, h = RESOLUTIONS[self.resolution]
+        return (f"{CODECS[self.video_codec]} ({eff_dr}), up to {self.resolution} ({w}x{h}) "
+                f"at {fmt_mbps(self.video_bitrate)}")
+
+    def audio_summary(self) -> str:
+        if self.audio_codec == "direct":
+            return "Direct (original audio, no transcode)"
+        return f"{fmt_kbps(self.audio_bitrate)} AAC stereo"
+
+    def buffer_summary(self) -> str:
+        if self.buffer_mode != "disk":
+            return "Live proxy (no disk cache)"
+        return (f"Disk buffer · ahead {fmt_buffer_ahead(self.buffer_ahead_mins)} · "
+                f"cap {fmt_download_limit(self.download_limit_bps)}")
+
+    def summary(self) -> str:
+        return f"Video: {self.video_summary()} · Audio: {self.audio_summary()}"
+
+
+@dataclass
+class Preset:
+    name: str
+    resolution: str = "4K"
+    video_codec: str = "h264"
+    video_bitrate: int = 5_000_000
+    dynamic_range: str = "sdr"
+    audio_codec: str = "aac"
+    audio_bitrate: int = 192_000
+    port: Optional[int] = None
+    buffer_mode: str = "disk"
+    buffer_ahead_mins: int = 0
+    download_limit_bps: int = 0
+
+    @classmethod
+    def from_dict(cls, d) -> "Preset":
+        if not isinstance(d, dict):
+            raise ValueError("each preset must be a JSON object")
+        name = str(d.get("name", "")).strip()
+        if not name:
+            raise ValueError('missing "name"')
+        try:
+            vcodec = parse_codec(d.get("video_codec", "h264"))
+            acodec = parse_audio_codec(d.get("audio_codec", "aac"))
+            raw_res = d.get("resolution")
+            res = parse_resolution(raw_res) if raw_res not in (None, "") else "4K"
+            raw_vb = d.get("video_bitrate_mbps")
+            vbit = parse_video_bitrate(raw_vb) if raw_vb not in (None, "") else 5_000_000
+            raw_dr = d.get("dynamic_range")
+            drange = parse_dynamic_range(raw_dr) if raw_dr not in (None, "") else "sdr"
+            raw_ab = d.get("audio_bitrate_kbps")
+            abit = parse_audio_bitrate(raw_ab) if raw_ab not in (None, "") else 192_000
+            port = parse_port(d["port"]) if d.get("port") not in (None, "") else None
+            raw_buf = d.get("buffer")
+            bmode = parse_buffer_mode(raw_buf) if raw_buf not in (None, "") else "disk"
+            raw_ba = d.get("buffer_ahead_mins")
+            bahead = parse_buffer_ahead(raw_ba) if raw_ba not in (None, "") else 0
+            raw_dl = d.get("download_limit_mbps")
+            dlim = parse_download_limit(raw_dl) if raw_dl not in (None, "") else 0
+            return cls(name=name, resolution=res, video_codec=vcodec, video_bitrate=vbit,
+                       dynamic_range=drange, audio_codec=acodec, audio_bitrate=abit, port=port,
+                       buffer_mode=bmode, buffer_ahead_mins=bahead, download_limit_bps=dlim)
+        except ValueError as e:
+            raise ValueError(f'"{name}": {e}') from None
+
+    @classmethod
+    def from_settings(cls, name: str, s: StreamSettings) -> "Preset":
+        return cls(name=name, resolution=s.resolution, video_codec=s.video_codec,
+                   video_bitrate=s.video_bitrate, dynamic_range=s.dynamic_range,
+                   audio_codec=s.audio_codec, audio_bitrate=s.audio_bitrate, port=s.port,
+                   buffer_mode=s.buffer_mode, buffer_ahead_mins=s.buffer_ahead_mins,
+                   download_limit_bps=s.download_limit_bps)
+
+    def to_dict(self) -> dict:
+        d: dict = {"name": self.name, "video_codec": self.video_codec}
+        if self.video_codec != "direct":
+            mbps = self.video_bitrate / 1_000_000
+            d["resolution"] = self.resolution
+            d["video_bitrate_mbps"] = int(mbps) if mbps.is_integer() else mbps
+        d["dynamic_range"] = self.dynamic_range
+        d["audio_codec"] = self.audio_codec
+        if self.audio_codec != "direct":
+            d["audio_bitrate_kbps"] = self.audio_bitrate // 1000
+        if self.port is not None:
+            d["port"] = self.port
+        d["buffer"] = self.buffer_mode
+        d["buffer_ahead_mins"] = self.buffer_ahead_mins
+        dl_mbps = self.download_limit_bps / 1_000_000
+        d["download_limit_mbps"] = int(dl_mbps) if dl_mbps.is_integer() else dl_mbps
+        return d
+
+    def apply(self, s: StreamSettings) -> None:
+        s.video_codec = self.video_codec
+        if self.video_codec != "direct":
+            s.resolution = self.resolution
+            s.video_bitrate = self.video_bitrate
+        s.dynamic_range = self.dynamic_range
+        if not ALLOW_LOCAL_HDR_TRANSCODE and s.video_codec != "direct":
+            s.dynamic_range = "sdr"
+        s.audio_codec = self.audio_codec
+        if self.audio_codec != "direct":
+            s.audio_bitrate = self.audio_bitrate
+        if self.port is not None:
+            s.port = self.port
+        s.buffer_mode = self.buffer_mode
+        s.buffer_ahead_mins = self.buffer_ahead_mins
+        s.download_limit_bps = self.download_limit_bps
+
+    def describe(self) -> str:
+        if self.video_codec == "direct":
+            vpart = f"Video: Direct ({self.dynamic_range.upper()})"
+        else:
+            eff_dr = self.dynamic_range.upper() if ALLOW_LOCAL_HDR_TRANSCODE else "SDR"
+            vpart = f"{self.resolution}, {CODECS[self.video_codec]}, {fmt_mbps(self.video_bitrate)}, {eff_dr}"
+        apart = ("audio Direct" if self.audio_codec == "direct"
+                 else f"audio {fmt_kbps(self.audio_bitrate)} AAC")
+        extra = f", port {self.port}" if self.port else ""
+        if self.buffer_mode == "live":
+            extra += ", live proxy"
+        else:
+            if self.buffer_ahead_mins > 0:
+                extra += f", ahead {self.buffer_ahead_mins} min"
+            if self.download_limit_bps > 0:
+                extra += f", cap {fmt_mbps(self.download_limit_bps)}"
+        return f"{vpart}, {apart}{extra}"
+
+
+class PresetStore:
+    def __init__(self, path: Path = PRESETS_FILE):
+        self.path = path
+        self.server_url: str = ""
+        self.api_key: str = ""
+        self.presets: list[Preset] = []
+        self.default: Optional[str] = None
+        self.warnings: list[str] = []
+        self.load()
+
+    def _legacy_api_key(self) -> str:
+        legacy_path = self.path.parent / LEGACY_CONFIG_FILE.name
+        cfg, _ = read_json(legacy_path, {})
+        key = cfg.get("api_key") if isinstance(cfg, dict) else None
+        return key.strip() if isinstance(key, str) else ""
+
+    def load(self) -> None:
+        self.warnings = []
+        data, err = read_json(self.path, DEFAULT_PRESETS)
+        if err:
+            self.warnings.append(err)
+            data = DEFAULT_PRESETS
+        if not isinstance(data, dict):
+            self.warnings.append(f"{self.path.name}: expected a JSON object at the top level")
+            data = DEFAULT_PRESETS
+
+        raw_srv = data.get("server_url")
+        if isinstance(raw_srv, str) and raw_srv.strip():
+            try:
+                self.server_url = parse_server_url(raw_srv)
+            except ValueError as e:
+                self.warnings.append(f"server_url ignored - {e}")
+                self.server_url = ""
+        else:
+            self.server_url = ""
+
+        raw_key = data.get("api_key")
+        key = raw_key.strip() if isinstance(raw_key, str) else ""
+        self.api_key = key or self._legacy_api_key()
+
+        entries = data.get("presets", [])
+        if not isinstance(entries, list):
+            self.warnings.append(f'{self.path.name}: "presets" must be a list')
+            entries = []
+        self.presets = []
+        for i, entry in enumerate(entries, 1):
+            try:
+                preset = Preset.from_dict(entry)
+            except ValueError as e:
+                self.warnings.append(f"preset #{i} skipped - {e}")
+                continue
+            if self.get(preset.name):
+                self.warnings.append(f'duplicate preset "{preset.name}" skipped')
+                continue
+            self.presets.append(preset)
+        default = data.get("default")
+        found = self.get(default) if isinstance(default, str) else None
+        self.default = found.name if found else None
+
+    def get(self, name) -> Optional[Preset]:
+        if not isinstance(name, str):
+            return None
+        key = name.strip().lower()
+        return next((p for p in self.presets if p.name.lower() == key), None)
+
+    def save(self) -> None:
+        write_json(self.path, {
+            "server_url": self.server_url,
+            "api_key": self.api_key,
+            "default": self.default,
+            "presets": [p.to_dict() for p in self.presets],
+        })
+
+    def set_server_url(self, url: str) -> None:
+        self.server_url = parse_server_url(url)
+        self.save()
+
+    def set_api_key(self, key: str) -> None:
+        self.api_key = parse_api_key(key)
+        self.save()
+
+    def upsert(self, preset: Preset) -> None:
+        existing = self.get(preset.name)
+        if existing:
+            self.presets[self.presets.index(existing)] = preset
+        else:
+            self.presets.append(preset)
+        self.save()
+
+    def delete(self, name: str) -> None:
+        preset = self.get(name)
+        if preset:
+            self.presets.remove(preset)
+        if self.default and self.default.lower() == name.lower():
+            self.default = None
+        self.save()
+
+    def set_default(self, name: Optional[str]) -> None:
+        self.default = name
+        self.save()
+
+
+# ==========================================================================
+# Jellyfin: search, item / track info and upstream URLs
+# ==========================================================================
+def extract_url_api_key(url: str) -> str:
+    """Extract ApiKey / api_key query param from a pasted Jellyfin URL if present."""
+    clean = url.strip().strip("'\"")
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(clean).query)
+    except ValueError:
+        return ""
+    for k, vals in qs.items():
+        if k.lower() in ("apikey", "api_key") and vals:
+            cand = vals[0].strip()
+            if cand:
+                return cand
+    return ""
+
+
+def strip_api_key(text: str) -> str:
+    """Remove api_key / ApiKey params from playlists so the key never reaches the TV."""
+    text = re.sub(r"(?i)&api_?key=[^&\r\n]*", "", text)
+    text = re.sub(r"(?i)\?api_?key=[^&\r\n]*&", "?", text)
+    return re.sub(r"(?i)\?api_?key=[^&\r\n]*", "", text)
+
+
+@dataclass
+class Track:
+    index: int
+    label: str
+    is_default: bool = False
+    codec: str = ""
+    is_external: bool = False
+    is_text: bool = False
+    channels: Optional[int] = None
+
+
+@dataclass
+class VideoInfo:
+    index: Optional[int] = None
+    codec: str = ""
+    width: Optional[int] = None
+    height: Optional[int] = None
+    bit_depth: Optional[int] = None
+    video_range: str = ""
+    video_range_type: str = ""
+    color_transfer: str = ""
+    color_primaries: str = ""
+    color_space: str = ""
+    bitrate: Optional[int] = None
+
+    @property
+    def is_hdr(self) -> bool:
+        if self.video_range.upper() == "HDR":
+            return True
+        vrt = self.video_range_type.upper()
+        if vrt and vrt not in ("SDR", "UNKNOWN"):
+            return True
+        return self.color_transfer in ("smpte2084", "arib-std-b67")
+
+    @property
+    def is_hlg(self) -> bool:
+        return (self.video_range_type.upper() in ("HLG", "DOVIWITHHLG")
+                or self.color_transfer == "arib-std-b67")
+
+    @property
+    def is_dovi_only(self) -> bool:
+        return self.video_range_type.upper() == "DOVI"
+
+    @property
+    def range_label(self) -> str:
+        if not self.is_hdr:
+            return "SDR"
+        vrt = self.video_range_type.strip()
+        if vrt and vrt.upper() not in ("SDR", "UNKNOWN"):
+            return vrt
+        return "HLG" if self.is_hlg else "HDR"
+
+    def needs_scale(self, max_w: int, max_h: int) -> bool:
+        if not (self.width and self.height):
+            return True
+        return self.width > max_w or self.height > max_h
+
+    def scaled_dimensions(self, max_w: int, max_h: int) -> Optional[tuple[int, int]]:
+        if not (self.width and self.height):
+            return None
+        if self.width <= max_w and self.height <= max_h:
+            return (self.width, self.height)
+        ratio = min(max_w / self.width, max_h / self.height)
+        ow = max(2, int(round(self.width * ratio / 2)) * 2)
+        oh = max(2, int(round(self.height * ratio / 2)) * 2)
+        return (ow, oh)
+
+    def describe(self) -> str:
+        parts = []
+        if self.width and self.height:
+            parts.append(f"{self.width}x{self.height}")
+        if self.codec:
+            parts.append(self.codec.upper())
+        parts.append(self.range_label)
+        if self.bit_depth:
+            parts.append(f"{self.bit_depth}-bit")
+        if self.bitrate:
+            parts.append(fmt_mbps(self.bitrate))
+        return " ".join(parts)
+
+
+@dataclass
+class ItemInfo:
+    name: str
+    media_source_id: str
+    audio: list
+    subtitles: list
+    default_audio: Optional[int]
+    video: Optional[VideoInfo] = None
+    runtime_seconds: Optional[float] = None
+
+
+@dataclass
+class SearchResult:
+    item_id: str
+    name: str
+    item_type: str
+    year: Optional[int] = None
+    series_name: Optional[str] = None
+    season_num: Optional[int] = None
+    episode_num: Optional[int] = None
+    runtime_ticks: Optional[int] = None
+
+    @property
+    def is_series(self) -> bool:
+        return self.item_type.lower() == "series"
+
+    def display_title(self) -> str:
+        if self.item_type == "Episode":
+            code = ""
+            if isinstance(self.season_num, int) and isinstance(self.episode_num, int):
+                code = f"S{self.season_num:02d}E{self.episode_num:02d} "
+            elif isinstance(self.episode_num, int):
+                code = f"E{self.episode_num:02d} "
+            prefix = f"{self.series_name} - " if self.series_name else ""
+            return f"{prefix}{code}{self.name}"
+        if self.year:
+            return f"{self.name} ({self.year})"
+        return self.name
+
+    def picker_label(self, include_type: bool = True) -> str:
+        title = self.display_title()
+        dur = fmt_runtime_ticks(self.runtime_ticks)
+        suffix = "  →  seasons & episodes" if self.is_series else (f"  ·  {dur}" if dur else "")
+        if not include_type:
+            return f"{title}{suffix}"
+        badge = f"[{self.item_type}]"
+        return f"{badge:<10} {title}{suffix}"
+
+
+def _get_json(url: str, api_key: str, timeout: float = 8):
+    sep = "&" if "?" in url else "?"
+    full = f"{url}{sep}api_key={urllib.parse.quote(api_key)}" if api_key else url
+    req = urllib.request.Request(full, headers={**auth_headers(api_key), "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _short_error(e: Exception) -> str:
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {e.code}"
+    if isinstance(e, urllib.error.URLError):
+        return str(e.reason)
+    return str(e) or e.__class__.__name__
+
+
+def _item_title(item: dict) -> str:
+    name = item.get("Name") or "Unknown title"
+    if item.get("Type") == "Episode" and item.get("SeriesName"):
+        season, episode = item.get("ParentIndexNumber"), item.get("IndexNumber")
+        code = (f"S{season:02d}E{episode:02d} "
+                if isinstance(season, int) and isinstance(episode, int) else "")
+        return f"{item['SeriesName']} - {code}{name}"
+    if item.get("ProductionYear"):
+        return f"{name} ({item['ProductionYear']})"
+    return name
+
+
+def _track_label(stream: dict) -> str:
+    label = stream.get("DisplayTitle") or " - ".join(
+        x for x in (stream.get("Language"), stream.get("Codec")) if x) or "Unknown"
+    extra = []
+    if stream.get("IsForced") and "forced" not in label.lower():
+        extra.append("Forced")
+    if stream.get("IsExternal") and "external" not in label.lower():
+        extra.append("External")
+    return label + (f" [{', '.join(extra)}]" if extra else "")
+
+
+def resolve_user_id(base_url: str, api_key: str) -> Optional[str]:
+    """Find a Jellyfin userId so user-scoped /Items & /Shows queries work with any key."""
+    base = base_url.rstrip("/")
+    try:
+        me = _get_json(f"{base}/Users/Me", api_key, timeout=5)
+        if isinstance(me, dict) and me.get("Id"):
+            return str(me["Id"])
+    except Exception:
+        pass
+    try:
+        users = _get_json(f"{base}/Users", api_key, timeout=5)
+        if isinstance(users, list) and users:
+            active = [u for u in users if not (u.get("Policy") or {}).get("IsDisabled")]
+            pool = active or users
+            admin = next((u for u in pool if (u.get("Policy") or {}).get("IsAdministrator")), pool[0])
+            if admin.get("Id"):
+                return str(admin["Id"])
+    except Exception:
+        pass
+    return None
+
+
+def _result_from_raw(d: dict) -> Optional[SearchResult]:
+    if not isinstance(d, dict):
+        return None
+    raw_id = str(d.get("Id") or d.get("ItemId") or "").replace("-", "").strip()
+    if len(raw_id) < 32:
+        return None
+    item_type = str(d.get("Type") or "Video")
+    name = str(d.get("Name") or "Untitled")
+    year = d.get("ProductionYear") if isinstance(d.get("ProductionYear"), int) else None
+    series_name = d.get("SeriesName") or d.get("Series")
+    if not isinstance(series_name, str) or not series_name.strip():
+        series_name = None
+    s_num = d.get("ParentIndexNumber") if isinstance(d.get("ParentIndexNumber"), int) else None
+    e_num = d.get("IndexNumber") if isinstance(d.get("IndexNumber"), int) else None
+    ticks = d.get("RunTimeTicks") if isinstance(d.get("RunTimeTicks"), (int, float)) else None
+    return SearchResult(raw_id, name, item_type, year, series_name, s_num, e_num,
+                        int(ticks) if ticks else None)
+
+
+def search_jellyfin(base_url: str, api_key: str, query: str, limit: int = 40) -> list[SearchResult]:
+    """Search Jellyfin for Movies, Series, Episodes, and Videos matching query."""
+    base = base_url.rstrip("/")
+    term = query.strip()
+    if not term:
+        return []
+    user_id = resolve_user_id(base, api_key)
+    common = {
+        "searchTerm": term,
+        "recursive": "true",
+        "includeItemTypes": "Movie,Series,Episode,Video,MusicVideo",
+        "limit": str(limit),
+        "enableUserData": "false",
+        "fields": "ProductionYear,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
+    }
+    attempts = []
+    if user_id:
+        attempts.append(("/Items", f"{base}/Items?{urllib.parse.urlencode({**common, 'userId': user_id})}"))
+    attempts.append(("/Items", f"{base}/Items?{urllib.parse.urlencode(common)}"))
+    hints_q = {"searchTerm": term, "includeItemTypes": "Movie,Series,Episode,Video,MusicVideo",
+               "limit": str(limit)}
+    if user_id:
+        hints_q["userId"] = user_id
+    attempts.append(("/Search/Hints", f"{base}/Search/Hints?{urllib.parse.urlencode(hints_q)}"))
+
+    seen: set[str] = set()
+    results: list[SearchResult] = []
+    errors: list[str] = []
+    succeeded = False
+
+    for label, url in attempts:
+        try:
+            data = _get_json(url, api_key)
+        except Exception as e:
+            errors.append(f"{label}: {_short_error(e)}")
+            continue
+        succeeded = True
+        raw_list = (data.get("Items") if isinstance(data, dict) and "Items" in data
+                    else data.get("SearchHints") if isinstance(data, dict) else []) or []
+        for entry in raw_list:
+            item = _result_from_raw(entry)
+            if item and item.item_id.lower() not in seen:
+                seen.add(item.item_id.lower())
+                results.append(item)
+        if results:
+            break
+
+    if not succeeded:
+        raise RuntimeError("; ".join(errors) or "search request failed")
+    return results
+
+
+def fetch_series_seasons(base_url: str, api_key: str, series_id: str) -> list[SearchResult]:
+    base = base_url.rstrip("/")
+    user_id = resolve_user_id(base, api_key)
+    q = {"enableUserData": "false"}
+    if user_id:
+        q["userId"] = user_id
+    urls = [
+        f"{base}/Shows/{series_id}/Seasons?{urllib.parse.urlencode(q)}",
+        f"{base}/Items?{urllib.parse.urlencode({**q, 'parentId': series_id, 'includeItemTypes': 'Season'})}",
+    ]
+    errors = []
+    for url in urls:
+        try:
+            data = _get_json(url, api_key)
+            items = [_result_from_raw(x) for x in (data.get("Items") or [])]
+            return [x for x in items if x is not None]
+        except Exception as e:
+            errors.append(_short_error(e))
+    raise RuntimeError("; ".join(errors) or "couldn't load seasons")
+
+
+def fetch_series_episodes(base_url: str, api_key: str, series_id: str,
+                          season_id: Optional[str] = None) -> list[SearchResult]:
+    base = base_url.rstrip("/")
+    user_id = resolve_user_id(base, api_key)
+    q: dict = {
+        "isMissing": "false",
+        "enableUserData": "false",
+        "fields": "SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
+    }
+    if season_id:
+        q["seasonId"] = season_id
+    if user_id:
+        q["userId"] = user_id
+    fallback_q: dict = {
+        "parentId": season_id or series_id,
+        "includeItemTypes": "Episode",
+        "recursive": "true",
+        "enableUserData": "false",
+        "fields": "SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
+    }
+    if user_id:
+        fallback_q["userId"] = user_id
+    urls = [
+        f"{base}/Shows/{series_id}/Episodes?{urllib.parse.urlencode(q)}",
+        f"{base}/Items?{urllib.parse.urlencode(fallback_q)}",
+    ]
+    errors = []
+    for url in urls:
+        try:
+            data = _get_json(url, api_key)
+            items = [_result_from_raw(x) for x in (data.get("Items") or [])]
+            return [x for x in items if x is not None]
+        except Exception as e:
+            errors.append(_short_error(e))
+    raise RuntimeError("; ".join(errors) or "couldn't load episodes")
+
+
+def fetch_item_info(base_url: str, item_id: str, api_key: str) -> ItemInfo:
+    """Read title + audio/subtitle tracks. Tries several endpoints for API-key auth."""
+    errors, item, sources = [], None, None
+    try:
+        data = _get_json(f"{base_url}/Items?ids={item_id}"
+                         "&fields=MediaSources,MediaStreams&enableUserData=false", api_key)
+        items = data.get("Items") or []
+        if items:
+            item, sources = items[0], items[0].get("MediaSources")
+    except Exception as e:
+        errors.append(f"/Items: {_short_error(e)}")
+    if not sources:
+        try:
+            sources = _get_json(f"{base_url}/Items/{item_id}/PlaybackInfo", api_key).get("MediaSources")
+        except Exception as e:
+            errors.append(f"PlaybackInfo: {_short_error(e)}")
+    if not sources:
+        try:
+            user_id = resolve_user_id(base_url, api_key)
+            if user_id:
+                item = _get_json(f"{base_url}/Users/{user_id}/Items/{item_id}", api_key)
+                sources = item.get("MediaSources")
+        except Exception as e:
+            errors.append(f"/Users: {_short_error(e)}")
+    if not sources:
+        raise RuntimeError("couldn't read media info from Jellyfin ("
+                           + ("; ".join(errors) or "no media sources returned") + ")")
+    source = next((s for s in sources
+                   if str(s.get("Id", "")).replace("-", "").lower() == item_id.lower()),
+                  sources[0])
+    streams = source.get("MediaStreams") or (item or {}).get("MediaStreams") or []
+    audio = [
+        Track(
+            int(s["Index"]),
+            _track_label(s),
+            bool(s.get("IsDefault")),
+            codec=str(s.get("Codec") or "").lower(),
+            is_external=bool(s.get("IsExternal")),
+            channels=int(s["Channels"]) if isinstance(s.get("Channels"), int) else None,
+        )
+        for s in streams if s.get("Type") == "Audio" and "Index" in s
+    ]
+    subtitles = [
+        Track(
+            int(s["Index"]),
+            _track_label(s),
+            bool(s.get("IsDefault")),
+            codec=str(s.get("Codec") or "").lower(),
+            is_external=bool(s.get("IsExternal")),
+            is_text=bool(s.get("IsTextSubtitleStream"))
+            or str(s.get("Codec") or "").lower() in TEXT_SUBTITLE_CODECS,
+        )
+        for s in streams if s.get("Type") == "Subtitle" and "Index" in s
+    ]
+    video_streams = [s for s in streams if s.get("Type") == "Video"]
+    vs = next((s for s in video_streams if s.get("IsDefault")),
+              video_streams[0] if video_streams else None)
+    video_info = None
+    if vs:
+        raw_br = vs.get("BitRate") or source.get("Bitrate")
+        video_info = VideoInfo(
+            index=int(vs["Index"]) if isinstance(vs.get("Index"), int) else None,
+            codec=str(vs.get("Codec") or "").lower(),
+            width=int(vs["Width"]) if isinstance(vs.get("Width"), int) else None,
+            height=int(vs["Height"]) if isinstance(vs.get("Height"), int) else None,
+            bit_depth=int(vs["BitDepth"]) if isinstance(vs.get("BitDepth"), int) else None,
+            video_range=str(vs.get("VideoRange") or "").strip(),
+            video_range_type=str(vs.get("VideoRangeType") or "").strip(),
+            color_transfer=str(vs.get("ColorTransfer") or "").strip().lower(),
+            color_primaries=str(vs.get("ColorPrimaries") or "").strip().lower(),
+            color_space=str(vs.get("ColorSpace") or "").strip().lower(),
+            bitrate=int(raw_br) if isinstance(raw_br, (int, float)) and raw_br > 0 else None,
+        )
+    ticks = source.get("RunTimeTicks") or ((item or {}).get("RunTimeTicks") if item else None)
+    runtime_seconds = (float(ticks) / 10_000_000.0) if isinstance(ticks, (int, float)) and ticks > 0 else None
+    default_audio = source.get("DefaultAudioStreamIndex")
+    if not isinstance(default_audio, int) or all(t.index != default_audio for t in audio):
+        default_audio = next((t.index for t in audio if t.is_default),
+                             audio[0].index if audio else None)
+    name = _item_title(item) if item else (source.get("Name") or "Unknown title")
+    media_source_id = str(source.get("Id") or item_id).replace("-", "")
+    return ItemInfo(name, media_source_id, audio, subtitles, default_audio,
+                    video=video_info, runtime_seconds=runtime_seconds)
+
+
+_HDR_ENCODER_CACHE: dict[str, Optional[str]] = {}
+
+
+def find_ffmpeg() -> Optional[str]:
+    for cand in (shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def detect_hdr_encoder(ffmpeg_bin: str) -> Optional[str]:
+    """Return 'hevc_videotoolbox' (Apple HW 10-bit) or 'libx265' (SW 10-bit fallback)."""
+    if ffmpeg_bin in _HDR_ENCODER_CACHE:
+        return _HDR_ENCODER_CACHE[ffmpeg_bin]
+    probes = [
+        ("hevc_videotoolbox", [
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=256x144:d=0.05",
+            "-frames:v", "1",
+            "-c:v", "hevc_videotoolbox", "-profile:v", "main10",
+            "-pix_fmt", "p010le", "-allow_sw", "1",
+            "-f", "null", "-",
+        ]),
+        ("libx265", [
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=256x144:d=0.05",
+            "-frames:v", "1",
+            "-c:v", "libx265", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p10le",
+            "-x265-params", "log-level=error",
+            "-f", "null", "-",
+        ]),
+    ]
+    chosen = None
+    for name, cmd in probes:
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+            if r.returncode == 0:
+                chosen = name
+                break
+        except Exception:
+            continue
+    _HDR_ENCODER_CACHE[ffmpeg_bin] = chosen
+    return chosen
+
+
+def resolve_dynamic_range_plan(settings: StreamSettings, video: Optional[VideoInfo]) -> str:
+    """
+    Resolve which of the 4 dynamic range cases applies:
+      - 'sdr_passthrough'     : Case 1 (SDR + SDR) or Case 3 (SDR + HDR)
+      - 'sdr_unknown'         : Option=SDR, source metadata unavailable (let Jellyfin enforce SDR)
+      - 'hdr_to_sdr_tonemap'  : Case 2 (HDR + SDR) -> Jellyfin transcodes & tonemaps HDR -> SDR
+      - 'hdr_direct'          : Case 4A (HDR + HDR, video=direct or Profile 5 DoVi or unknown src)
+      - 'hdr_local_transcode' : Case 4B (HDR + HDR, bitrate/res transcode -> local Mac 10-bit HEVC)
+    """
+    if not ALLOW_LOCAL_HDR_TRANSCODE and settings.video_codec != "direct":
+        if video is None:
+            return "sdr_unknown"
+        return "hdr_to_sdr_tonemap" if video.is_hdr else "sdr_passthrough"
+    want_hdr = settings.dynamic_range == "hdr"
+    if video is None:
+        return "hdr_direct" if want_hdr else "sdr_unknown"
+    if not video.is_hdr:
+        return "sdr_passthrough"
+    if not want_hdr:
+        return "hdr_to_sdr_tonemap"
+    if settings.video_codec == "direct" or video.is_dovi_only:
+        return "hdr_direct"
+    return "hdr_local_transcode"
+
+
+def effective_video_description(settings: StreamSettings, video: Optional[VideoInfo],
+                                encoder: Optional[str] = None) -> str:
+    plan = resolve_dynamic_range_plan(settings, video)
+    src_label = video.range_label if video else "unknown"
+    w, h = RESOLUTIONS[settings.resolution]
+    if plan == "hdr_local_transcode":
+        enc = f"Mac {encoder}" if encoder else "Mac 10-bit HEVC"
+        return (f"HEVC 10-bit {src_label} ({enc}), up to {settings.resolution} ({w}x{h}) "
+                f"at {fmt_mbps(settings.video_bitrate)}")
+    if plan == "hdr_to_sdr_tonemap":
+        if settings.video_codec == "direct":
+            vbit = min(max((video.bitrate if video and video.bitrate else 20_000_000), 12_000_000),
+                       40_000_000)
+            return f"H.264 SDR (Jellyfin {src_label} → SDR tonemap), up to 4K at {fmt_mbps(vbit)}"
+        return (f"{CODECS[settings.video_codec]} SDR (Jellyfin {src_label} → SDR tonemap), "
+                f"up to {settings.resolution} ({w}x{h}) at {fmt_mbps(settings.video_bitrate)}")
+    if plan == "hdr_direct":
+        if video and video.is_dovi_only and settings.video_codec != "direct":
+            return f"Direct {src_label} (Dolby Vision Profile 5 stream-copy to keep HDR)"
+        if video and video.is_hdr:
+            return f"Direct {src_label} (original HDR video, no transcode)"
+        return settings.video_summary()
+    if plan == "sdr_passthrough":
+        note = (" (source is SDR)"
+                if settings.dynamic_range == "hdr"
+                and (settings.video_codec == "direct" or ALLOW_LOCAL_HDR_TRANSCODE)
+                else "")
+        if settings.video_codec == "direct":
+            return f"Direct SDR{note} (original video, no transcode)"
+        return (f"{CODECS[settings.video_codec]} SDR{note}, up to {settings.resolution} ({w}x{h}) "
+                f"at {fmt_mbps(settings.video_bitrate)}")
+    return settings.video_summary()
+
+
+class JellyfinSource:
+    def __init__(self, base_url: str, item_id: str, settings: StreamSettings, api_key: str,
+                 media_source_id: Optional[str] = None, title: Optional[str] = None,
+                 default_audio: Optional[int] = None, info: Optional[ItemInfo] = None):
+        self.base_url = base_url.rstrip("/")
+        self.item_id = item_id
+        self.info = info
+        self.video = info.video if info else None
+        self.media_source_id = media_source_id or (info.media_source_id if info else item_id)
+        self.s = settings
+        self.api_key = api_key
+        self.title = (title or (info.name if info else "") or "").strip() or None
+        self.default_audio = default_audio if default_audio is not None else (
+            info.default_audio if info else None
+        )
+        self.dr_plan = resolve_dynamic_range_plan(settings, self.video)
+        self.uses_local_hdr = self.dr_plan == "hdr_local_transcode"
+        self.prefix = f"/Videos/{item_id}/"
+        self.mkv_session = uuid.uuid4().hex   # progressive MKV (VLC)
+        self.hls_session = uuid.uuid4().hex   # HLS (browser / AirPlay)
+
+    def headers(self) -> dict:
+        return auth_headers(self.api_key)
+
+    def raw_static_url(self) -> str:
+        """Direct static URL to the original untouched container on Jellyfin."""
+        q = {"static": "true", "mediaSourceId": self.media_source_id, "api_key": self.api_key}
+        return f"{self.base_url}{self.prefix}stream.mkv?{urllib.parse.urlencode(q)}"
+
+    def external_subtitle_url(self, index: int, fmt: str = "vtt") -> str:
+        q = {"api_key": self.api_key}
+        return (f"{self.base_url}/Videos/{self.item_id}/{self.media_source_id}"
+                f"/Subtitles/{index}/0/Stream.{fmt}?{urllib.parse.urlencode(q)}")
+
+    def selected_audio_track(self) -> Optional[Track]:
+        if not self.info or not self.info.audio:
+            return None
+        target = self.s.audio_index if self.s.audio_index is not None else self.default_audio
+        return next((t for t in self.info.audio if t.index == target), self.info.audio[0])
+
+    def selected_subtitle_track(self) -> Optional[Track]:
+        if not self.info or self.s.subtitle_index is None:
+            return None
+        return next((t for t in self.info.subtitles if t.index == self.s.subtitle_index), None)
+
+    def is_static_direct(self) -> bool:
+        """True when progressive HTTP can serve the untouched raw container (static=true)."""
+        if self.dr_plan in ("hdr_to_sdr_tonemap", "hdr_local_transcode", "sdr_unknown"):
+            return False
+        if self.s.video_codec != "direct" and not (self.video and self.video.is_dovi_only
+                                                   and self.dr_plan == "hdr_direct"):
+            return False
+        if self.s.audio_codec != "direct":
+            return False
+        if self.s.subtitle_index is not None:
+            return False
+        if self.s.audio_index is not None:
+            if self.default_audio is None or self.s.audio_index != self.default_audio:
+                return False
+        return True
+
+    def _apply_sdr_range_params(self, q: dict, eff_vcodec: Optional[str] = None) -> None:
+        q["h264-rangetype"] = "SDR"
+        q["hevc-rangetype"] = "SDR"
+        q["av1-rangetype"] = "SDR"
+        q["vp9-rangetype"] = "SDR"
+        if eff_vcodec in ("h264", "hevc"):
+            q[f"{eff_vcodec}-videobitdepth"] = "8"
+
+    def _apply_direct_sdr_video_params(self, q: dict) -> None:
+        q["h264-rangetype"] = "SDR"
+        q["hevc-rangetype"] = "SDR"
+        q["hevc-profile"] = "main,main10"
+        q["hevc-videobitdepth"] = "10"
+        q["hevc-codectag"] = "hvc1,dvh1"
+        q["av1-rangetype"] = "SDR"
+        q["av1-profile"] = "main"
+        q["av1-videobitdepth"] = "10"
+        q["vp9-rangetype"] = "SDR"
+
+    def _apply_hdr_range_params(self, q: dict) -> None:
+        q["hevc-rangetype"] = HDR_RANGE_TYPES_HEVC
+        q["hevc-profile"] = "main,main10"
+        q["hevc-videobitdepth"] = "10"
+        q["hevc-codectag"] = "hvc1,dvh1"
+        q["av1-rangetype"] = HDR_RANGE_TYPES_HEVC
+        q["av1-profile"] = "main"
+        q["av1-videobitdepth"] = "10"
+        q["vp9-rangetype"] = HDR_RANGE_TYPES_VP9
+        q["vp9-profile"] = "profile0,profile2"
+        q["vp9-videobitdepth"] = "10"
+        q["h264-rangetype"] = "SDR"
+
+    def _stream_params(self, for_hls: bool) -> dict:
+        q: dict = {"mediaSourceId": self.media_source_id, "deviceId": DEVICE_ID}
+        video_is_direct = False
+        direct_vcodecs = DIRECT_HLS_VIDEO_CODECS if for_hls else DIRECT_MKV_VIDEO_CODECS
+
+        if self.dr_plan == "hdr_to_sdr_tonemap":
+            # Case 2: Source is HDR, Option is SDR -> force Jellyfin transcode + tonemap to SDR.
+            eff_vcodec = "h264" if self.s.video_codec == "direct" else self.s.video_codec
+            if self.s.video_codec == "direct":
+                w = min(self.video.width, 3840) if (self.video and self.video.width) else 3840
+                h = min(self.video.height, 2160) if (self.video and self.video.height) else 2160
+                vbit = min(max((self.video.bitrate if self.video and self.video.bitrate else 20_000_000),
+                               12_000_000), 40_000_000)
+            else:
+                w, h = RESOLUTIONS[self.s.resolution]
+                vbit = self.s.video_bitrate
+            q["allowVideoStreamCopy"] = "false"
+            q["videoCodec"] = eff_vcodec
+            q["videoBitRate"] = vbit
+            q["maxWidth"] = w
+            q["maxHeight"] = h
+            q["EnableTonemapping"] = "true"
+            self._apply_sdr_range_params(q, eff_vcodec)
+        elif self.dr_plan == "hdr_direct" and (
+            self.s.video_codec == "direct" or (self.video and self.video.is_dovi_only)
+        ):
+            # Case 4A: Source is HDR, Option is HDR, Direct stream-copy.
+            video_is_direct = True
+            q["allowVideoStreamCopy"] = "true"
+            q["videoCodec"] = direct_vcodecs
+            self._apply_hdr_range_params(q)
+        elif self.s.video_codec == "direct":
+            # Case 1 / Case 3 / unknown SDR with Direct video.
+            video_is_direct = True
+            q["allowVideoStreamCopy"] = "true"
+            q["videoCodec"] = direct_vcodecs
+            if self.s.dynamic_range == "sdr":
+                q["EnableTonemapping"] = "true"
+                self._apply_direct_sdr_video_params(q)
+            else:
+                self._apply_hdr_range_params(q)
+        else:
+            # Case 1 / Case 3 / unknown with transcoded SDR video on Jellyfin.
+            w, h = RESOLUTIONS[self.s.resolution]
+            q["allowVideoStreamCopy"] = "false"
+            q["videoCodec"] = self.s.video_codec
+            q["videoBitRate"] = self.s.video_bitrate
+            q["maxWidth"] = w
+            q["maxHeight"] = h
+            if self.s.dynamic_range == "sdr" or not ALLOW_LOCAL_HDR_TRANSCODE:
+                q["EnableTonemapping"] = "true"
+                self._apply_sdr_range_params(q, self.s.video_codec)
+
+        if self.s.audio_codec == "direct":
+            q["allowAudioStreamCopy"] = "true"
+            if for_hls:
+                q["audioCodec"] = DIRECT_HLS_AUDIO_CODECS
+                q["aac-audiochannels"] = "6"
+                q["transcodingMaxAudioChannels"] = "6"
+            else:
+                q["audioCodec"] = DIRECT_MKV_AUDIO_CODECS
+        else:
+            q["allowAudioStreamCopy"] = "false"
+            q["audioCodec"] = "aac"
+            q["audioBitRate"] = self.s.audio_bitrate
+            if for_hls:
+                q["transcodingMaxAudioChannels"] = 2
+
+        if self.s.audio_index is not None:
+            q["audioStreamIndex"] = self.s.audio_index
+        if self.s.subtitle_index is not None:
+            q["subtitleStreamIndex"] = self.s.subtitle_index
+            if video_is_direct:
+                q["subtitleMethod"] = "Hls" if for_hls else "Embed"
+            else:
+                q["subtitleMethod"] = "Encode"
+        return q
+
+    def progressive_url(self) -> str:
+        if self.is_static_direct():
+            return self.raw_static_url()
+        q = {"static": "false", **self._stream_params(for_hls=False),
+             "playSessionId": self.mkv_session, "api_key": self.api_key}
+        return f"{self.base_url}{self.prefix}stream.mkv?{urllib.parse.urlencode(q)}"
+
+    def hls_master_url(self) -> str:
+        eff_vcodec = ("h264" if (self.dr_plan == "hdr_to_sdr_tonemap" and self.s.video_codec == "direct")
+                      else self.s.video_codec)
+        use_fmp4 = (self.dr_plan == "hdr_direct"
+                    or eff_vcodec in ("direct", "hevc")
+                    or self.s.audio_codec == "direct")
+        q = {**self._stream_params(for_hls=True), "playSessionId": self.hls_session,
+             "segmentContainer": "mp4" if use_fmp4 else "ts",
+             "api_key": self.api_key}
+        return f"{self.base_url}{self.prefix}master.m3u8?{urllib.parse.urlencode(q)}"
+
+    def upstream_for(self, path_and_query: str) -> str:
+        sep = "&" if "?" in path_and_query else "?"
+        return f"{self.base_url}{path_and_query}{sep}api_key={urllib.parse.quote(self.api_key)}"
+
+    def is_reachable(self) -> bool:
+        try:
+            urllib.request.urlopen(f"{self.base_url}/System/Info/Public", timeout=5).close()
+            return True
+        except Exception:
+            return False
+
+    def stop_transcodes(self) -> None:
+        if not self.api_key:
+            return
+        for session in (self.mkv_session, self.hls_session):
+            q = urllib.parse.urlencode(
+                {"deviceId": DEVICE_ID, "playSessionId": session, "api_key": self.api_key})
+            req = urllib.request.Request(f"{self.base_url}/Videos/ActiveEncodings?{q}",
+                                         headers=self.headers(), method="DELETE")
+            try:
+                urllib.request.urlopen(req, timeout=3).close()
+            except Exception:
+                pass
+
+
+# ==========================================================================
+# Live stats & disk-backed download-ahead buffers
+# ==========================================================================
+class RelayStats:
+    """Tracks clients, bytes sent, and 100ms-bucketed throughput for live bitrate display."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.started_at = time.monotonic()
+        self.active = 0
+        self.requests = 0
+        self.bytes_sent = 0
+        self.peak_bps = 0
+        self.clients: set = set()
+        self._buckets: dict[int, int] = {}   # tenth_of_second -> bytes
+
+    def reset_clock(self) -> None:
+        with self._lock:
+            self.started_at = time.monotonic()
+
+    def begin(self, ip: str) -> None:
+        with self._lock:
+            self.active += 1
+            self.requests += 1
+            self.clients.add(ip)
+
+    def end(self) -> None:
+        with self._lock:
+            self.active -= 1
+
+    def sent(self, n: int) -> None:
+        now = time.monotonic()
+        tick = int(now * 10)
+        cutoff = tick - 600
+        with self._lock:
+            self.bytes_sent += n
+            self._buckets[tick] = self._buckets.get(tick, 0) + n
+            if len(self._buckets) > 700:
+                self._buckets = {t: b for t, b in self._buckets.items() if t >= cutoff}
+            window_secs = min(3.0, max(0.5, now - self.started_at))
+            win_ticks = int(round(window_secs * 10))
+            win_bytes = sum(b for t, b in self._buckets.items() if tick - win_ticks < t <= tick)
+            cur_bps = int(win_bytes * 8 / window_secs)
+            if cur_bps > self.peak_bps:
+                self.peak_bps = cur_bps
+
+    def snapshot(self):
+        with self._lock:
+            return len(self.clients), self.active, self.requests, self.bytes_sent
+
+    def bitrate_snapshot(self, history_seconds: int = 30):
+        now = time.monotonic()
+        tick = int(now * 10)
+        history_seconds = max(1, min(60, history_seconds))
+        with self._lock:
+            elapsed = max(0.5, now - self.started_at)
+            window_secs = min(3.0, elapsed)
+            win_ticks = int(round(window_secs * 10))
+            win_bytes = sum(b for t, b in self._buckets.items() if tick - win_ticks < t <= tick)
+            now_bps = int(win_bytes * 8 / window_secs)
+            if now_bps > self.peak_bps:
+                self.peak_bps = now_bps
+            avg_bps = int(self.bytes_sent * 8 / elapsed) if self.bytes_sent else 0
+            history = []
+            for sec_ago in range(history_seconds - 1, -1, -1):
+                hi = tick - sec_ago * 10
+                lo = hi - 10
+                sec_bytes = sum(self._buckets.get(t, 0) for t in range(lo + 1, hi + 1))
+                history.append(sec_bytes * 8)
+            return now_bps, avg_bps, self.peak_bps, history
+
+
+class _Stopped(Exception):
+    pass
+
+
+def cleanup_stale_session_caches(cache_dir: Path = CACHE_DIR) -> int:
+    """Remove session-* cache directories whose owning PID is no longer alive."""
+    if not cache_dir.is_dir():
+        return 0
+    removed = 0
+    me = os.getpid()
+    for entry in cache_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        m = re.match(r"^session-(\d+)-", entry.name)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        if pid == me:
+            continue
+        alive = True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+        except PermissionError:
+            alive = True
+        except OSError:
+            alive = False
+        if not alive:
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def make_session_cache_dir() -> Path:
+    d = CACHE_DIR / f"session-{os.getpid()}-{secrets.token_hex(4)}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        d.chmod(0o700)
+    except OSError:
+        pass
+    return d
+
+
+def has_free_disk(path: Path) -> bool:
+    try:
+        return shutil.disk_usage(path).free >= MIN_FREE_DISK_BYTES
+    except OSError:
+        return True
+
+
+class TokenBucket:
+    """Thread-safe download rate limiter (0 bps = unlimited)."""
+
+    def __init__(self, rate_bps: int):
+        self._rate_Bps = (rate_bps / 8.0) if rate_bps > 0 else 0.0
+        self._lock = threading.Lock()
+        self._next = time.monotonic()
+
+    def consume(self, n_bytes: int, stop_event: threading.Event) -> bool:
+        if self._rate_Bps <= 0 or n_bytes <= 0:
+            return not stop_event.is_set()
+        with self._lock:
+            now = time.monotonic()
+            start = max(now - 0.25, self._next)
+            self._next = start + (n_bytes / self._rate_Bps)
+            target = self._next - 0.25
+        while True:
+            if stop_event.is_set():
+                return False
+            rem = target - time.monotonic()
+            if rem <= 0:
+                return True
+            stop_event.wait(min(0.1, rem))
+
+
+@dataclass
+class BufferSnapshot:
+    kind: str                        # "hls" | "file" | "local_hdr" | "idle"
+    state: str
+    progress: float                  # 0.0..1.0
+    buffered_secs: Optional[float]
+    total_secs: Optional[float]
+    buffered_bytes: int
+    total_bytes: Optional[int]
+    ahead_secs: Optional[float]
+    ahead_bytes: Optional[int]
+    disk_bytes: int
+    download_bps: int
+    hits: int
+    misses: int
+    eta_secs: Optional[float] = None
+
+
+def _parse_range(range_hdr: Optional[str], total: int) -> Optional[tuple[int, int, int]]:
+    """Parse HTTP Range header -> (start, end, status 200/206), or None for 416."""
+    if not range_hdr or not range_hdr.startswith("bytes=") or total <= 0:
+        return 0, max(0, total - 1), 200
+    spec = range_hdr[6:].split(",", 1)[0].strip()
+    m = re.match(r"^(\d*)-(\d*)$", spec)
+    if not m or (not m.group(1) and not m.group(2)):
+        return 0, total - 1, 200
+    if m.group(1):
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else total - 1
+    else:
+        suffix = int(m.group(2))
+        if suffix <= 0:
+            return None
+        start = max(0, total - suffix)
+        end = total - 1
+    if start >= total or start > end:
+        return None
+    return start, min(end, total - 1), 206
+
+
+def _open_upstream(url: str, headers: dict, range_start: Optional[int] = None,
+                   range_end: Optional[int] = None, timeout: float = UPSTREAM_TIMEOUT):
+    hdrs = dict(headers)
+    if range_start is not None:
+        hdrs["Range"] = f"bytes={range_start}-{'' if range_end is None else range_end}"
+    req = urllib.request.Request(url, headers=hdrs, method="GET")
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+class PersistentHttpClient:
+    """Single-thread HTTP/1.1 keep-alive client for sequential segment downloads."""
+
+    def __init__(self):
+        self._conn: Optional[http.client.HTTPConnection] = None
+        self._key: Optional[tuple[str, str]] = None
+        self._ssl_ctx = ssl.create_default_context()
+
+    def close(self) -> None:
+        if self._conn is not None:
+            with contextlib.suppress(Exception):
+                self._conn.close()
+            self._conn = None
+            self._key = None
+
+    def _connect(self, scheme: str, netloc: str, timeout: float) -> http.client.HTTPConnection:
+        key = (scheme, netloc)
+        if self._conn is not None and self._key == key and self._conn.sock is not None:
+            return self._conn
+        self.close()
+        if scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                netloc, timeout=timeout, context=self._ssl_ctx
+            )
+        else:
+            conn = http.client.HTTPConnection(netloc, timeout=timeout)
+        self._conn = conn
+        self._key = key
+        return conn
+
+    def open(self, url: str, headers: dict, timeout: float = UPSTREAM_TIMEOUT) -> http.client.HTTPResponse:
+        cur_url = url
+        for _ in range(6):
+            parts = urllib.parse.urlsplit(cur_url)
+            scheme = parts.scheme.lower()
+            netloc = parts.netloc
+            target = parts.path or "/"
+            if parts.query:
+                target = f"{target}?{parts.query}"
+            req_headers = {"Connection": "keep-alive", "User-Agent": f"{APP_NAME}/{VERSION}", **headers}
+
+            resp: Optional[http.client.HTTPResponse] = None
+            for attempt in range(2):
+                reusing = (
+                    self._conn is not None
+                    and self._key == (scheme, netloc)
+                    and self._conn.sock is not None
+                )
+                conn = self._connect(scheme, netloc, timeout)
+                try:
+                    conn.request("GET", target, headers=req_headers)
+                    resp = conn.getresponse()
+                    break
+                except (http.client.HTTPException, ConnectionError, OSError):
+                    self.close()
+                    if not reusing or attempt == 1:
+                        raise
+            assert resp is not None
+
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location")
+                with contextlib.suppress(Exception):
+                    resp.read()
+                if resp.will_close:
+                    self.close()
+                if loc:
+                    cur_url = urllib.parse.urljoin(cur_url, loc)
+                    continue
+            if resp.status >= 400:
+                body = b""
+                with contextlib.suppress(Exception):
+                    body = resp.read(4096)
+                if resp.will_close:
+                    self.close()
+                raise urllib.error.HTTPError(
+                    cur_url, resp.status, resp.reason, resp.headers, io.BytesIO(body)
+                )
+            return resp
+        raise urllib.error.URLError("too many redirects")
+
+
+class DiskHlsBuffer:
+    """
+    Single-worker sequential HLS segment cache on MacBook disk.
+    Downloads Jellyfin VOD segments in order (keeping Jellyfin's transcoder
+    continuous without restarts), serves rewinds straight from SSD, prioritizes
+    forward seeks, and releases Jellyfin transcodes once 100% cached.
+    """
+
+    def __init__(self, src: JellyfinSource, cache_dir: Path, log):
+        self.src = src
+        self.cache_dir = cache_dir
+        self.log = log
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.segments: list[dict] = []
+        self.init: Optional[dict] = None
+        self.master_bytes: Optional[bytes] = None
+        self.index_bytes: Optional[bytes] = None
+        self.ready = False
+        self.failed: Optional[str] = None
+        self.unusable = False
+        self.cursor = 0
+        self.playback_idx = 0
+        self.waiters: dict[int, int] = {}
+        self.init_waiters = 0
+        self.last_miss: Optional[int] = None
+        self.stop_event = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+        self.started = False
+        self.complete = False
+        self.state = "Initializing"
+        self.hits = 0
+        self.misses = 0
+        self.upstream_stats = RelayStats()
+        self.bucket = TokenBucket(src.s.download_limit_bps)
+        self._http = PersistentHttpClient()
+        self.total_secs = 0.0
+        self.t0 = time.monotonic()
+
+    def start(self) -> None:
+        with self.lock:
+            if self.started or self.stop_event.is_set():
+                return
+            self.started = True
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.upstream_stats.reset_clock()
+            self.t0 = time.monotonic()
+            self.thread = threading.Thread(target=self._run, name="hls-buffer", daemon=True)
+            self.thread.start()
+
+    def _run(self) -> None:
+        try:
+            backoffs = (1, 2, 4, 8, 8)
+            last_err = ""
+            for attempt, delay in enumerate(backoffs):
+                if self.stop_event.is_set():
+                    return
+                try:
+                    self._init_manifest()
+                    break
+                except _Stopped:
+                    return
+                except Exception as e:
+                    last_err = _short_error(e)
+                    if attempt + 1 < len(backoffs):
+                        self.stop_event.wait(delay)
+            else:
+                with self.cond:
+                    self.failed = last_err or "manifest fetch failed"
+                    self.state = "Error"
+                    self.cond.notify_all()
+                self.log(f"WARNING Disk buffer: couldn't load HLS playlist: {self.failed}")
+                return
+
+            if self.unusable or self.stop_event.is_set():
+                with self.cond:
+                    self.cond.notify_all()
+                return
+            self._prefetch_loop()
+        finally:
+            self._http.close()
+
+    def _fetch_text(self, url: str) -> str:
+        resp = self._http.open(url, self.src.headers(), timeout=UPSTREAM_TIMEOUT)
+        try:
+            data = resp.read()
+            if resp.will_close:
+                self._http.close()
+            return data.decode("utf-8", errors="replace")
+        except BaseException:
+            self._http.close()
+            raise
+
+    def _init_manifest(self) -> None:
+        master_url = self.src.hls_master_url()
+        master_txt = self._fetch_text(master_url)
+        lines = master_txt.splitlines()
+
+        variants: list[tuple[int, int, str, str]] = []
+        i = 0
+        while i < len(lines):
+            if lines[i].startswith("#EXT-X-STREAM-INF:"):
+                j = i + 1
+                while j < len(lines) and (not lines[j].strip() or lines[j].startswith("#")):
+                    j += 1
+                if j < len(lines):
+                    variants.append((i, j, lines[i], lines[j].strip()))
+                    i = j + 1
+                    continue
+            i += 1
+        if not variants:
+            raise RuntimeError("master playlist contained no variant stream")
+
+        chosen = variants[0]
+        if self.src.dr_plan == "hdr_direct":
+            for v in variants:
+                if "VIDEO-RANGE=PQ" in v[2].upper() or "VIDEO-RANGE=HLG" in v[2].upper():
+                    chosen = v
+                    break
+
+        drop_indices: set[int] = set()
+        for inf_i, uri_i, _, _ in variants:
+            if (inf_i, uri_i) != (chosen[0], chosen[1]):
+                drop_indices.add(inf_i)
+                drop_indices.add(uri_i)
+
+        master_out: list[str] = []
+        for idx, line in enumerate(lines):
+            if idx in drop_indices:
+                continue
+            if idx == chosen[1]:
+                master_out.append("cached-hls/index.m3u8")
+            else:
+                master_out.append(line)
+        master_bytes = strip_api_key("\n".join(master_out) + "\n").encode("utf-8")
+
+        variant_url = urllib.parse.urljoin(master_url, chosen[3])
+        variant_txt = self._fetch_text(variant_url)
+        if "#EXT-X-ENDLIST" not in variant_txt:
+            with self.cond:
+                self.unusable = True
+                self.state = "Live fallback"
+                self.cond.notify_all()
+            self.log("Disk buffer: upstream playlist isn't VOD - using live proxy")
+            return
+
+        init_entry: Optional[dict] = None
+        segments: list[dict] = []
+        out_lines: list[str] = []
+        cur_dur = 4.0
+        for raw_line in variant_txt.splitlines():
+            line = raw_line.strip()
+            if line.startswith("#EXT-X-MAP:"):
+                m = re.search(r'URI="([^"]+)"', raw_line)
+                if m:
+                    raw_map_uri = m.group(1)
+                    suf = Path(urllib.parse.urlsplit(raw_map_uri).path).suffix or ".mp4"
+                    init_name = f"init{suf}"
+                    init_entry = {
+                        "name": init_name,
+                        "url": urllib.parse.urljoin(variant_url, raw_map_uri),
+                        "path": self.cache_dir / init_name,
+                        "state": 0,
+                        "size": 0,
+                    }
+                    replaced = raw_line[:m.start(1)] + init_name + raw_line[m.end(1):]
+                    out_lines.append(replaced)
+                    continue
+                out_lines.append(raw_line)
+                continue
+            if line.startswith("#EXTINF:"):
+                try:
+                    cur_dur = float(line[8:].split(",", 1)[0].strip())
+                except ValueError:
+                    cur_dur = 4.0
+                out_lines.append(raw_line)
+                continue
+            if not line or line.startswith("#"):
+                out_lines.append(raw_line)
+                continue
+            seg_i = len(segments)
+            suf = Path(urllib.parse.urlsplit(line).path).suffix or ".ts"
+            seg_name = f"seg_{seg_i:05d}{suf}"
+            segments.append({
+                "name": seg_name,
+                "url": urllib.parse.urljoin(variant_url, line),
+                "dur": cur_dur,
+                "path": self.cache_dir / seg_name,
+                "state": 0,
+                "size": 0,
+            })
+            out_lines.append(seg_name)
+
+        if not segments:
+            raise RuntimeError("variant playlist contained no segments")
+
+        index_bytes = strip_api_key("\n".join(out_lines) + "\n").encode("utf-8")
+        total_secs = sum(s["dur"] for s in segments)
+        with self.cond:
+            self.master_bytes = master_bytes
+            self.index_bytes = index_bytes
+            self.init = init_entry
+            self.segments = segments
+            self.total_secs = total_secs
+            self.ready = True
+            self.state = "Buffering"
+            self.t0 = time.monotonic()
+            self.cond.notify_all()
+        self.log(f"Disk buffer: HLS ready ({len(segments)} segments, {fmt_duration(total_secs)})")
+
+    def _download(self, url: str, path: Path) -> int:
+        part = path.with_suffix(path.suffix + ".part")
+        total = 0
+        try:
+            resp = self._http.open(url, self.src.headers(), timeout=UPSTREAM_TIMEOUT)
+            with part.open("wb") as f:
+                while True:
+                    if self.stop_event.is_set():
+                        raise _Stopped()
+                    chunk = resp.read(CHUNK)
+                    if not chunk:
+                        break
+                    if not self.bucket.consume(len(chunk), self.stop_event):
+                        raise _Stopped()
+                    f.write(chunk)
+                    total += len(chunk)
+                    self.upstream_stats.sent(len(chunk))
+            if resp.will_close:
+                self._http.close()
+            os.replace(part, path)
+            return total
+        except BaseException:
+            self._http.close()
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            raise
+
+    def _has_active_waiter_locked(self) -> bool:
+        if self.init and self.init["state"] == 0 and self.init_waiters > 0:
+            return True
+        return any(cnt > 0 and self.segments[idx]["state"] == 0
+                   for idx, cnt in self.waiters.items())
+
+    def _next_locked(self):
+        if self.init and self.init["state"] == 0:
+            return "init"
+        waiting = [idx for idx, cnt in self.waiters.items()
+                   if cnt > 0 and self.segments[idx]["state"] == 0]
+        if waiting:
+            w = (self.last_miss if (self.last_miss is not None and self.last_miss in waiting)
+                 else min(waiting))
+            if 0 <= w - self.cursor <= 2:
+                for i in range(self.cursor, w + 1):
+                    if self.segments[i]["state"] == 0:
+                        return i
+            self.cursor = w
+            return w
+        n = len(self.segments)
+        for i in range(self.cursor, n):
+            if self.segments[i]["state"] == 0:
+                return i
+        for i in range(0, min(self.cursor, n)):
+            if self.segments[i]["state"] == 0:
+                return i
+        return None
+
+    def _ahead_secs_locked(self) -> float:
+        total = 0.0
+        for i in range(self.playback_idx, len(self.segments)):
+            if self.segments[i]["state"] != 1:
+                break
+            total += self.segments[i]["dur"]
+        return total
+
+    def _prefetch_loop(self) -> None:
+        last_pause_state = ""
+        while not self.stop_event.is_set():
+            with self.cond:
+                nxt = self._next_locked()
+                if nxt is None:
+                    self.complete = True
+                    self.state = "Complete"
+                    cached_n = sum(1 for s in self.segments if s["state"] == 1)
+                    total_n = len(self.segments)
+                    disk = sum(s["size"] for s in self.segments) + (self.init["size"] if self.init else 0)
+                    elapsed = time.monotonic() - self.t0
+                    self.cond.notify_all()
+                    break
+
+                if not self._has_active_waiter_locked():
+                    cap = self.src.s.buffer_ahead_mins * 60
+                    ahead = self._ahead_secs_locked()
+                    if cap > 0 and ahead >= cap:
+                        self.state = "Paused (buffer full)"
+                        if last_pause_state != self.state:
+                            last_pause_state = self.state
+                            self.log(f"Disk buffer: {self.state}")
+                        self.cond.wait(1.0)
+                        continue
+                    if not has_free_disk(self.cache_dir):
+                        self.state = "Paused (low disk)"
+                        if last_pause_state != self.state:
+                            last_pause_state = self.state
+                            self.log("WARNING Disk buffer: Paused (low disk space < 1 GB)")
+                        self.cond.wait(1.0)
+                        continue
+
+                last_pause_state = ""
+                self.state = "Buffering"
+                entry = self.init if nxt == "init" else self.segments[nxt]
+                url, path, label = entry["url"], entry["path"], entry["name"]
+
+            backoffs = (1, 2, 4, 8)
+            size = 0
+            err_msg = ""
+            ok = False
+            for attempt in range(len(backoffs) + 1):
+                if self.stop_event.is_set():
+                    return
+                try:
+                    size = self._download(url, path)
+                    ok = True
+                    break
+                except _Stopped:
+                    return
+                except urllib.error.HTTPError as e:
+                    err_msg = f"HTTP {e.code}"
+                    if e.code < 500 or attempt >= len(backoffs):
+                        break
+                    self.stop_event.wait(backoffs[attempt])
+                except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+                    err_msg = _short_error(e)
+                    if attempt >= len(backoffs):
+                        break
+                    self.stop_event.wait(backoffs[attempt])
+
+            with self.cond:
+                if ok:
+                    entry["state"] = 1
+                    entry["size"] = size
+                    if isinstance(nxt, int):
+                        self.cursor = nxt + 1
+                    self.cond.notify_all()
+                else:
+                    entry["state"] = -1
+                    self.cond.notify_all()
+                    self.log(f"WARNING Disk buffer: failed to download {label} ({err_msg})")
+        else:
+            return
+
+        self.log(f"Disk buffer complete: {cached_n}/{total_n} segments "
+                 f"({fmt_bytes(disk)}) in {elapsed:.1f}s - released Jellyfin transcode")
+        self.src.stop_transcodes()
+
+    def wait_ready(self, timeout: float = 30.0) -> bool:
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            while not (self.ready or self.failed or self.unusable or self.stop_event.is_set()):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self.cond.wait(min(0.25, rem))
+            return self.ready and not self.failed and not self.unusable
+
+    def get_segment(self, name: str, timeout: float = 90.0) -> Optional[Path]:
+        if not self.wait_ready(timeout=min(30.0, timeout)):
+            return None
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            if self.init and name == self.init["name"]:
+                if self.init["state"] == 1:
+                    self.hits += 1
+                    self.cond.notify_all()
+                    return self.init["path"]
+                if self.init["state"] == -1:
+                    self.init["state"] = 0
+                self.misses += 1
+                self.init_waiters += 1
+                self.cond.notify_all()
+                try:
+                    while self.init["state"] == 0 and not self.stop_event.is_set():
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            return None
+                        self.cond.wait(min(0.25, rem))
+                    return self.init["path"] if self.init["state"] == 1 else None
+                finally:
+                    self.init_waiters = max(0, self.init_waiters - 1)
+
+            m = re.match(r"^seg_(\d+)\.[^/\\]+$", name)
+            if not m:
+                raise KeyError(name)
+            idx = int(m.group(1))
+            if not (0 <= idx < len(self.segments)) or self.segments[idx]["name"] != name:
+                raise KeyError(name)
+            seg = self.segments[idx]
+            self.playback_idx = idx
+            if seg["state"] == 1:
+                self.hits += 1
+                self.cond.notify_all()
+                return seg["path"]
+            if seg["state"] == -1:
+                seg["state"] = 0
+            self.misses += 1
+            self.waiters[idx] = self.waiters.get(idx, 0) + 1
+            self.last_miss = idx
+            self.cond.notify_all()
+            try:
+                while seg["state"] == 0 and not self.stop_event.is_set():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return None
+                    self.cond.wait(min(0.25, rem))
+                return seg["path"] if seg["state"] == 1 else None
+            finally:
+                rem_w = self.waiters.get(idx, 1) - 1
+                if rem_w <= 0:
+                    self.waiters.pop(idx, None)
+                else:
+                    self.waiters[idx] = rem_w
+
+    def snapshot(self) -> BufferSnapshot:
+        with self.lock:
+            total_n = len(self.segments)
+            buffered_secs = sum(s["dur"] for s in self.segments if s["state"] == 1)
+            disk_bytes = (sum(s["size"] for s in self.segments if s["state"] == 1)
+                          + (self.init["size"] if self.init and self.init["state"] == 1 else 0))
+            progress = (buffered_secs / self.total_secs) if self.total_secs > 0 else (
+                (sum(1 for s in self.segments if s["state"] == 1) / total_n) if total_n else 0.0
+            )
+            ahead_secs = self._ahead_secs_locked() if self.ready else None
+            state = self.state
+            total_secs = self.total_secs if self.ready else None
+            hits, misses = self.hits, self.misses
+        dl_bps = self.upstream_stats.bitrate_snapshot(5)[0] if not self.complete else 0
+        eta: Optional[float] = None
+        if (state == "Buffering" and dl_bps > 0 and buffered_secs >= 4.0
+                and disk_bytes > 0 and total_secs and total_secs > buffered_secs):
+            cap_s = self.src.s.buffer_ahead_mins * 60
+            rem_s = (max(0.0, cap_s - (ahead_secs or 0.0)) if cap_s > 0
+                     else max(0.0, total_secs - buffered_secs))
+            rem_b = disk_bytes * (rem_s / buffered_secs)
+            if rem_b > 0:
+                eta = (rem_b * 8.0) / dl_bps
+        return BufferSnapshot(
+            kind="hls", state=state, progress=min(1.0, max(0.0, progress)),
+            buffered_secs=buffered_secs if total_secs is not None else None,
+            total_secs=total_secs, buffered_bytes=disk_bytes, total_bytes=None,
+            ahead_secs=ahead_secs, ahead_bytes=None, disk_bytes=disk_bytes,
+            download_bps=dl_bps, hits=hits, misses=misses, eta_secs=eta,
+        )
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        with self.cond:
+            self.cond.notify_all()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=3.0)
+
+
+class DiskFileBuffer:
+    """
+    Range-aware sparse file cache on MacBook disk for Direct Play static MKV.
+    Uses 256 KiB blocks, a single continuous sequential downloader keyed to
+    focus_block (wrapping to 0 after EOF), and refcounted positional I/O.
+    """
+
+    def __init__(self, src: JellyfinSource, cache_dir: Path, log):
+        self.src = src
+        self.cache_dir = cache_dir
+        self.log = log
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.ready_event = threading.Event()
+        self.stop_event = threading.Event()
+        self.started = False
+        self.supported = False
+        self.complete = False
+        self.error: Optional[str] = None
+        self.state = "Initializing"
+        self.total_size = 0
+        self.content_type = "video/x-matroska"
+        self.nblocks = 0
+        self.have = bytearray()
+        self.cached_blocks = 0
+        self.disk_bytes = 0
+        self.focus_block = 0
+        self.waiters = 0
+        self.waiting_blocks: dict[int, int] = {}
+        self.last_miss_block: Optional[int] = None
+        self.hits = 0
+        self.misses = 0
+        self.upstream_stats = RelayStats()
+        self.bucket = TokenBucket(src.s.download_limit_bps)
+        self.thread: Optional[threading.Thread] = None
+        self._fd: Optional[int] = None
+        self._fd_users = 0
+        self._closing = False
+        self.t0 = time.monotonic()
+
+    @contextlib.contextmanager
+    def _use_fd(self):
+        with self.lock:
+            if self._closing or self._fd is None:
+                raise _Stopped()
+            self._fd_users += 1
+            fd = self._fd
+        try:
+            yield fd
+        finally:
+            to_close = None
+            with self.lock:
+                self._fd_users -= 1
+                if self._closing and self._fd_users == 0 and self._fd is not None:
+                    to_close = self._fd
+                    self._fd = None
+            if to_close is not None:
+                try:
+                    os.close(to_close)
+                except OSError:
+                    pass
+
+    def _close_fd(self) -> None:
+        to_close = None
+        with self.lock:
+            self._closing = True
+            if self._fd_users == 0 and self._fd is not None:
+                to_close = self._fd
+                self._fd = None
+        if to_close is not None:
+            try:
+                os.close(to_close)
+            except OSError:
+                pass
+
+    def start(self) -> None:
+        with self.lock:
+            if self.started or self.stop_event.is_set():
+                return
+            self.started = True
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.upstream_stats.reset_clock()
+            self.t0 = time.monotonic()
+            self.thread = threading.Thread(target=self._run, name="file-buffer", daemon=True)
+            self.thread.start()
+
+    def _probe_upstream(self) -> tuple[Optional[int], str, bool]:
+        url = self.src.raw_static_url()
+        hdrs = self.src.headers()
+        total: Optional[int] = None
+        ctype = "video/x-matroska"
+        ranged = False
+        try:
+            req = urllib.request.Request(url, headers=hdrs, method="HEAD")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                cl = r.headers.get("Content-Length")
+                if cl and cl.isdigit() and int(cl) > 0:
+                    total = int(cl)
+                ct = r.headers.get("Content-Type")
+                if ct:
+                    ctype = ct
+                ar = r.headers.get("Accept-Ranges", "")
+                ranged = "bytes" in ar.lower()
+        except Exception:
+            pass
+        if not (total and ranged):
+            try:
+                with _open_upstream(url, hdrs, range_start=0, range_end=0, timeout=15) as r:
+                    ct = r.headers.get("Content-Type")
+                    if ct:
+                        ctype = ct
+                    if r.status == 206:
+                        cr = r.headers.get("Content-Range", "")
+                        m = re.match(r"^bytes\s+\d+-\d+/(\d+)$", cr.strip())
+                        if m and int(m.group(1)) > 0:
+                            total = int(m.group(1))
+                            ranged = True
+            except Exception:
+                pass
+        return total, ctype, ranged
+
+    def _block_len(self, b: int) -> int:
+        return min(FILE_BLOCK, self.total_size - b * FILE_BLOCK)
+
+    def _cap_bytes(self) -> int:
+        mins = self.src.s.buffer_ahead_mins
+        if mins <= 0:
+            return 0
+        if self.src.info and self.src.info.runtime_seconds and self.src.info.runtime_seconds > 0:
+            est_bps = (self.total_size * 8.0) / self.src.info.runtime_seconds
+        elif self.src.video and self.src.video.bitrate:
+            est_bps = float(self.src.video.bitrate)
+        else:
+            est_bps = 20_000_000.0
+        return int(mins * 60.0 * est_bps / 8.0)
+
+    def _ahead_bytes_locked(self) -> int:
+        if not self.nblocks:
+            return 0
+        first_zero = self.have.find(0, self.focus_block)
+        end_block = self.nblocks if first_zero == -1 else first_zero
+        if end_block <= self.focus_block:
+            return 0
+        end_byte = min(self.total_size, end_block * FILE_BLOCK)
+        return max(0, end_byte - self.focus_block * FILE_BLOCK)
+
+    def _run(self) -> None:
+        total, ctype, ranged = self._probe_upstream()
+        if not (total and ranged):
+            with self.cond:
+                self.supported = False
+                self.state = "Live fallback"
+                self.ready_event.set()
+                self.cond.notify_all()
+            self.log("Disk buffer: Jellyfin didn't allow byte ranges - using live proxy")
+            return
+
+        media_path = self.cache_dir / "media.bin"
+        try:
+            fd = os.open(str(media_path), os.O_RDWR | os.O_CREAT, 0o600)
+            os.ftruncate(fd, total)
+        except OSError as e:
+            with self.cond:
+                self.supported = False
+                self.error = str(e)
+                self.state = "Error"
+                self.ready_event.set()
+                self.cond.notify_all()
+            self.log(f"WARNING Disk buffer: couldn't create cache file: {e}")
+            return
+
+        with self.cond:
+            self._fd = fd
+            self.total_size = total
+            self.content_type = ctype
+            self.nblocks = (total + FILE_BLOCK - 1) // FILE_BLOCK
+            self.have = bytearray(self.nblocks)
+            self.supported = True
+            self.state = "Buffering"
+            self.t0 = time.monotonic()
+            self.ready_event.set()
+            self.cond.notify_all()
+        self.log(f"Disk buffer: caching {fmt_bytes(total)} file")
+
+        self._download_loop()
+
+    def _download_loop(self) -> None:
+        url = self.src.raw_static_url()
+        hdrs = self.src.headers()
+        resp = None
+        resp_block = -1
+        consec_err = 0
+        last_pause_state = ""
+
+        def close_resp():
+            nonlocal resp, resp_block
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                resp = None
+            resp_block = -1
+
+        try:
+            while not self.stop_event.is_set():
+                with self.cond:
+                    waiting = [b for b, cnt in self.waiting_blocks.items()
+                               if cnt > 0 and self.have[b] == 0]
+                    if waiting:
+                        target = (self.last_miss_block
+                                  if (self.last_miss_block is not None and self.last_miss_block in waiting)
+                                  else min(waiting))
+                    else:
+                        target = self.have.find(0, self.focus_block)
+                        if target == -1:
+                            target = self.have.find(0)
+                    if target == -1:
+                        self.complete = True
+                        self.state = "Complete"
+                        elapsed = time.monotonic() - self.t0
+                        self.cond.notify_all()
+                        close_resp()
+                        self.log(f"Disk buffer complete: {fmt_bytes(self.total_size)} in {elapsed:.1f}s")
+                        return
+
+                    if self.waiters == 0:
+                        cap_b = self._cap_bytes()
+                        if cap_b > 0 and self._ahead_bytes_locked() >= cap_b:
+                            close_resp()
+                            self.state = "Paused (buffer full)"
+                            if last_pause_state != self.state:
+                                last_pause_state = self.state
+                                self.log(f"Disk buffer: {self.state}")
+                            self.cond.wait(1.0)
+                            continue
+                        if not has_free_disk(self.cache_dir):
+                            close_resp()
+                            self.state = "Paused (low disk)"
+                            if last_pause_state != self.state:
+                                last_pause_state = self.state
+                                self.log("WARNING Disk buffer: Paused (low disk space < 1 GB)")
+                            self.cond.wait(1.0)
+                            continue
+
+                    last_pause_state = ""
+                    self.state = "Buffering"
+
+                blen = self._block_len(target)
+                try:
+                    if resp is None or resp_block != target:
+                        close_resp()
+                        resp = _open_upstream(url, hdrs, range_start=target * FILE_BLOCK,
+                                              timeout=UPSTREAM_TIMEOUT)
+                        if resp.status != 206:
+                            raise RuntimeError(f"expected HTTP 206, got {resp.status}")
+                        resp_block = target
+
+                    buf = bytearray()
+                    remaining = blen
+                    while remaining > 0:
+                        if self.stop_event.is_set():
+                            raise _Stopped()
+                        piece = resp.read(min(CHUNK, remaining))
+                        if not piece:
+                            raise EOFError("short read from upstream")
+                        if not self.bucket.consume(len(piece), self.stop_event):
+                            raise _Stopped()
+                        buf.extend(piece)
+                        remaining -= len(piece)
+                        self.upstream_stats.sent(len(piece))
+
+                    with self._use_fd() as fd:
+                        os.pwrite(fd, bytes(buf), target * FILE_BLOCK)
+
+                    with self.cond:
+                        if self.have[target] == 0:
+                            self.have[target] = 1
+                            self.cached_blocks += 1
+                            self.disk_bytes += blen
+                        self.cond.notify_all()
+                    resp_block = target + 1
+                    consec_err = 0
+                except _Stopped:
+                    return
+                except Exception as e:
+                    close_resp()
+                    consec_err += 1
+                    if consec_err >= 8:
+                        msg = _short_error(e)
+                        with self.cond:
+                            self.error = msg
+                            self.state = "Error"
+                            self.cond.notify_all()
+                        self.log(f"WARNING Disk buffer: file download failed ({msg})")
+                        return
+                    self.stop_event.wait(min(8, 2 ** min(3, consec_err - 1)))
+        finally:
+            close_resp()
+
+    def read_into(self, wfile, start: int, end: int, stats: RelayStats) -> None:
+        if end < start or self.total_size <= 0:
+            return
+        req_len = end - start + 1
+        start_b = start // FILE_BLOCK
+        with self.cond:
+            is_tail_probe = (
+                self.total_size >= 8 * FILE_BLOCK
+                and start >= int(self.total_size * 0.95)
+                and req_len <= 4 * FILE_BLOCK
+                and self.focus_block < int(self.nblocks * 0.80)
+            )
+            if not is_tail_probe:
+                self.focus_block = start_b
+            self.cond.notify_all()
+
+        pos = start
+        while pos <= end:
+            if self.stop_event.is_set():
+                raise _Stopped()
+            b = pos // FILE_BLOCK
+            b_end = min(end, (b + 1) * FILE_BLOCK - 1)
+            with self.cond:
+                if self.have[b] == 0:
+                    self.misses += 1
+                    self.waiters += 1
+                    self.waiting_blocks[b] = self.waiting_blocks.get(b, 0) + 1
+                    self.last_miss_block = b
+                    if not is_tail_probe:
+                        self.focus_block = b
+                    self.cond.notify_all()
+                    deadline = time.monotonic() + 90.0
+                    try:
+                        while (self.have[b] == 0 and not self.stop_event.is_set()
+                               and self.error is None):
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            self.cond.wait(min(0.25, rem))
+                    finally:
+                        self.waiters = max(0, self.waiters - 1)
+                        rem_w = self.waiting_blocks.get(b, 1) - 1
+                        if rem_w <= 0:
+                            self.waiting_blocks.pop(b, None)
+                        else:
+                            self.waiting_blocks[b] = rem_w
+                    if self.have[b] == 0:
+                        raise OSError(self.error or "timed out waiting for buffered block")
+                else:
+                    self.hits += 1
+
+            cur = pos
+            while cur <= b_end:
+                want = min(CHUNK, b_end - cur + 1)
+                with self._use_fd() as fd:
+                    data = os.pread(fd, want, cur)
+                if not data:
+                    raise OSError("unexpected EOF reading cache file")
+                wfile.write(data)
+                stats.sent(len(data))
+                cur += len(data)
+            pos = b_end + 1
+
+    def snapshot(self) -> BufferSnapshot:
+        with self.lock:
+            total = self.total_size if self.supported else None
+            buf_b = self.disk_bytes
+            prog = (buf_b / total) if (total and total > 0) else 0.0
+            ahead_b = self._ahead_bytes_locked() if self.supported else None
+            rt = (self.src.info.runtime_seconds
+                  if (self.src.info and self.src.info.runtime_seconds) else None)
+            buf_s = (rt * prog) if (rt and total) else None
+            ahead_s = (rt * (ahead_b / total)) if (rt and total and ahead_b is not None) else None
+            state = self.state
+            hits, misses = self.hits, self.misses
+        dl_bps = self.upstream_stats.bitrate_snapshot(5)[0] if not self.complete else 0
+        eta: Optional[float] = None
+        if state == "Buffering" and dl_bps > 0 and total and total > buf_b:
+            cap_b = self._cap_bytes()
+            rem_b = (max(0, cap_b - (ahead_b or 0)) if cap_b > 0
+                     else max(0, total - buf_b))
+            if rem_b > 0:
+                eta = (rem_b * 8.0) / dl_bps
+        return BufferSnapshot(
+            kind="file", state=state, progress=min(1.0, max(0.0, prog)),
+            buffered_secs=buf_s, total_secs=rt if total else None,
+            buffered_bytes=buf_b, total_bytes=total,
+            ahead_secs=ahead_s, ahead_bytes=ahead_b,
+            disk_bytes=buf_b, download_bps=dl_bps, hits=hits, misses=misses,
+            eta_secs=eta,
+        )
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        with self.cond:
+            self.cond.notify_all()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=3.0)
+        self._close_fd()
+
+
+class LocalHdrTranscoder:
+    """
+    Case 4B: Local Mac FFmpeg 10-bit HEVC HDR-to-HDR transcoder.
+    Jellyfin Server cannot preserve HDR when transcoding video to a lower bitrate/resolution;
+    this pulls the raw HDR stream from Jellyfin and transcodes locally using Apple VideoToolbox
+    (hevc_videotoolbox Main10) with automatic libx265 10-bit fallback.
+    """
+
+    def __init__(self, src: JellyfinSource, log, cache_dir: Optional[Path] = None,
+                 loopback_url: Optional[str] = None):
+        self.src = src
+        self.log = log
+        self.cache_dir = cache_dir
+        self.loopback_url = loopback_url
+        self.ffmpeg = find_ffmpeg()
+        if not self.ffmpeg:
+            raise RuntimeError(
+                "FFmpeg is required for local HDR bitrate transcoding.\n"
+                "Install it with:  brew install ffmpeg\n"
+                "Or switch Video codec to Direct to stream original HDR from Jellyfin."
+            )
+        self.encoder = detect_hdr_encoder(self.ffmpeg)
+        if not self.encoder:
+            raise RuntimeError(
+                f"FFmpeg ({self.ffmpeg}) has neither hevc_videotoolbox nor 10-bit libx265.\n"
+                "Switch Video codec to Direct to stream original HDR from Jellyfin."
+            )
+        self._lock = threading.Lock()
+        self._stopped = False
+        self.stop_event = threading.Event()
+        self._hls_dir: Optional[Path] = None
+        self._hls_proc: Optional[subprocess.Popen] = None
+        self._hls_errors: list[str] = []
+        self._mkv_procs: set[subprocess.Popen] = set()
+        self._logged_audio_fallback = False
+        self._logged_bitmap_sub_note = False
+        self._run_seq = 0
+        self.upstream_stats = RelayStats()
+        self.bucket = TokenBucket(src.s.download_limit_bps)
+        self.playback_seg = 0
+        self.hits = 0
+        self._info_cache: tuple[float, int, list[float], bool, int] = (0.0, 0, [], False, 0)
+        atexit.register(self.stop)
+
+    @property
+    def is_hlg(self) -> bool:
+        return bool(self.src.video and self.src.video.is_hlg)
+
+    @property
+    def color_trc(self) -> str:
+        return "arib-std-b67" if self.is_hlg else "smpte2084"
+
+    @property
+    def video_range_tag(self) -> str:
+        return "HLG" if self.is_hlg else "PQ"
+
+    def _hls_uses_aac(self) -> tuple[bool, str]:
+        """Return (transcode_to_aac, rfc6381_audio_codec_or_empty)."""
+        if self.src.s.audio_codec != "direct":
+            return True, "mp4a.40.2"
+        at = self.src.selected_audio_track()
+        codec = at.codec if at else ""
+        if codec == "aac" and at and at.channels and at.channels > 6:
+            return True, "mp4a.40.2"
+        if not codec or codec in FMP4_AUDIO_CODECS:
+            return False, FMP4_AUDIO_CODECS.get(codec, "mp4a.40.2")
+        return True, "mp4a.40.2"
+
+    def _hls_has_text_sub(self) -> Optional[Track]:
+        sub = self.src.selected_subtitle_track()
+        if sub and sub.is_text:
+            return sub
+        if sub and not sub.is_text and not self._logged_bitmap_sub_note:
+            self._logged_bitmap_sub_note = True
+            self.log("INFO bitmap subtitles are kept in VLC MKV; skipped in HDR HLS to preserve HDR")
+        return None
+
+    def _input_args(self, use_loopback: bool = False) -> list[str]:
+        args = [self.ffmpeg, "-hide_banner", "-loglevel", "warning", "-fflags", "+genpts",
+                "-probesize", "5M", "-analyzeduration", "2M"]
+        if use_loopback and self.loopback_url:
+            args += ["-i", self.loopback_url]
+            return args
+        if self.src.api_key:
+            args += ["-headers", f'Authorization: MediaBrowser Token="{self.src.api_key}"\r\n']
+        args += ["-i", self.src.raw_static_url()]
+        return args
+
+    def _video_args(self, for_hls: bool) -> list[str]:
+        s = self.src.s
+        v = self.src.video
+        max_w, max_h = RESOLUTIONS[s.resolution]
+        vbit = s.video_bitrate
+        args: list[str] = []
+        v_map = f"0:{v.index}" if (v and v.index is not None) else "0:v:0"
+        args += ["-map", v_map]
+        if v is None or v.needs_scale(max_w, max_h):
+            args += [
+                "-vf",
+                f"scale='min({max_w},iw)':'min({max_h},ih)'"
+                ":force_original_aspect_ratio=decrease:force_divisible_by=2",
+            ]
+        if self.encoder == "hevc_videotoolbox":
+            args += [
+                "-c:v", "hevc_videotoolbox",
+                "-profile:v", "main10",
+                "-pix_fmt", "p010le",
+                "-b:v", str(vbit),
+                "-maxrate", str(int(vbit * 1.25)),
+                "-bufsize", str(vbit * 2),
+                "-g", "48",
+                "-allow_sw", "1",
+            ]
+        else:
+            args += [
+                "-c:v", "libx265",
+                "-preset", "veryfast",
+                "-pix_fmt", "yuv420p10le",
+                "-b:v", str(vbit),
+                "-maxrate", str(int(vbit * 1.25)),
+                "-bufsize", str(vbit * 2),
+                "-g", "48",
+                "-x265-params",
+                f"log-level=error:hdr-opt=1:repeat-headers=1:keyint=48:min-keyint=24:"
+                f"colorprim=bt2020:transfer={self.color_trc}:colormatrix=bt2020nc",
+            ]
+        if for_hls:
+            args += ["-force_key_frames", "expr:gte(t,n_forced*2)", "-tag:v", "hvc1"]
+        args += [
+            "-color_primaries", "bt2020",
+            "-color_trc", self.color_trc,
+            "-colorspace", "bt2020nc",
+        ]
+        return args
+
+    def _audio_args(self, for_hls: bool) -> list[str]:
+        s = self.src.s
+        at = self.src.selected_audio_track()
+        if s.audio_index is not None and not (at and at.is_external):
+            a_map = f"0:{s.audio_index}?"
+        else:
+            a_map = "0:a:0?"
+        args = ["-map", a_map]
+        if s.audio_codec == "direct":
+            if for_hls:
+                need_aac, _ = self._hls_uses_aac()
+                if need_aac:
+                    if not self._logged_audio_fallback:
+                        self._logged_audio_fallback = True
+                        self.log(f"INFO audio ({at.codec if at else 'unknown'}) transcoded to AAC "
+                                 "for fMP4 HDR HLS compatibility")
+                    return args + ["-c:a", "aac", "-b:a", "256000", "-ac", "2"]
+            return args + ["-c:a", "copy"]
+        return args + ["-c:a", "aac", "-b:a", str(s.audio_bitrate), "-ac", "2"]
+
+    def build_hls_command(self, out_dir: Path) -> list[str]:
+        args = self._input_args(use_loopback=True)
+        args += self._video_args(for_hls=True)
+        args += self._audio_args(for_hls=True)
+        args += [
+            "-sn",
+            "-avoid_negative_ts", "make_zero",
+            "-f", "hls",
+            "-hls_time", "2",
+            "-hls_playlist_type", "event",
+            "-hls_segment_type", "fmp4",
+            "-hls_fmp4_init_filename", "init.mp4",
+            "-hls_flags", "independent_segments+temp_file",
+            "-hls_segment_filename", str(out_dir / "seg_%05d.m4s"),
+            str(out_dir / "index.m3u8"),
+        ]
+        return args
+
+    def build_mkv_command(self) -> list[str]:
+        args = self._input_args(use_loopback=False)
+        args += self._video_args(for_hls=False)
+        args += self._audio_args(for_hls=False)
+        sub = self.src.selected_subtitle_track()
+        if sub is not None and not sub.is_external:
+            args += ["-map", f"0:{sub.index}?", "-c:s", "copy"]
+        else:
+            args += ["-sn"]
+        args += ["-f", "matroska", "pipe:1"]
+        return args
+
+    def master_playlist_bytes(self) -> bytes:
+        s = self.src.s
+        need_aac, acodec = self._hls_uses_aac()
+        abit = (s.audio_bitrate if s.audio_codec != "direct"
+                else (256_000 if need_aac else 640_000))
+        bw = int((s.video_bitrate + abit) * 1.15)
+        avg_bw = int(s.video_bitrate + abit)
+        codecs = f"hvc1.2.4.L150.B0,{acodec}" if acodec else "hvc1.2.4.L150.B0"
+        attrs = [
+            f"BANDWIDTH={bw}",
+            f"AVERAGE-BANDWIDTH={avg_bw}",
+            f'CODECS="{codecs}"',
+            f"VIDEO-RANGE={self.video_range_tag}",
+        ]
+        if self.src.video:
+            max_w, max_h = RESOLUTIONS[s.resolution]
+            dims = self.src.video.scaled_dimensions(max_w, max_h)
+            if dims:
+                attrs.append(f"RESOLUTION={dims[0]}x{dims[1]}")
+        lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"]
+        sub = self._hls_has_text_sub()
+        if sub is not None:
+            safe_name = sub.label.replace('"', "'")
+            lines.append(
+                f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="{safe_name}",'
+                f'DEFAULT=YES,AUTOSELECT=YES,URI="local-hls/subs.m3u8"'
+            )
+            attrs.append('SUBTITLES="subs"')
+        lines.append("#EXT-X-STREAM-INF:" + ",".join(attrs))
+        lines.append("local-hls/index.m3u8")
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    def subtitle_playlist_bytes(self) -> bytes:
+        dur = int(round(self.src.info.runtime_seconds)) if (
+            self.src.info and self.src.info.runtime_seconds) else 14400
+        dur = max(1, dur)
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            f"#EXT-X-TARGETDURATION:{dur}",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            f"#EXTINF:{dur:.3f},",
+            "subs.vtt",
+            "#EXT-X-ENDLIST",
+        ]
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    def _drain_stderr(self, proc: subprocess.Popen, label: str, capture_list: Optional[list] = None):
+        if not proc.stderr:
+            return
+        try:
+            for raw in proc.stderr:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                if capture_list is not None:
+                    capture_list.append(line)
+                    if len(capture_list) > 20:
+                        del capture_list[:-20]
+                if "error" in line.lower() or "failed" in line.lower():
+                    self.log(f"WARNING ffmpeg ({label}): {line}")
+        except Exception:
+            pass
+
+    def ensure_hls_started(self) -> Path:
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError("relay stopped")
+            if self._hls_dir and self._hls_proc is not None:
+                if self._hls_proc.poll() is None or (self._hls_dir / "index.m3u8").exists():
+                    return self._hls_dir
+                shutil.rmtree(self._hls_dir, ignore_errors=True)
+                self._hls_dir = None
+                self._hls_proc = None
+            if self.cache_dir is not None:
+                self._run_seq += 1
+                out_dir = self.cache_dir / f"hdr-hls-{self._run_seq}"
+                out_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                out_dir = Path(tempfile.mkdtemp(prefix="jellyfin-relay-hdr-"))
+            self._hls_dir = out_dir
+            self._hls_errors = []
+            self.upstream_stats.reset_clock()
+            cmd = self.build_hls_command(out_dir)
+            self.log(f"Mac HDR HLS transcoder started ({self.encoder}, {self.video_range_tag}, "
+                     f"{fmt_mbps(self.src.s.video_bitrate)})")
+            if self.src.video and self.src.video.bitrate and self.src.video.bitrate > 25_000_000:
+                self.log(
+                    f"INFO high-bitrate HDR source ({fmt_mbps(self.src.video.bitrate)}): "
+                    "Mac pulls original stream over Tailscale; pause briefly to build buffer if needed"
+                )
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            self._hls_proc = proc
+            threading.Thread(
+                target=self._drain_stderr, args=(proc, "hls", self._hls_errors), daemon=True
+            ).start()
+            return out_dir
+
+    def wait_for_hls_ready(self, timeout: float = 60.0) -> Optional[Path]:
+        out_dir = self.ensure_hls_started()
+        index_path = out_dir / "index.m3u8"
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._stopped:
+                return None
+            if index_path.exists():
+                try:
+                    txt = index_path.read_text(encoding="utf-8", errors="replace")
+                    extinf_count = txt.count("#EXTINF")
+                    if extinf_count >= 2 or (extinf_count >= 1 and "#EXT-X-ENDLIST" in txt):
+                        return index_path
+                except OSError:
+                    pass
+            with self._lock:
+                proc = self._hls_proc
+            if proc and proc.poll() is not None:
+                if index_path.exists():
+                    return index_path
+                detail = self._hls_errors[-1] if self._hls_errors else f"exit code {proc.returncode}"
+                self.log(f"WARNING Mac HDR HLS transcoder failed: {detail}")
+                return None
+            time.sleep(0.1)
+        self.log("WARNING Mac HDR HLS transcoder timed out waiting for initial segments")
+        return None
+
+    def media_playlist_bytes(self) -> Optional[bytes]:
+        idx = self.wait_for_hls_ready()
+        if not idx:
+            return None
+        try:
+            txt = idx.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        if "#EXT-X-START:" not in txt:
+            out: list[str] = []
+            inserted = False
+            for line in txt.splitlines():
+                out.append(line)
+                if not inserted and line.startswith("#EXT-X-TARGETDURATION:"):
+                    out.append("#EXT-X-START:TIME-OFFSET=0.0,PRECISE=YES")
+                    inserted = True
+            if not inserted:
+                out.insert(1 if out else 0, "#EXT-X-START:TIME-OFFSET=0.0,PRECISE=YES")
+            txt = "\n".join(out) + "\n"
+        return txt.encode("utf-8")
+
+    def hls_file_path(self, filename: str) -> Optional[Path]:
+        if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+            return None
+        with self._lock:
+            d = self._hls_dir
+            m = re.match(r"^seg_(\d+)\.m4s$", filename)
+            if m:
+                self.playback_seg = int(m.group(1))
+                self.hits += 1
+        if not d:
+            return None
+        path = d / filename
+        return path if path.is_file() else None
+
+    def _encoded_info(self) -> tuple[int, list[float], bool, int]:
+        now = time.monotonic()
+        ts, n_segs, durs, done, disk = self._info_cache
+        if now - ts < 1.0:
+            return n_segs, durs, done, disk
+        with self._lock:
+            d = self._hls_dir
+        if not d or not d.is_dir():
+            return 0, [], False, 0
+        durs_out: list[float] = []
+        done_out = False
+        idx = d / "index.m3u8"
+        try:
+            txt = idx.read_text(encoding="utf-8", errors="replace")
+            for line in txt.splitlines():
+                if line.startswith("#EXTINF:"):
+                    try:
+                        durs_out.append(float(line[8:].split(",", 1)[0].strip()))
+                    except ValueError:
+                        pass
+            done_out = "#EXT-X-ENDLIST" in txt
+        except OSError:
+            pass
+        disk_out = 0
+        try:
+            for p in d.iterdir():
+                if p.is_file():
+                    disk_out += p.stat().st_size
+        except OSError:
+            pass
+        self._info_cache = (now, len(durs_out), durs_out, done_out, disk_out)
+        return len(durs_out), durs_out, done_out, disk_out
+
+    def ahead_secs(self) -> float:
+        _, durs, _, _ = self._encoded_info()
+        with self._lock:
+            pos = self.playback_seg
+        return sum(durs[pos:])
+
+    def should_pause_input(self) -> bool:
+        cap = self.src.s.buffer_ahead_mins * 60
+        if cap > 0 and self.ahead_secs() >= cap:
+            return True
+        with self._lock:
+            d = self._hls_dir
+        if d and not has_free_disk(d):
+            return True
+        return False
+
+    def snapshot(self) -> BufferSnapshot:
+        _, durs, done, disk = self._encoded_info()
+        buffered = sum(durs)
+        total_secs = (self.src.info.runtime_seconds
+                      if (self.src.info and self.src.info.runtime_seconds) else None)
+        with self._lock:
+            proc = self._hls_proc
+            pos = self.playback_seg
+            hits = self.hits
+            d = self._hls_dir
+        ahead = sum(durs[pos:])
+        rc = proc.poll() if proc else None
+        if done:
+            state = "Complete"
+            prog = 1.0
+        elif rc is not None and rc != 0:
+            state = "Error"
+            prog = (buffered / total_secs) if (total_secs and total_secs > 0) else 0.0
+        elif d and not has_free_disk(d):
+            state = "Paused (low disk)"
+            prog = (buffered / total_secs) if (total_secs and total_secs > 0) else 0.0
+        elif self.src.s.buffer_ahead_mins > 0 and ahead >= self.src.s.buffer_ahead_mins * 60:
+            state = "Paused (buffer full)"
+            prog = (buffered / total_secs) if (total_secs and total_secs > 0) else 0.0
+        else:
+            state = "Encoding"
+            prog = (buffered / total_secs) if (total_secs and total_secs > 0) else 0.0
+        dl_bps = self.upstream_stats.bitrate_snapshot(5)[0] if not done else 0
+        return BufferSnapshot(
+            kind="local_hdr", state=state, progress=min(1.0, max(0.0, prog)),
+            buffered_secs=buffered, total_secs=total_secs,
+            buffered_bytes=disk, total_bytes=None,
+            ahead_secs=ahead, ahead_bytes=None, disk_bytes=disk,
+            download_bps=dl_bps, hits=hits, misses=0,
+        )
+
+    def spawn_mkv_process(self) -> subprocess.Popen:
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError("relay stopped")
+            cmd = self.build_mkv_command()
+            self.log(f"Mac HDR MKV transcoder started ({self.encoder}, {self.video_range_tag}, "
+                     f"{fmt_mbps(self.src.s.video_bitrate)})")
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self._mkv_procs.add(proc)
+        threading.Thread(target=self._drain_stderr, args=(proc, "mkv"), daemon=True).start()
+        return proc
+
+    def release_mkv_process(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._mkv_procs.discard(proc)
+        self._terminate_proc(proc)
+
+    @staticmethod
+    def _terminate_proc(proc: Optional[subprocess.Popen]) -> None:
+        if not proc:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            self.stop_event.set()
+            hls_proc = self._hls_proc
+            self._hls_proc = None
+            mkv_procs = list(self._mkv_procs)
+            self._mkv_procs.clear()
+            hls_dir = self._hls_dir
+            self._hls_dir = None
+        self._terminate_proc(hls_proc)
+        for p in mkv_procs:
+            self._terminate_proc(p)
+        if hls_dir:
+            shutil.rmtree(hls_dir, ignore_errors=True)
+
+
+# ==========================================================================
+# HTTP relay & live bitrate tracking
+# ==========================================================================
+PLAYER_HTML = """<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta property="og:title" content="__TITLE_HTML__">
+<meta name="apple-mobile-web-app-title" content="__TITLE_HTML__">
+<title>__TITLE_HTML__</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;display:flex;align-items:center;justify-content:center}
+  video{width:100%;height:100%;max-height:100vh;background:#000}
+  #ap{position:fixed;top:16px;right:16px;display:none;padding:10px 16px;border:0;border-radius:10px;
+      font:600 16px -apple-system,Helvetica,sans-serif;color:#fff;background:rgba(255,255,255,.2);cursor:pointer}
+  #err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:24px;
+       background:rgba(0,0,0,.82);font:-apple-system,Helvetica,sans-serif;color:#fff}
+  #err-box{max-width:520px;padding:22px 26px;border-radius:14px;background:rgba(28,28,32,.95);
+           border:1px solid rgba(255,255,255,.16);line-height:1.5}
+  #err-title{font-size:18px;font-weight:700;margin-bottom:8px}
+  #err-msg{font-size:14px;color:rgba(255,255,255,.85);margin-bottom:14px}
+  #err-msg code{padding:2px 6px;border-radius:6px;background:rgba(255,255,255,.14);font-size:13px}
+  #copy-btn{padding:8px 14px;border:0;border-radius:8px;font:600 14px -apple-system,Helvetica,sans-serif;
+            color:#000;background:#fff;cursor:pointer}
+</style>
+</head>
+<body>
+<video id="v" controls autoplay playsinline x-webkit-airplay="allow"
+       title="__TITLE_HTML__" aria-label="__TITLE_HTML__"></video>
+<button id="ap">AirPlay to TV</button>
+<div id="err">
+  <div id="err-box">
+    <div id="err-title">This browser can't decode this stream directly</div>
+    <div id="err-msg">Open <code id="vlc-url"></code> in <b>VLC</b>, or switch Video / Audio codec from <b>Direct</b> to <b>H.264 / AAC</b> in Jellyfin Relay.</div>
+    <button id="copy-btn" type="button">Copy VLC URL</button>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+<script>
+  const TITLE = __TITLE_JS__;
+  const v = document.getElementById('v');
+  const src = '__SRC__';
+  const vlcUrl = window.location.origin;
+  document.getElementById('vlc-url').textContent = vlcUrl;
+  function showDecodeError() {
+    document.getElementById('err').style.display = 'flex';
+  }
+  v.addEventListener('error', () => { if (v.error) showDecodeError(); });
+  document.getElementById('copy-btn').onclick = () => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(vlcUrl).then(() => {
+        document.getElementById('copy-btn').textContent = 'Copied!';
+      }).catch(() => {});
+    }
+  };
+  function applyMediaMetadata() {
+    document.title = TITLE;
+    if ('mediaSession' in navigator && window.MediaMetadata) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({ title: TITLE });
+      } catch (_) {}
+    }
+  }
+  applyMediaMetadata();
+  v.addEventListener('loadedmetadata', applyMediaMetadata);
+  v.addEventListener('play', applyMediaMetadata);
+  v.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', applyMediaMetadata);
+  if (v.canPlayType('application/vnd.apple.mpegurl')) {
+    v.src = src;                       // Safari / AirPlay / many TV browsers
+  } else if (window.Hls && Hls.isSupported()) {
+    const hls = new Hls();
+    hls.on(Hls.Events.ERROR, (_, data) => { if (data && data.fatal) showDecodeError(); });
+    hls.loadSource(src);
+    hls.attachMedia(v);
+  } else {
+    v.src = src;
+  }
+  if (window.WebKitPlaybackTargetAvailabilityEvent) {
+    const b = document.getElementById('ap');
+    v.addEventListener('webkitplaybacktargetavailabilitychanged', e => {
+      b.style.display = e.availability === 'available' ? 'block' : 'none';
+    });
+    b.onclick = () => v.webkitShowPlaybackTargetPicker();
+  }
+</script>
+</body>
+</html>
+"""
+
+
+def render_player_html(src: JellyfinSource) -> bytes:
+    display_title = src.title or "Jellyfin Stream"
+    title_html = html_lib.escape(display_title, quote=True)
+    title_js = json.dumps(display_title, ensure_ascii=False).replace("</", "<\\/")
+    page = (PLAYER_HTML
+            .replace("__TITLE_HTML__", title_html)
+            .replace("__TITLE_JS__", title_js)
+            .replace("__SRC__", f"{src.prefix}master.m3u8"))
+    return page.encode("utf-8")
+
+
+def is_browser(user_agent: str) -> bool:
+    ua = user_agent.lower()
+    return "mozilla" in ua and "vlc" not in ua
+
+
+def is_m3u_player(user_agent: str) -> bool:
+    ua = user_agent.lower()
+    return any(tok in ua for tok in ("vlc", "libvlc", "mpv", "iina", "kodi"))
+
+
+def safe_media_filename(title: Optional[str], ext: str = ".mkv") -> str:
+    raw = re.sub(r"[\r\n\x00]+", " ", (title or "").strip())
+    cleaned = re.sub(r"[\\/]+", "-", raw).strip(" .") or "Jellyfin Stream"
+    return urllib.parse.quote(cleaned, safe="") + ext
+
+
+def render_vlc_m3u(src: JellyfinSource, stream_url: str) -> bytes:
+    raw_title = re.sub(r"[\r\n\x00]+", " ", (src.title or "Jellyfin Stream")).strip() or "Jellyfin Stream"
+    # Replace ASCII " - " with en-dash " – " so VLC's parseEXTINF doesn't split into Artist/Title
+    vlc_title = raw_title.replace(" - ", " \u2013 ")
+    dur = (int(round(src.info.runtime_seconds))
+           if (src.info and src.info.runtime_seconds and src.info.runtime_seconds > 0)
+           else -1)
+    lines = [
+        "#EXTM3U",
+        f"#PLAYLIST:{vlc_title}",
+        f"#EXTINF:{dur},{vlc_title}",
+        stream_url,
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _segment_content_type(name: str) -> str:
+    low = name.lower()
+    if low.endswith(".ts"):
+        return "video/mp2t"
+    if low.endswith(".mp4"):
+        return "video/mp4"
+    if low.endswith(".m4s"):
+        return "video/iso.segment"
+    if low.endswith(".aac"):
+        return "audio/aac"
+    if low.endswith(".vtt"):
+        return "text/vtt"
+    return "application/octet-stream"
+
+
+def make_handler(src: JellyfinSource, log, stats: RelayStats,
+                 local_hdr: Optional[LocalHdrTranscoder] = None,
+                 hls_buffer: Optional[DiskHlsBuffer] = None,
+                 file_buffer: Optional[DiskFileBuffer] = None,
+                 raw_token: Optional[str] = None):
+    html = render_player_html(src)
+    master_path = f"{src.prefix}master.m3u8"
+    media_mkv_path = f"/media/{safe_media_filename(src.title, '.mkv')}"
+    local_hls_prefix = f"{src.prefix}local-hls/"
+    cached_prefix = f"{src.prefix}cached-hls/"
+    buffered = src.s.buffer_mode == "disk"
+
+    class Relay(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            with contextlib.suppress(OSError):
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+        def log_message(self, fmt, *args):
+            if urllib.parse.urlsplit(self.path).path == "/_internal/raw":
+                return
+            log(f"{self.client_address[0]:<15} {fmt % args}")
+
+        def _send_bytes(self, status, ctype, data, body, extra=None):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if body:
+                self.wfile.write(data)
+                stats.sent(len(data))
+
+        def _status(self, code, location=None):
+            self.send_response(code)
+            if location:
+                self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _serve_internal_raw(self, body: bool):
+            if not (raw_token and local_hdr and self.client_address[0] in ("127.0.0.1", "::1")):
+                return self._status(404)
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            tok = (qs.get("token") or [""])[0]
+            if not hmac.compare_digest(tok, raw_token):
+                return self._status(404)
+            upstream = src.raw_static_url()
+            hdrs = src.headers()
+            req_range = self.headers.get("Range")
+            if req_range:
+                hdrs["Range"] = req_range
+            req = urllib.request.Request(upstream, headers=hdrs, method="GET" if body else "HEAD")
+            resp = None
+            started = False
+            try:
+                resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
+                started = True
+                self.send_response(resp.status)
+                has_cl = False
+                for k, v in resp.headers.items():
+                    if k.lower() in KEEP:
+                        if k.lower() == "content-length":
+                            has_cl = True
+                        self.send_header(k, v)
+                if not has_cl:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                if not body:
+                    return
+                pos = 0
+                end_pos: Optional[int] = None
+                cr = resp.headers.get("Content-Range", "")
+                m = re.match(r"^bytes\s+(\d+)-(\d+)/", cr.strip())
+                if resp.status == 206 and m:
+                    pos = int(m.group(1))
+                    end_pos = int(m.group(2))
+                else:
+                    cl = resp.headers.get("Content-Length")
+                    if cl and cl.isdigit():
+                        end_pos = int(cl) - 1
+
+                while not local_hdr.stop_event.is_set():
+                    while local_hdr.should_pause_input() and not local_hdr.stop_event.is_set():
+                        local_hdr.stop_event.wait(0.25)
+                    if local_hdr.stop_event.is_set():
+                        break
+                    try:
+                        chunk = resp.read(CHUNK)
+                    except Exception:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                        resp = None
+                        reopened = None
+                        for attempt in range(6):
+                            if local_hdr.stop_event.is_set():
+                                return
+                            try:
+                                cand = _open_upstream(upstream, src.headers(),
+                                                      range_start=pos, range_end=end_pos,
+                                                      timeout=UPSTREAM_TIMEOUT)
+                                if cand.status != 206:
+                                    cand.close()
+                                    raise RuntimeError(f"expected HTTP 206, got {cand.status}")
+                                reopened = cand
+                                break
+                            except Exception:
+                                local_hdr.stop_event.wait(min(8, 2 ** min(3, attempt)))
+                        if reopened is None:
+                            return
+                        resp = reopened
+                        continue
+                    if not chunk:
+                        break
+                    if not local_hdr.bucket.consume(len(chunk), local_hdr.stop_event):
+                        break
+                    local_hdr.upstream_stats.sent(len(chunk))
+                    self.wfile.write(chunk)
+                    pos += len(chunk)
+            except urllib.error.HTTPError as e:
+                if not started:
+                    self._status(e.code)
+            except (urllib.error.URLError, TimeoutError):
+                if not started:
+                    self._status(502)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            finally:
+                if started and (local_hdr.stop_event.is_set() or resp is None):
+                    self.close_connection = True
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+        def _serve_local_file(self, path: Path, ctype: str, body: bool, no_cache: bool = False):
+            try:
+                total = path.stat().st_size
+            except OSError:
+                return self._status(404)
+            parsed_r = _parse_range(self.headers.get("Range"), total)
+            if parsed_r is None:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end, status = parsed_r
+            length = max(0, end - start + 1) if total > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            if no_cache:
+                self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            if not body or length == 0:
+                return
+            try:
+                with path.open("rb") as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(CHUNK, remaining))
+                        if not chunk:
+                            self.close_connection = True
+                            break
+                        self.wfile.write(chunk)
+                        stats.sent(len(chunk))
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+        def _serve_file_buffer(self, body: bool):
+            assert file_buffer is not None
+            file_buffer.start()
+            file_buffer.ready_event.wait(15.0)
+            if not file_buffer.supported:
+                return self._proxy(src.progressive_url(), body)
+            total = file_buffer.total_size
+            parsed_r = _parse_range(self.headers.get("Range"), total)
+            if parsed_r is None:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end, status = parsed_r
+            length = max(0, end - start + 1) if total > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", file_buffer.content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.end_headers()
+            if not body or length == 0:
+                return
+            try:
+                file_buffer.read_into(self.wfile, start, end, stats)
+            except (_Stopped, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            except OSError as e:
+                self.close_connection = True
+                log(f"{self.client_address[0]:<15} WARNING disk file buffer error: {e}")
+
+        def _serve_local_mkv(self, body: bool):
+            assert local_hdr is not None
+            self.close_connection = True
+            if not body:
+                self.send_response(200)
+                self.send_header("Content-Type", "video/x-matroska")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            proc = None
+            try:
+                proc = local_hdr.spawn_mkv_process()
+                assert proc.stdout is not None
+                first = proc.stdout.read(CHUNK)
+                if not first:
+                    self._status(502)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "video/x-matroska")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(first)
+                stats.sent(len(first))
+                while chunk := proc.stdout.read(CHUNK):
+                    self.wfile.write(chunk)
+                    stats.sent(len(chunk))
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+            except Exception as e:
+                log(f"{self.client_address[0]:<15} WARNING local HDR MKV error: {e}")
+            finally:
+                if proc is not None:
+                    local_hdr.release_mkv_process(proc)
+
+        def _serve_local_hls(self, name: str, body: bool):
+            assert local_hdr is not None
+            if name == "index.m3u8":
+                data = local_hdr.media_playlist_bytes()
+                if not data:
+                    return self._status(502)
+                return self._send_bytes(200, "application/vnd.apple.mpegurl",
+                                        data, body, {"Cache-Control": "no-cache"})
+            if name == "subs.m3u8":
+                return self._send_bytes(200, "application/vnd.apple.mpegurl",
+                                        local_hdr.subtitle_playlist_bytes(), body,
+                                        {"Cache-Control": "no-cache"})
+            if name == "subs.vtt":
+                sub = src.selected_subtitle_track()
+                if not sub:
+                    return self._status(404)
+                return self._proxy(src.external_subtitle_url(sub.index, "vtt"), body)
+            path = local_hdr.hls_file_path(name)
+            if not path:
+                return self._status(404)
+            return self._serve_local_file(path, _segment_content_type(name), body)
+
+        def _serve_cached_hls(self, name: str, body: bool):
+            assert hls_buffer is not None
+            hls_buffer.start()
+            if name == "index.m3u8":
+                if not hls_buffer.wait_ready(30.0) or not hls_buffer.index_bytes:
+                    return self._status(502)
+                return self._send_bytes(200, "application/vnd.apple.mpegurl",
+                                        hls_buffer.index_bytes, body,
+                                        {"Cache-Control": "no-cache"})
+            try:
+                path = hls_buffer.get_segment(name)
+            except KeyError:
+                return self._status(404)
+            if not path:
+                return self._status(502)
+            return self._serve_local_file(path, _segment_content_type(name), body)
+
+        def _proxy(self, upstream, body, playlist=False):
+            hdrs = src.headers()
+            if "Range" in self.headers:
+                hdrs["Range"] = self.headers["Range"]
+            req = urllib.request.Request(upstream, headers=hdrs,
+                                         method="GET" if body else "HEAD")
+            started = False
+            try:
+                with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
+                    if playlist:
+                        data = strip_api_key(
+                            r.read().decode("utf-8", errors="replace")).encode("utf-8")
+                        started = True
+                        self._send_bytes(r.status, "application/vnd.apple.mpegurl",
+                                         data, body, {"Cache-Control": "no-cache"})
+                        return
+                    started = True
+                    self.send_response(r.status)
+                    has_cl = False
+                    for k, v in r.headers.items():
+                        if k.lower() in KEEP:
+                            if k.lower() == "content-length":
+                                has_cl = True
+                            self.send_header(k, v)
+                    if not has_cl:
+                        self.send_header("Connection", "close")
+                        self.close_connection = True
+                    self.end_headers()
+                    if body:
+                        while chunk := r.read(CHUNK):
+                            self.wfile.write(chunk)
+                            stats.sent(len(chunk))
+            except urllib.error.HTTPError as e:
+                if not started:
+                    self._status(e.code)
+                else:
+                    self.close_connection = True
+            except urllib.error.URLError as e:
+                log(f"{self.client_address[0]:<15} WARNING Jellyfin unreachable: {e.reason}")
+                if not started:
+                    self._status(502)
+                else:
+                    self.close_connection = True
+            except TimeoutError:
+                log(f"{self.client_address[0]:<15} WARNING Jellyfin timed out")
+                if not started:
+                    self._status(504)
+                else:
+                    self.close_connection = True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+        def _serve_progressive_mkv(self, body: bool):
+            if file_buffer is not None:
+                return self._serve_file_buffer(body)
+            if local_hdr is not None:
+                return self._serve_local_mkv(body)
+            return self._proxy(src.progressive_url(), body)
+
+        def _serve_vlc_playlist(self, body: bool):
+            if file_buffer is not None:
+                target_path = media_mkv_path
+            elif hls_buffer is not None or (local_hdr is not None and buffered):
+                target_path = master_path
+            else:
+                target_path = media_mkv_path
+            raw_host = re.sub(r"[\r\n\s/]+", "", (self.headers.get("Host") or ""))
+            stream_url = f"http://{raw_host}{target_path}" if raw_host else target_path
+            return self._send_bytes(200, "audio/x-mpegurl; charset=utf-8",
+                                    render_vlc_m3u(src, stream_url), body,
+                                    {"Cache-Control": "no-cache"})
+
+        def _route(self, body):
+            path = urllib.parse.urlsplit(self.path).path
+            if path in ("/", "/index.html"):
+                ua = self.headers.get("User-Agent", "")
+                if is_browser(ua):
+                    if hls_buffer is not None and body:
+                        hls_buffer.start()
+                    return self._send_bytes(200, "text/html; charset=utf-8", html, body)
+                if is_m3u_player(ua):
+                    return self._serve_vlc_playlist(body)
+                if file_buffer is not None:
+                    return self._serve_file_buffer(body)
+                if hls_buffer is not None or (local_hdr is not None and buffered):
+                    return self._status(302, master_path)
+                if local_hdr is not None:
+                    return self._serve_local_mkv(body)
+                return self._proxy(src.progressive_url(), body)   # other players
+            if path in ("/player", "/player.html"):
+                if hls_buffer is not None and body:
+                    hls_buffer.start()
+                return self._send_bytes(200, "text/html; charset=utf-8", html, body)
+            if path in ("/vlc", "/playlist.m3u", "/playlist.m3u8"):
+                return self._serve_vlc_playlist(body)
+            if path in ("/stream.mkv", "/stream") or (
+                path.startswith("/media/") and path.lower().endswith(".mkv")
+            ):
+                return self._serve_progressive_mkv(body)
+            if path in ("/stream.m3u8", "/master.m3u8", "/hls"):
+                return self._status(302, master_path)
+            if path == "/favicon.ico":
+                return self._status(204)
+            if path == master_path:
+                if local_hdr is not None:
+                    try:
+                        local_hdr.ensure_hls_started()
+                    except Exception as e:
+                        log(f"{self.client_address[0]:<15} WARNING local HDR HLS error: {e}")
+                        return self._status(502)
+                    return self._send_bytes(200, "application/vnd.apple.mpegurl",
+                                            local_hdr.master_playlist_bytes(), body,
+                                            {"Cache-Control": "no-cache"})
+                if hls_buffer is not None:
+                    hls_buffer.start()
+                    if hls_buffer.wait_ready(30.0) and hls_buffer.master_bytes:
+                        return self._send_bytes(200, "application/vnd.apple.mpegurl",
+                                                hls_buffer.master_bytes, body,
+                                                {"Cache-Control": "no-cache"})
+                    if hls_buffer.unusable:
+                        return self._proxy(src.hls_master_url(), body, playlist=True)
+                    return self._status(502)
+                return self._proxy(src.hls_master_url(), body, playlist=True)
+            if hls_buffer is not None and path.startswith(cached_prefix):
+                return self._serve_cached_hls(path[len(cached_prefix):], body)
+            if local_hdr is not None and path.startswith(local_hls_prefix):
+                return self._serve_local_hls(path[len(local_hls_prefix):], body)
+            if path.startswith(src.prefix):
+                return self._proxy(src.upstream_for(self.path), body,
+                                   playlist=path.lower().endswith(".m3u8"))
+            return self._status(404)
+
+        def do_HEAD(self):
+            if urllib.parse.urlsplit(self.path).path == "/_internal/raw":
+                self._serve_internal_raw(False)
+                return
+            stats.begin(self.client_address[0])
+            try:
+                self._route(False)
+            finally:
+                stats.end()
+
+        def do_GET(self):
+            if urllib.parse.urlsplit(self.path).path == "/_internal/raw":
+                self._serve_internal_raw(True)
+                return
+            stats.begin(self.client_address[0])
+            try:
+                self._route(True)
+            finally:
+                stats.end()
+
+    return Relay
+
+
+class _RelayHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, handler, log):
+        self._log = log
+        super().__init__(address, handler)
+
+    def handle_error(self, request, client_address):   # never print tracebacks over the TUI
+        self._log(f"{client_address[0]:<15} error: {sys.exc_info()[1]!r}")
+
+
+def _is_lan_ipv4(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return (addr.version == 4 and addr.is_private and not addr.is_loopback
+            and addr not in ipaddress.ip_network("100.64.0.0/10"))  # skip Tailscale IPs
+
+
+def get_lan_ip():
+    for iface in ("en0", "en1", "en2"):
+        try:
+            out = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True,
+                                 text=True, timeout=2).stdout.strip()
+        except Exception:
+            out = ""
+        if _is_lan_ipv4(out):
+            return out
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.168.255.255", 1))
+            ip = s.getsockname()[0]
+        if _is_lan_ipv4(ip):
+            return ip
+    except OSError:
+        pass
+    return None
+
+
+def open_in_safari(url: str) -> None:
+    try:
+        subprocess.Popen(["open", "-a", "Safari", url],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def copy_to_clipboard(text: str) -> bool:
+    try:
+        r = subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def find_vlc_app() -> Optional[Path]:
+    for cand in (Path("/Applications/VLC.app"), Path.home() / "Applications" / "VLC.app"):
+        if cand.exists():
+            return cand
+    return None
+
+
+def open_in_vlc(url: str) -> bool:
+    app = find_vlc_app()
+    if not app:
+        return False
+    try:
+        subprocess.Popen(["open", "-a", str(app), url],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
+def find_free_port(start_port: int) -> Optional[int]:
+    for port in range(start_port + 1, min(65536, start_port + 51)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("0.0.0.0", port))
+            return port
+        except OSError:
+            continue
+    return None
+
+
+def start_caffeinate() -> Optional[subprocess.Popen]:
+    if not os.path.isfile("/usr/bin/caffeinate"):
+        return None
+    try:
+        return subprocess.Popen(
+            ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+
+
+class RelayServer:
+    """Owns the HTTP server thread. Raises OSError (port busy) or RuntimeError."""
+
+    def __init__(self, mode: str, src: JellyfinSource, log):
+        self.mode, self.src, self.log = mode, src, log
+        self.lan_ip = get_lan_ip()
+        if mode == "airplay" and not self.lan_ip:
+            raise RuntimeError("Couldn't detect this Mac's Wi-Fi IP. AirPlay needs it (the TV "
+                               "can't reach 'localhost'). Check Wi-Fi or use URL mode.")
+        self.session_dir: Optional[Path] = None
+        self.hls_buffer: Optional[DiskHlsBuffer] = None
+        self.file_buffer: Optional[DiskFileBuffer] = None
+        self.local_hdr: Optional[LocalHdrTranscoder] = None
+        self._caffeinate: Optional[subprocess.Popen] = None
+        self.raw_token: Optional[str] = None
+        self._eager_hls = False
+        self.stats = RelayStats()
+        try:
+            if src.s.buffer_mode == "disk":
+                cleanup_stale_session_caches()
+                self.session_dir = make_session_cache_dir()
+                atexit.register(self._remove_session_dir)
+                if src.uses_local_hdr:
+                    self.raw_token = secrets.token_urlsafe(24)
+                    loop_url = f"http://127.0.0.1:{src.s.port}/_internal/raw?token={self.raw_token}"
+                    self.local_hdr = LocalHdrTranscoder(src, log, cache_dir=self.session_dir,
+                                                        loopback_url=loop_url)
+                else:
+                    self.hls_buffer = DiskHlsBuffer(src, self.session_dir / "hls", log)
+                    if src.is_static_direct():
+                        self.file_buffer = DiskFileBuffer(src, self.session_dir / "file", log)
+                    self._eager_hls = not (src.is_static_direct() and mode == "url")
+            else:
+                self.local_hdr = LocalHdrTranscoder(src, log) if src.uses_local_hdr else None
+            self.httpd = _RelayHTTPServer(
+                ("0.0.0.0", src.s.port),
+                make_handler(src, log, self.stats, self.local_hdr,
+                             self.hls_buffer, self.file_buffer, self.raw_token),
+                log,
+            )
+        except Exception:
+            if self.local_hdr:
+                self.local_hdr.stop()
+            self._remove_session_dir()
+            raise
+        self.thread = threading.Thread(target=self.httpd.serve_forever, name="relay",
+                                       daemon=True)
+        self.started_at = time.monotonic()
+
+    def _remove_session_dir(self) -> None:
+        d = self.session_dir
+        self.session_dir = None
+        if d is not None:
+            shutil.rmtree(d, ignore_errors=True)
+
+    @property
+    def video_summary(self) -> str:
+        enc = self.local_hdr.encoder if self.local_hdr else None
+        return effective_video_description(self.src.s, self.src.video, encoder=enc)
+
+    @property
+    def base(self) -> str:
+        return f"http://{self.lan_ip or 'YOUR-MAC-IP'}:{self.src.s.port}"
+
+    @property
+    def local_base(self) -> str:
+        return f"http://{self.lan_ip or '127.0.0.1'}:{self.src.s.port}"
+
+    @property
+    def player_url(self) -> str:
+        return f"{self.base}/player"
+
+    @property
+    def local_player_url(self) -> str:
+        return f"{self.local_base}/player"
+
+    def endpoints(self):
+        b = self.base
+        buffered_hls_vlc = (self.src.s.buffer_mode == "disk"
+                            and (self.hls_buffer is not None or self.local_hdr is not None)
+                            and not self.src.is_static_direct())
+        if self.mode == "airplay":
+            vlc_val = (f"{b}   (buffered HLS - seekable)" if buffered_hls_vlc
+                       else f"{b}   (or {b}/stream.mkv)")
+            return [("Safari / AirPlay", f"{b}/player"), ("TV web browser", b),
+                    ("VLC / player app", vlc_val)]
+        vlc_val = (f"{b}   (buffered HLS - seekable)" if buffered_hls_vlc
+                   else f"{b}   (or {b}/stream.mkv)")
+        return [("TV web browser", b), ("VLC / player app", vlc_val),
+                ("HLS (seekable)", f"{b}/stream.m3u8")]
+
+    def buffer_snapshot(self) -> Optional[BufferSnapshot]:
+        if self.src.s.buffer_mode != "disk":
+            return None
+        if self.local_hdr is not None:
+            return self.local_hdr.snapshot()
+        if self.file_buffer is not None and self.file_buffer.started:
+            return self.file_buffer.snapshot()
+        if self.hls_buffer is not None and self.hls_buffer.started:
+            return self.hls_buffer.snapshot()
+        return BufferSnapshot(
+            kind="idle", state="Waiting for first client", progress=0.0,
+            buffered_secs=None, total_secs=None, buffered_bytes=0, total_bytes=None,
+            ahead_secs=None, ahead_bytes=None, disk_bytes=0, download_bps=0,
+            hits=0, misses=0,
+        )
+
+    def start(self) -> None:
+        self.started_at = time.monotonic()
+        self.stats.reset_clock()
+        self._caffeinate = start_caffeinate()
+        self.thread.start()
+        if self.hls_buffer is not None and self._eager_hls:
+            self.hls_buffer.start()
+        if self.src.s.buffer_mode == "disk" and self.local_hdr is not None:
+            try:
+                self.local_hdr.ensure_hls_started()
+            except Exception as e:
+                self.log(f"WARNING couldn't start Mac HDR transcoder: {e}")
+        if self.mode == "airplay":
+            open_in_safari(self.player_url)
+
+    def stop(self) -> None:
+        if self._caffeinate is not None:
+            proc = self._caffeinate
+            self._caffeinate = None
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=2)
+        if self.thread.is_alive():
+            self.httpd.shutdown()
+        self.httpd.server_close()
+        if self.hls_buffer is not None:
+            self.hls_buffer.stop()
+        if self.file_buffer is not None:
+            self.file_buffer.stop()
+        if self.local_hdr is not None:
+            self.local_hdr.stop()
+        self.src.stop_transcodes()
+        if self.session_dir is not None:
+            self._remove_session_dir()
+            self.log("Session cache deleted")
+
+
+# ==========================================================================
+# Install / uninstall
+# ==========================================================================
+def is_installed() -> bool:
+    return APP_FILE.exists() or LAUNCHER.exists() or LAUNCHER.is_symlink()
+
+
+def install() -> None:
+    source = Path(__file__).resolve()
+    updating = APP_FILE.exists()
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    if source != APP_FILE.resolve():
+        shutil.copy2(source, APP_FILE)
+    APP_FILE.chmod(0o755)
+    presets_note = "kept"
+    if not PRESETS_FILE.exists():
+        initial = dict(DEFAULT_PRESETS)
+        if LEGACY_CONFIG_FILE.exists():
+            cfg, _ = read_json(LEGACY_CONFIG_FILE, {})
+            if isinstance(cfg, dict) and isinstance(cfg.get("api_key"), str):
+                initial["api_key"] = cfg["api_key"].strip()
+        write_json(PRESETS_FILE, initial)
+        presets_note = "created"
+    elif LEGACY_CONFIG_FILE.exists():
+        store = PresetStore(PRESETS_FILE)
+        store.save()
+    README_FILE.write_text(README_TEXT, encoding="utf-8")
+
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    if LAUNCHER.exists() or LAUNCHER.is_symlink():
+        if LAUNCHER_MARKER not in _read_text(LAUNCHER):
+            sys.exit(f"Error: {LAUNCHER} exists and wasn't created by {APP_NAME}; not overwriting.")
+        LAUNCHER.unlink()
+    LAUNCHER.write_text(f'#!/bin/sh\n{LAUNCHER_MARKER}\nexec "{sys.executable}" "{APP_FILE}" "$@"\n',
+                        encoding="utf-8")
+    LAUNCHER.chmod(0o755)
+
+    print(f"{'Updated' if updating else 'Installed'} {APP_NAME} {VERSION}")
+    print(f"  Program : {APP_FILE}")
+    print(f"  Presets : {PRESETS_FILE}  ({presets_note}; stores server URL, API key & presets)")
+    print(f"  Command : {LAUNCHER}")
+    if str(BIN_DIR) not in os.environ.get("PATH", "").split(os.pathsep):
+        print(f'\n{BIN_DIR} is not on your PATH. Add this line to ~/.zshrc:\n'
+              f'  export PATH="$HOME/.local/bin:$PATH"')
+    print(f"\nRun it with:  {APP_NAME}      (uninstall: {APP_NAME} --uninstall)")
+
+
+def uninstall(keep_presets: bool) -> list:
+    messages = []
+    if LAUNCHER.exists() or LAUNCHER.is_symlink():
+        if LAUNCHER_MARKER in _read_text(LAUNCHER):
+            LAUNCHER.unlink()
+            messages.append(f"Removed {LAUNCHER}")
+        else:
+            messages.append(f"Left {LAUNCHER} alone (not created by {APP_NAME})")
+    if APP_DIR.exists():
+        if keep_presets:
+            for p in APP_DIR.iterdir():
+                if p.name == PRESETS_FILE.name:
+                    continue
+                if p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink()
+            messages.append(f"Removed the program; kept {PRESETS_FILE.name} in {APP_DIR}")
+        else:
+            shutil.rmtree(APP_DIR)
+            messages.append(f"Removed {APP_DIR}")
+    return messages
+
+
+def cli_uninstall(yes: bool, keep_presets: bool) -> None:
+    if not APP_DIR.exists() and not (LAUNCHER.exists() or LAUNCHER.is_symlink()):
+        print(f"{APP_NAME} is not installed.")
+        return
+    if not yes:
+        try:
+            answer = input(f"Uninstall {APP_NAME}? This removes {LAUNCHER} and {APP_DIR}. [y/N] ")
+            if answer.strip().lower() not in ("y", "yes"):
+                print("Cancelled.")
+                return
+            if not keep_presets:
+                answer = input("Keep your saved presets, server URL and API key? [Y/n] ")
+                keep_presets = answer.strip().lower() not in ("n", "no")
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            return
+    for message in uninstall(keep_presets):
+        print(message)
+    print(f"{APP_NAME} has been uninstalled.")
+
+
+# ==========================================================================
+# TUI (curses)
+# ==========================================================================
+MIN_W, MIN_H = 64, 22
+LABEL_W = 18
+CHOICE_KEYS = {"mode", "codec", "resolution", "vbitrate", "drange", "acodec", "abitrate",
+               "buffer", "bahead", "dlcap", "audio", "subs"}
+STATIC_KEYS = {"header", "title"}
+
+
+def put(win, y, x, text, attr=0):
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x < 0 or x >= w:
+        return
+    try:
+        win.addstr(y, x, text[: w - x], attr)
+    except curses.error:
+        pass
+
+
+def ell(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def cycle_value(options, current, step):
+    if current in options:
+        return options[(options.index(current) + step) % len(options)]
+    if isinstance(current, (int, float)) and all(isinstance(o, (int, float)) for o in options):
+        if step > 0:
+            return next((o for o in options if o > current), options[0])
+        return next((o for o in reversed(options) if o < current), options[-1])
+    return options[0]
+
+
+def make_sparkline(history: list[int], width: int) -> str:
+    pts = history[-width:] if width > 0 else []
+    if not pts:
+        return ""
+    top = max(max(pts), 1_000_000)
+    out = []
+    for bps in pts:
+        if bps <= 0:
+            out.append(SPARK_CHARS[0])
+        else:
+            idx = 1 + min(len(SPARK_CHARS) - 2, int((bps / top) * (len(SPARK_CHARS) - 1)))
+            out.append(SPARK_CHARS[idx])
+    return "".join(out)
+
+
+class TUI:
+    def __init__(self, scr, settings: StreamSettings, mode: str, store: PresetStore,
+                 cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None):
+        self.scr = scr
+        self.settings = settings
+        self.mode = mode
+        self.store = store
+        self.cli_api_key = (cli_api_key or "").strip()
+        self.cli_server_url = (cli_server_url or "").strip()
+        self.url = ""
+        self.url_api_key = ""
+        self.stream_origin = ""           # "" | "url" | "search"
+        self.search_summary = ""
+        self.last_search_query = ""
+        self.episode_context: Optional[dict] = None
+        self.parsed = None
+        self.info: Optional[ItemInfo] = None
+        self.sel = 1                      # the "Mode" row
+        self.top = 0
+        if self.effective_api_key():
+            self.status, self.status_kind = (
+                "Select Stream (press u) to paste a URL or search Jellyfin (press /).", "info"
+            )
+        else:
+            self.status, self.status_kind = (
+                "Set your Jellyfin API key (press k), then choose Stream (press u or /).", "warn"
+            )
+        if store.warnings:
+            self.flash("presets.json: " + "; ".join(store.warnings), "warn")
+        self._setup()
+
+    # ---------------------------------------------------------------- setup
+    def _setup(self):
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        self.scr.keypad(True)
+        self._attrs = {"title": curses.A_BOLD, "sel": curses.A_REVERSE, "dim": curses.A_DIM,
+                       "ok": curses.A_BOLD, "warn": curses.A_BOLD, "err": curses.A_BOLD,
+                       "info": curses.A_NORMAL, "accent": curses.A_BOLD,
+                       "bar": curses.A_REVERSE, "field": curses.A_UNDERLINE}
+        if curses.has_colors():
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                bg = -1
+            except curses.error:
+                bg = curses.COLOR_BLACK
+            spec = {"title": (curses.COLOR_CYAN, bg, curses.A_BOLD),
+                    "sel": (curses.COLOR_BLACK, curses.COLOR_CYAN, 0),
+                    "ok": (curses.COLOR_GREEN, bg, curses.A_BOLD),
+                    "warn": (curses.COLOR_YELLOW, bg, curses.A_BOLD),
+                    "err": (curses.COLOR_RED, bg, curses.A_BOLD),
+                    "accent": (curses.COLOR_MAGENTA, bg, curses.A_BOLD),
+                    "bar": (curses.COLOR_BLACK, curses.COLOR_CYAN, curses.A_BOLD),
+                    "field": (curses.COLOR_WHITE, curses.COLOR_BLUE, 0)}
+            for i, (name, (fg, bgc, extra)) in enumerate(spec.items(), 1):
+                try:
+                    curses.init_pair(i, fg, bgc)
+                    self._attrs[name] = curses.color_pair(i) | extra
+                except curses.error:
+                    pass
+
+    def a(self, name) -> int:
+        return self._attrs.get(name, 0) if name else 0
+
+    def flash(self, message: str, kind: str = "info") -> None:
+        self.status, self.status_kind = message, kind
+
+    def effective_api_key(self) -> str:
+        return self.cli_api_key or self.store.api_key or self.url_api_key
+
+    def effective_server_url(self) -> str:
+        if self.cli_server_url:
+            return self.cli_server_url
+        if self.store.server_url:
+            return self.store.server_url
+        if self.parsed:
+            return self.parsed[0]
+        return ""
+
+    # ---------------------------------------------------------------- labels
+    def stream_label(self) -> str:
+        if self.stream_origin == "search" and self.parsed:
+            shown = (self.info.name if self.info else self.search_summary) or self.parsed[1]
+            return f"Search: {shown}  ({self.parsed[0]})"
+        if self.url:
+            return self.url
+        return "‹ press Enter (or u) to paste a URL or search Jellyfin ›"
+
+    def server_label(self) -> str:
+        if self.cli_server_url:
+            return f"{self.cli_server_url}  ·  from --server"
+        if self.store.server_url:
+            return f"{self.store.server_url}  ·  {self.store.path.name}"
+        if self.parsed:
+            return f"{self.parsed[0]}  ·  from Stream URL"
+        return "not set — prompted on first search (or press Enter)"
+
+    def api_key_label(self) -> str:
+        if self.cli_api_key:
+            return f"{mask_api_key(self.cli_api_key)}  ·  from --api-key"
+        if self.store.api_key:
+            return f"{mask_api_key(self.store.api_key)}  ·  {self.store.path}"
+        if self.url_api_key:
+            return f"{mask_api_key(self.url_api_key)}  ·  from URL (press Enter to save)"
+        return "not set — press Enter or k to configure"
+
+    def title_label(self) -> str:
+        if not self.info:
+            return "—"
+        if self.info.video:
+            return f"{self.info.name}  [{self.info.video.describe()}]"
+        return self.info.name
+
+    def dynamic_range_label(self) -> str:
+        s = self.settings
+        v = self.info.video if self.info else None
+        if not ALLOW_LOCAL_HDR_TRANSCODE and s.video_codec != "direct":
+            if not v:
+                return "SDR  (HDR requires Video codec: Direct)"
+            if v.is_hdr:
+                return f"SDR  ({v.range_label} → SDR via Jellyfin tonemap · HDR requires Direct)"
+            return "SDR  (source is SDR · HDR requires Direct)"
+        if not v:
+            return DYNAMIC_RANGES[s.dynamic_range]
+        plan = resolve_dynamic_range_plan(s, v)
+        if plan == "hdr_local_transcode":
+            return f"HDR  (source is {v.range_label} · Mac 10-bit HEVC HDR)"
+        if plan == "hdr_direct":
+            if v.is_dovi_only and s.video_codec != "direct":
+                return f"HDR  (source is {v.range_label} · Direct HDR copy)"
+            return f"HDR  (source is {v.range_label} · Direct HDR)"
+        if plan == "hdr_to_sdr_tonemap":
+            if s.video_codec == "direct":
+                return f"SDR  ({v.range_label} → SDR via Jellyfin tonemap · press d for Direct HDR)"
+            return f"SDR  ({v.range_label} → SDR via Jellyfin tonemap)"
+        if s.dynamic_range == "hdr":
+            return "HDR  (source is SDR · streams in SDR)"
+        return "SDR  (source is SDR · stream as is)"
+
+    def audio_label(self) -> str:
+        idx = self.settings.audio_index
+        if not self.info:
+            return f"Track #{idx}" if idx is not None else "Server default"
+        track = next((t for t in self.info.audio if t.index == idx), None)
+        if not track:
+            return "Server default"
+        return f"#{track.index} {track.label}" + (" ★" if track.index == self.info.default_audio else "")
+
+    def sub_label(self) -> str:
+        idx = self.settings.subtitle_index
+        if idx is None:
+            return "Off" + (" (none in this file)" if self.info and not self.info.subtitles else "")
+        track = next((t for t in self.info.subtitles if t.index == idx), None) if self.info else None
+        return f"#{track.index} {track.label}" if track else f"Track #{idx}"
+
+    def _is_locked_by_direct(self, key: str) -> bool:
+        if key in ("resolution", "vbitrate") and self.settings.video_codec == "direct":
+            return True
+        if key == "drange" and not ALLOW_LOCAL_HDR_TRANSCODE and self.settings.video_codec != "direct":
+            return True
+        if key == "abitrate" and self.settings.audio_codec == "direct":
+            return True
+        if key in ("bahead", "dlcap") and self.settings.buffer_mode != "disk":
+            return True
+        return False
+
+    def rows(self):
+        s = self.settings
+        w, h = RESOLUTIONS[s.resolution]
+        v_direct = s.video_codec == "direct"
+        a_direct = s.audio_codec == "direct"
+        b_live = s.buffer_mode != "disk"
+        res_val = "Original (Video is Direct)" if v_direct else f"up to {s.resolution}  ({w}x{h})"
+        vbit_val = "Original (Video is Direct)" if v_direct else fmt_mbps(s.video_bitrate)
+        abit_val = "Original (Audio is Direct)" if a_direct else fmt_kbps(s.audio_bitrate)
+        bahead_val = "— (Live proxy)" if b_live else fmt_buffer_ahead(s.buffer_ahead_mins)
+        dlcap_val = "— (Live proxy)" if b_live else fmt_download_limit(s.download_limit_bps)
+        return [
+            ("header", "Source", ""),
+            ("mode", "Mode", MODES[self.mode]),
+            ("stream", "Stream", self.stream_label()),
+            ("title", "Title", self.title_label()),
+            ("header", "Stream settings", ""),
+            ("codec", "Video codec", CODECS[s.video_codec]),
+            ("resolution", "Resolution", res_val),
+            ("vbitrate", "Video bitrate", vbit_val),
+            ("drange", "Dynamic range", self.dynamic_range_label()),
+            ("acodec", "Audio codec", AUDIO_CODECS[s.audio_codec]),
+            ("abitrate", "Audio bitrate", abit_val),
+            ("port", "Port", str(s.port)),
+            ("buffer", "Buffer", BUFFER_MODES[s.buffer_mode]),
+            ("bahead", "Buffer ahead", bahead_val),
+            ("dlcap", "Download cap", dlcap_val),
+            ("header", "Tracks", ""),
+            ("audio", "Audio track", self.audio_label()),
+            ("subs", "Subtitles", self.sub_label()),
+            ("header", "", ""),
+            ("start", "▶  Start streaming", ""),
+            ("header", "Settings", ""),
+            ("presets", "Presets…", f"{len(self.store.presets)} saved  ·  {self.store.path}"),
+            ("server", "Jellyfin server…", self.server_label()),
+            ("apikey", "Jellyfin API key…", self.api_key_label()),
+            ("uninstall", "Uninstall…",
+             str(APP_DIR) if is_installed() else "not installed - run with --install"),
+            ("header", "", ""),
+            ("quit", "Quit", ""),
+        ]
+
+    def _row_index(self, key: str) -> int:
+        return next(i for i, r in enumerate(self.rows()) if r[0] == key)
+
+    # ---------------------------------------------------------------- drawing
+    def _header(self, right: str = ""):
+        h, w = self.scr.getmaxyx()
+        put(self.scr, 0, 0, " " * w, self.a("bar"))
+        put(self.scr, 0, 1, f"Jellyfin Relay  v{VERSION}", self.a("bar"))
+        if right:
+            put(self.scr, 0, max(1, w - len(right) - 2), right, self.a("bar"))
+        try:
+            self.scr.hline(1, 0, curses.ACS_HLINE, w)
+        except curses.error:
+            pass
+
+    def draw_home(self):
+        scr = self.scr
+        scr.erase()
+        h, w = self.scr.getmaxyx()
+        if h < MIN_H or w < MIN_W:
+            put(scr, 0, 0, ell(f"Enlarge the terminal to at least {MIN_W}x{MIN_H} "
+                               f"(now {w}x{h}). q quits.", w))
+            scr.noutrefresh()
+            return
+        self._header()
+        rows = self.rows()
+        body_top, body_h = 2, h - 5
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + body_h:
+            self.top = self.sel - body_h + 1
+        for i in range(body_h):
+            idx = self.top + i
+            if idx >= len(rows):
+                break
+            key, label, value = rows[idx]
+            y = body_top + i
+            if key == "header":
+                if label:
+                    put(scr, y, 1, label.upper(), self.a("title"))
+                    try:
+                        scr.hline(y, len(label) + 2, curses.ACS_HLINE, max(0, w - len(label) - 3))
+                    except curses.error:
+                        pass
+                continue
+            selected = idx == self.sel
+            locked = self._is_locked_by_direct(key)
+            if selected:
+                lab_attr = val_attr = self.a("sel") | curses.A_BOLD
+                put(scr, y, 0, " " * w, self.a("sel"))
+            else:
+                lab_attr = (self.a("accent") if key == "start"
+                            else self.a("dim") if (key == "title" or locked) else curses.A_NORMAL)
+                dim_val = ((key == "stream" and not self.parsed)
+                           or key in ("presets", "server", "apikey", "uninstall")
+                           or locked)
+                val_attr = (self.a("warn") if (key == "apikey" and not self.effective_api_key())
+                            else self.a("dim") if dim_val else curses.A_NORMAL)
+            put(scr, y, 2, ("› " if selected else "  ") + label, lab_attr)
+            if value:
+                cyclable = key in CHOICE_KEYS and not locked
+                shown = f"‹ {value} ›" if selected and cyclable else value
+                x = 4 + LABEL_W
+                put(scr, y, x, ell(shown, w - x - 2), val_attr)
+        if self.top > 0:
+            put(scr, body_top, w - 3, "▲", self.a("dim"))
+        if self.top + body_h < len(rows):
+            put(scr, body_top + body_h - 1, w - 3, "▼", self.a("dim"))
+        try:
+            scr.hline(h - 3, 0, curses.ACS_HLINE, w)
+        except curses.error:
+            pass
+        put(scr, h - 2, 1, ell(self.status, w - 2), self.a(self.status_kind))
+        ep_hint = "  n/N ep" if self.episode_context else ""
+        put(scr, h - 1, 1, ell(f"↑↓ move  ←→ change  Enter select  u stream  / search{ep_hint}  "
+                               "d HDR/SDR  b buffer  a audio  t subs  p presets  k key  s start  q quit", w - 2),
+            self.a("dim"))
+        scr.noutrefresh()
+
+    def _box(self, bh, bw, title):
+        h, w = self.scr.getmaxyx()
+        bh, bw = max(3, min(bh, h)), max(10, min(bw, w))
+        win = curses.newwin(bh, bw, max(0, (h - bh) // 2), max(0, (w - bw) // 2))
+        win.keypad(True)
+        win.erase()
+        win.box()
+        put(win, 0, 2, f" {ell(title, bw - 6)} ", self.a("title"))
+        return win
+
+    # ---------------------------------------------------------------- widgets
+    def pick(self, title, options, current=0, hint="↑↓ move   Enter select   Esc cancel"):
+        if not options:
+            return None
+        sel, top = max(0, min(current, len(options) - 1)), 0
+        while True:
+            self.draw_home()
+            h, w = self.scr.getmaxyx()
+            bw = min(w - 4, max(44, len(title) + 8, max(len(o) for o in options) + 8))
+            bh = min(h - 2, len(options) + 4)
+            vis = max(1, bh - 4)
+            if sel < top:
+                top = sel
+            if sel >= top + vis:
+                top = sel - vis + 1
+            win = self._box(bh, bw, title)
+            for i in range(vis):
+                idx = top + i
+                if idx >= len(options):
+                    break
+                attr = self.a("sel") | curses.A_BOLD if idx == sel else 0
+                text = ("› " if idx == sel else "  ") + options[idx]
+                put(win, 1 + i, 2, ell(text, bw - 4).ljust(bw - 4), attr)
+            if top > 0:
+                put(win, 1, bw - 3, "▲", self.a("dim"))
+            if top + vis < len(options):
+                put(win, vis, bw - 3, "▼", self.a("dim"))
+            put(win, bh - 2, 2, ell(hint, bw - 4), self.a("dim"))
+            win.noutrefresh()
+            curses.doupdate()
+            ch = win.get_wch()
+            if ch in (curses.KEY_UP, "k"):
+                sel = (sel - 1) % len(options)
+            elif ch in (curses.KEY_DOWN, "j", "\t"):
+                sel = (sel + 1) % len(options)
+            elif ch == curses.KEY_PPAGE:
+                sel = max(0, sel - vis)
+            elif ch == curses.KEY_NPAGE:
+                sel = min(len(options) - 1, sel + vis)
+            elif ch == curses.KEY_HOME:
+                sel = 0
+            elif ch == curses.KEY_END:
+                sel = len(options) - 1
+            elif ch in ("\n", "\r", " ", curses.KEY_ENTER):
+                return sel
+            elif ch in ("\x1b", "q"):
+                return None
+
+    def prompt_text(self, title, initial="", hint="", validate=None):
+        buf, error = list(initial), ""
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        try:
+            while True:
+                self.draw_home()
+                h, w = self.scr.getmaxyx()
+                bw = min(w - 4, 100)
+                win = self._box(8, bw, title)
+                fw = max(4, bw - 6)
+                text = "".join(buf)
+                visible = text[-(fw - 1):] if len(text) >= fw else text
+                put(win, 1, 2, ell(hint, bw - 4), self.a("dim"))
+                put(win, 3, 3, visible.ljust(fw), self.a("field"))
+                put(win, 4, 3, ell(error, bw - 6), self.a("err"))
+                put(win, 6, 2, ell("Enter OK   Esc cancel   Ctrl+U clear", bw - 4), self.a("dim"))
+                try:
+                    win.move(3, 3 + len(visible))
+                except curses.error:
+                    pass
+                win.noutrefresh()
+                curses.doupdate()
+                ch = win.get_wch()
+                if ch in ("\n", "\r", curses.KEY_ENTER):
+                    value = "".join(buf).strip()
+                    error = (validate(value) if validate else None) or ""
+                    if not error:
+                        return value
+                elif ch == "\x1b":
+                    return None
+                elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b", curses.KEY_DC):
+                    if buf:
+                        buf.pop()
+                    error = ""
+                elif ch == "\x15":
+                    buf.clear()
+                    error = ""
+                elif isinstance(ch, str) and ch.isprintable():
+                    buf.append(ch)
+                    error = ""
+        finally:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+
+    def _message_box(self, title, message, footer, kind):
+        h, w = self.scr.getmaxyx()
+        bw = min(w - 4, 76)
+        lines = []
+        for para in message.split("\n"):
+            lines.extend(textwrap.wrap(para, max(10, bw - 4)) or [""])
+        lines = lines[: max(1, h - 6)]
+        win = self._box(len(lines) + 4, bw, title)
+        for i, line in enumerate(lines):
+            put(win, 1 + i, 2, line, self.a(kind))
+        if footer:
+            put(win, len(lines) + 2, 2, ell(footer, bw - 4), self.a("dim"))
+        win.noutrefresh()
+        curses.doupdate()
+        return win
+
+    def alert(self, title, message, kind="err"):
+        while True:
+            self.draw_home()
+            ch = self._message_box(title, message, "Press any key to continue", kind).get_wch()
+            if ch != curses.KEY_RESIZE:
+                return
+
+    def confirm(self, title, message) -> bool:
+        while True:
+            self.draw_home()
+            ch = self._message_box(title, message, "y = yes    n / Esc = no", None).get_wch()
+            if ch in ("y", "Y"):
+                return True
+            if ch in ("n", "N", "\x1b", "\n", "\r", curses.KEY_ENTER):
+                return False
+
+    def busy(self, message):
+        self.draw_home()
+        self._message_box("Please wait", message, "", None)
+
+    # ---------------------------------------------------------------- main loop
+    def run(self) -> Optional[str]:
+        while True:
+            self.draw_home()
+            curses.doupdate()
+            try:
+                ch = self.scr.get_wch()
+            except KeyboardInterrupt:
+                return None
+            rows = self.rows()
+            key = rows[self.sel][0]
+            action = None
+            if ch in (curses.KEY_UP,):
+                self._move(-1, rows)
+            elif ch in (curses.KEY_DOWN, "j", "\t"):
+                self._move(1, rows)
+            elif ch in (curses.KEY_LEFT, "h") and key in CHOICE_KEYS:
+                self.cycle(key, -1)
+            elif ch in (curses.KEY_RIGHT, "l") and key in CHOICE_KEYS:
+                self.cycle(key, 1)
+            elif ch in ("\n", "\r", " ", curses.KEY_ENTER):
+                action = key
+            elif ch in ("u", "U"):
+                action = "stream"
+            elif ch == "/":
+                action = "search_direct"
+            elif ch in ("d", "D"):
+                self.cycle("drange", 1)
+            elif ch in ("b", "B"):
+                self.cycle("buffer", 1)
+            elif ch in ("a", "A"):
+                action = "audio"
+            elif ch in ("t", "T"):
+                action = "subs"
+            elif ch in ("p", "P"):
+                action = "presets"
+            elif ch in ("k", "K"):
+                action = "apikey"
+            elif ch in ("s", "S"):
+                action = "start"
+            elif ch == "n":
+                self.step_episode(1)
+            elif ch == "N":
+                self.step_episode(-1)
+            elif ch in ("m", "M"):
+                self.cycle("mode", 1)
+            elif ch in ("q", "Q"):
+                return None
+            if action:
+                try:
+                    result = self.activate(action)
+                except KeyboardInterrupt:
+                    result = None
+                if result == "quit":
+                    return None
+                if isinstance(result, str) and result.startswith("exit:"):
+                    return result[5:]
+
+    def _move(self, step, rows):
+        i = self.sel
+        for _ in range(len(rows)):
+            i = (i + step) % len(rows)
+            if rows[i][0] not in STATIC_KEYS:
+                self.sel = i
+                return
+
+    def _warn_direct_locked(self, key: str) -> bool:
+        if key in ("resolution", "vbitrate") and self.settings.video_codec == "direct":
+            self.flash("Video codec is Direct (no video transcode). Switch Video codec to H.264 or HEVC first.",
+                       "warn")
+            return True
+        if key == "drange" and not ALLOW_LOCAL_HDR_TRANSCODE and self.settings.video_codec != "direct":
+            self.flash("HDR transcoding is disabled (too slow). Switch Video codec to Direct for HDR.",
+                       "warn")
+            return True
+        if key == "abitrate" and self.settings.audio_codec == "direct":
+            self.flash("Audio codec is Direct (no audio transcode). Switch Audio codec to AAC stereo first.",
+                       "warn")
+            return True
+        if key in ("bahead", "dlcap") and self.settings.buffer_mode != "disk":
+            self.flash("Buffer is Live proxy (no disk cache). Switch Buffer to Disk buffer first.",
+                       "warn")
+            return True
+        return False
+
+    def cycle(self, key, step):
+        if self._warn_direct_locked(key):
+            return
+        s = self.settings
+        if key == "mode":
+            self.mode = cycle_value(list(MODES), self.mode, step)
+        elif key == "codec":
+            s.video_codec = cycle_value(list(CODECS), s.video_codec, step)
+            if not ALLOW_LOCAL_HDR_TRANSCODE and s.video_codec != "direct":
+                s.dynamic_range = "sdr"
+        elif key == "resolution":
+            s.resolution = cycle_value(list(RESOLUTIONS), s.resolution, step)
+        elif key == "vbitrate":
+            s.video_bitrate = cycle_value([int(m * 1_000_000) for m in VIDEO_BITRATES_MBPS],
+                                          s.video_bitrate, step)
+        elif key == "drange":
+            s.dynamic_range = cycle_value(list(DYNAMIC_RANGES), s.dynamic_range, step)
+        elif key == "acodec":
+            s.audio_codec = cycle_value(list(AUDIO_CODECS), s.audio_codec, step)
+        elif key == "abitrate":
+            s.audio_bitrate = cycle_value([k * 1000 for k in AUDIO_BITRATES_KBPS],
+                                          s.audio_bitrate, step)
+        elif key == "buffer":
+            s.buffer_mode = cycle_value(list(BUFFER_MODES), s.buffer_mode, step)
+        elif key == "bahead":
+            s.buffer_ahead_mins = cycle_value(BUFFER_AHEAD_MINS, s.buffer_ahead_mins, step)
+        elif key == "dlcap":
+            s.download_limit_bps = cycle_value([int(m * 1_000_000) for m in DOWNLOAD_LIMITS_MBPS],
+                                               s.download_limit_bps, step)
+        elif key == "audio":
+            if self.info and self.info.audio:
+                s.audio_index = cycle_value([t.index for t in self.info.audio], s.audio_index, step)
+            else:
+                self.flash("Select a stream first - tracks are read from the file.", "warn")
+        elif key == "subs":
+            if self.info:
+                s.subtitle_index = cycle_value([None] + [t.index for t in self.info.subtitles],
+                                               s.subtitle_index, step)
+            else:
+                self.flash("Select a stream first - tracks are read from the file.", "warn")
+
+    def activate(self, key):
+        if self._warn_direct_locked(key):
+            return None
+        s = self.settings
+        if key == "mode":
+            keys = list(MODES)
+            i = self.pick("Streaming mode", [MODES[k] for k in keys], keys.index(self.mode))
+            if i is not None:
+                self.mode = keys[i]
+        elif key == "stream":
+            self.choose_stream_source()
+        elif key == "search_direct":
+            self.search_media_flow()
+        elif key == "codec":
+            keys = list(CODECS)
+            opts = [
+                "Direct (no transcode) - keeps original video stream untouched",
+                "H.264 - plays everywhere (recommended when transcoding)",
+                "HEVC (H.265) - smaller, but many TV browsers can't play it",
+            ]
+            i = self.pick("Video codec", opts, keys.index(s.video_codec))
+            if i is not None:
+                s.video_codec = keys[i]
+                if not ALLOW_LOCAL_HDR_TRANSCODE and s.video_codec != "direct":
+                    s.dynamic_range = "sdr"
+        elif key == "resolution":
+            keys = list(RESOLUTIONS)
+            opts = [f"{k:<6} up to {w}x{h}" for k, (w, h) in RESOLUTIONS.items()]
+            i = self.pick("Max resolution (scales down only)", opts, keys.index(s.resolution))
+            if i is not None:
+                s.resolution = keys[i]
+        elif key == "vbitrate":
+            value = self._pick_number(
+                "Video bitrate (max)", [int(m * 1_000_000) for m in VIDEO_BITRATES_MBPS],
+                s.video_bitrate, fmt_mbps, "Custom video bitrate", f"{s.video_bitrate / 1_000_000:g}",
+                "Mbps, 0.5-120 - lower it if the stream buffers or audio drifts", parse_video_bitrate)
+            if value is not None:
+                s.video_bitrate = value
+        elif key == "drange":
+            keys = list(DYNAMIC_RANGES)
+            desc = {
+                "sdr": "SDR - stream SDR (HDR media is tonemapped to SDR by Jellyfin)",
+                "hdr": "HDR - keep original HDR via Direct stream (SDR media stays SDR)",
+            }
+            i = self.pick("Dynamic range", [desc[k] for k in keys], keys.index(s.dynamic_range))
+            if i is not None:
+                s.dynamic_range = keys[i]
+        elif key == "acodec":
+            keys = list(AUDIO_CODECS)
+            opts = [
+                "Direct (no transcode) - keeps original audio stream untouched",
+                "AAC stereo - compatible with all TV browsers and AirPlay",
+            ]
+            i = self.pick("Audio codec", opts, keys.index(s.audio_codec))
+            if i is not None:
+                s.audio_codec = keys[i]
+        elif key == "abitrate":
+            value = self._pick_number(
+                "Audio bitrate", [k * 1000 for k in AUDIO_BITRATES_KBPS], s.audio_bitrate,
+                fmt_kbps, "Custom audio bitrate", str(s.audio_bitrate // 1000), "kbps, 64-640",
+                parse_audio_bitrate)
+            if value is not None:
+                s.audio_bitrate = value
+        elif key == "port":
+            text = self.prompt_text("Port", str(s.port), "1024-65535 - the TV connects to this port",
+                                    _validator(parse_port))
+            if text is not None:
+                s.port = parse_port(text)
+        elif key == "buffer":
+            keys = list(BUFFER_MODES)
+            opts = [
+                "Disk buffer - download ahead to this Mac (pause builds a buffer, instant rewind)",
+                "Live proxy - request data only as the TV plays",
+            ]
+            i = self.pick("Buffer", opts, keys.index(s.buffer_mode))
+            if i is not None:
+                s.buffer_mode = keys[i]
+        elif key == "bahead":
+            opts = ["Full video - download the whole video"] + [f"{m} min" for m in BUFFER_AHEAD_MINS[1:]]
+            cur = BUFFER_AHEAD_MINS.index(s.buffer_ahead_mins) if s.buffer_ahead_mins in BUFFER_AHEAD_MINS else 0
+            i = self.pick("Buffer ahead", opts, cur)
+            if i is not None:
+                s.buffer_ahead_mins = BUFFER_AHEAD_MINS[i]
+        elif key == "dlcap":
+            cur_mbps = f"{s.download_limit_bps / 1_000_000:g}" if s.download_limit_bps > 0 else "0"
+            value = self._pick_number(
+                "Download cap", [int(m * 1_000_000) for m in DOWNLOAD_LIMITS_MBPS],
+                s.download_limit_bps, fmt_download_limit, "Custom download cap", cur_mbps,
+                "Mbps, 0 = unlimited", parse_download_limit)
+            if value is not None:
+                s.download_limit_bps = value
+        elif key == "audio":
+            self.pick_audio()
+        elif key == "subs":
+            self.pick_subs()
+        elif key == "start":
+            self.start()
+        elif key == "presets":
+            self.presets_menu()
+        elif key == "server":
+            self.edit_server_url()
+        elif key == "apikey":
+            self.edit_api_key()
+        elif key == "uninstall":
+            return self.uninstall_flow()
+        elif key == "quit":
+            return "quit"
+        return None
+
+    def _pick_number(self, title, values, current, fmt, custom_title, custom_initial,
+                     custom_hint, parser):
+        opts = [fmt(v) for v in values] + ["Custom…"]
+        cur = values.index(current) if current in values else len(values)
+        i = self.pick(title, opts, cur)
+        if i is None:
+            return None
+        if i < len(values):
+            return values[i]
+        text = self.prompt_text(custom_title, custom_initial, custom_hint, _validator(parser))
+        return None if text is None else parser(text)
+
+    # ---------------------------------------------------------------- Server, API key, Stream (URL & Search)
+    def edit_server_url(self, require_non_empty: bool = False) -> bool:
+        initial = self.store.server_url or (self.parsed[0] if self.parsed else "")
+
+        def check_url(t: str):
+            if require_non_empty and not t.strip():
+                return "enter your Jellyfin server URL (e.g. https://jellyfin.example.com)"
+            return _validator(parse_server_url)(t)
+
+        text = self.prompt_text(
+            "Jellyfin Server URL", initial,
+            f"e.g. https://jellyfin.example.com or http://100.x.y.z:8096  (saved to {self.store.path})",
+            check_url,
+        )
+        if text is None:
+            return False
+        try:
+            self.store.set_server_url(text)
+        except (OSError, ValueError) as e:
+            self.alert("Couldn't save server URL", str(e))
+            return False
+        if self.store.server_url:
+            self.cli_server_url = ""
+            self.flash(f"Saved Jellyfin server ({self.store.server_url}) to {self.store.path}", "ok")
+            return True
+        self.flash(f"Cleared saved server URL in {self.store.path}", "warn")
+        return False
+
+    def edit_api_key(self) -> bool:
+        initial = self.store.api_key or self.url_api_key
+        text = self.prompt_text(
+            "Jellyfin API key", initial,
+            f"Jellyfin Dashboard → Administration → API Keys  (saved to {self.store.path})",
+            _validator(parse_api_key),
+        )
+        if text is None:
+            return False
+        try:
+            self.store.set_api_key(text)
+        except (OSError, ValueError) as e:
+            self.alert("Couldn't save API key", str(e))
+            return False
+        if self.store.api_key:
+            self.cli_api_key = ""
+            self.flash(f"Saved Jellyfin API key ({mask_api_key(self.store.api_key)}) to {self.store.path}",
+                       "ok")
+            if self.parsed and not self.info:
+                self.load_tracks()
+            return True
+        self.flash(f"Cleared saved API key in {self.store.path}", "warn")
+        return False
+
+    def choose_stream_source(self):
+        opts = [
+            "Paste Stream URL…       (paste a Jellyfin page URL or Copy Stream URL)",
+            "Search Jellyfin server… (search movies, shows & episodes by title)",
+        ]
+        ctx = self.episode_context
+        next_idx = -1
+        browse_idx = -1
+        if ctx and ctx.get("episodes"):
+            eps = ctx["episodes"]
+            if ctx["index"] + 1 < len(eps):
+                next_ep = eps[ctx["index"] + 1]
+                next_idx = len(opts)
+                opts.append(f"Next episode: {next_ep.display_title()}")
+            browse_idx = len(opts)
+            opts.append(f'More episodes in {ctx["heading"]}…')
+        cur = 1 if self.stream_origin == "search" else 0
+        i = self.pick("Stream", opts, cur)
+        if i == 0:
+            self.edit_url()
+        elif i == 1:
+            self.search_media_flow()
+        elif i == next_idx:
+            self.step_episode(1)
+        elif i == browse_idx:
+            self.reopen_episode_list()
+
+    def edit_url(self):
+        initial = self.url if self.stream_origin == "url" else ""
+        text = self.prompt_text(
+            "Jellyfin Stream URL", initial,
+            "Paste a Jellyfin page URL or Copy Stream URL (Cmd+V)",
+            lambda t: None if parse_jellyfin_url(t) else
+            "No Jellyfin item ID found - paste a Jellyfin page URL or Copy Stream URL")
+        if text is None:
+            return
+        self.url = text.strip().strip("'\"")
+        self.url_api_key = extract_url_api_key(self.url)
+        self.parsed = parse_jellyfin_url(self.url)
+        self.stream_origin = "url"
+        self.search_summary = ""
+        self.episode_context = None
+        if self.parsed and not self.store.server_url:
+            try:
+                self.store.set_server_url(self.parsed[0])
+            except Exception:
+                pass
+        self.load_tracks()
+        self.sel = self._row_index("codec")
+
+    def search_media_flow(self):
+        if not self.effective_server_url():
+            if not self.edit_server_url(require_non_empty=True):
+                self.flash("Set your Jellyfin server URL under Settings → Jellyfin server… to search.",
+                           "warn")
+                return
+        base_url = self.effective_server_url()
+        if not self.effective_api_key():
+            self.edit_api_key()
+            if not self.effective_api_key():
+                self.flash("A Jellyfin API key is required to search (press k to set one).", "warn")
+                return
+        api_key = self.effective_api_key()
+
+        query = self.last_search_query
+        while True:
+            entered = self.prompt_text(
+                "Search Jellyfin", query,
+                f"Search movies, TV series & episodes on {base_url}",
+                lambda t: None if t.strip() else "enter a title or keyword to search",
+            )
+            if entered is None:
+                return
+            query = entered.strip()
+            self.last_search_query = query
+            self.busy(f'Searching {base_url} for "{query}"…')
+            try:
+                results = search_jellyfin(base_url, api_key, query)
+            except Exception as e:
+                self.alert("Search failed",
+                           f"Couldn't search {base_url}:\n{e}\n\n"
+                           "Check Settings → Jellyfin server…, your API key (press k), and Tailscale.")
+                return
+            if not results:
+                if self.confirm("No results", f'No media found matching "{query}".\n\nSearch again?'):
+                    continue
+                return
+
+            cur = 0
+            while True:
+                opts = [r.picker_label(include_type=True) for r in results] + ["↻  New search…"]
+                idx = self.pick(f'Search results for "{query}" ({len(results)})', opts, cur)
+                if idx is None:
+                    return
+                if idx == len(results):
+                    break
+                cur = idx
+                chosen = results[idx]
+                picked_from_series = False
+                if chosen.is_series:
+                    episode = self._browse_series(base_url, api_key, chosen)
+                    if episode is None:
+                        continue
+                    chosen = episode
+                    picked_from_series = True
+                if not picked_from_series:
+                    self.episode_context = None
+                self.parsed = (base_url, chosen.item_id)
+                self.url = f"{base_url}/Items/{chosen.item_id}/Download"
+                self.url_api_key = ""
+                self.stream_origin = "search"
+                self.search_summary = chosen.display_title()
+                self.load_tracks()
+                self.sel = self._row_index("codec")
+                return
+
+    def _browse_series(self, base_url: str, api_key: str, series: SearchResult) -> Optional[SearchResult]:
+        self.busy(f'Loading seasons for "{series.display_title()}"…')
+        try:
+            seasons = fetch_series_seasons(base_url, api_key, series.item_id)
+        except Exception as e:
+            self.alert("Couldn't load series", str(e))
+            return None
+
+        if len(seasons) <= 1:
+            season_id = seasons[0].item_id if seasons else None
+            return self._pick_episode(base_url, api_key, series, season_id, series.display_title())
+
+        season_cur = 0
+        while True:
+            opts = ([s.name for s in seasons]
+                    + ["All episodes", "←  Back to search results"])
+            idx = self.pick(f"{series.display_title()} — Select season", opts, season_cur)
+            if idx is None or idx == len(seasons) + 1:
+                return None
+            season_cur = idx
+            if idx == len(seasons):
+                season_id, heading = None, f"{series.display_title()} — All episodes"
+            else:
+                season_id = seasons[idx].item_id
+                heading = f"{series.display_title()} — {seasons[idx].name}"
+            ep = self._pick_episode(base_url, api_key, series, season_id, heading)
+            if ep is not None:
+                return ep
+
+    def _pick_episode(self, base_url: str, api_key: str, series: SearchResult,
+                      season_id: Optional[str], heading: str) -> Optional[SearchResult]:
+        self.busy(f"Loading episodes for {heading}…")
+        try:
+            episodes = fetch_series_episodes(base_url, api_key, series.item_id, season_id)
+        except Exception as e:
+            self.alert("Couldn't load episodes", str(e))
+            return None
+        if not episodes:
+            self.alert("No episodes", f"No episodes found in {heading}.", "warn")
+            return None
+        opts = [ep.picker_label(include_type=False) for ep in episodes] + ["←  Back"]
+        idx = self.pick(f"{heading} ({len(episodes)})", opts, 0)
+        if idx is None or idx == len(episodes):
+            return None
+        self.episode_context = {
+            "base_url": base_url,
+            "series_title": series.display_title(),
+            "heading": heading,
+            "episodes": episodes,
+            "index": idx,
+        }
+        return episodes[idx]
+
+    def _select_episode_from_context(self, new_idx: int) -> None:
+        ctx = self.episode_context
+        if not ctx:
+            return
+        episodes = ctx["episodes"]
+        if not (0 <= new_idx < len(episodes)):
+            return
+        ep = episodes[new_idx]
+        ctx["index"] = new_idx
+        base_url = ctx["base_url"]
+        self.parsed = (base_url, ep.item_id)
+        self.url = f"{base_url}/Items/{ep.item_id}/Download"
+        self.url_api_key = ""
+        self.stream_origin = "search"
+        self.search_summary = ep.display_title()
+        self.load_tracks()
+
+    def step_episode(self, delta: int) -> None:
+        ctx = self.episode_context
+        if not ctx or not ctx.get("episodes"):
+            self.flash("Pick a TV series episode via Search (/) first to use next/previous episode.",
+                       "warn")
+            return
+        episodes = ctx["episodes"]
+        new_idx = ctx["index"] + delta
+        if new_idx >= len(episodes):
+            self.flash(f'Already on the last episode in {ctx["heading"]}.', "warn")
+            return
+        if new_idx < 0:
+            self.flash(f'Already on the first episode in {ctx["heading"]}.', "warn")
+            return
+        self._select_episode_from_context(new_idx)
+
+    def reopen_episode_list(self) -> None:
+        ctx = self.episode_context
+        if not ctx or not ctx.get("episodes"):
+            return
+        episodes = ctx["episodes"]
+        heading = ctx["heading"]
+        opts = [ep.picker_label(include_type=False) for ep in episodes] + ["←  Cancel"]
+        idx = self.pick(f"{heading} ({len(episodes)})", opts, ctx["index"])
+        if idx is not None and idx < len(episodes):
+            self._select_episode_from_context(idx)
+
+    def load_tracks(self):
+        self.info = None
+        self.settings.audio_index = None
+        self.settings.subtitle_index = None
+        api_key = self.effective_api_key()
+        if not api_key:
+            self.flash("Set your Jellyfin API key (press k) to load title & tracks and stream.", "warn")
+            return
+        self.busy("Reading audio and subtitle tracks from Jellyfin…")
+        try:
+            info = fetch_item_info(*self.parsed, api_key)
+        except Exception as e:
+            self.flash(f"Couldn't read tracks ({e}) - check your API key (press k) or Tailscale.",
+                       "warn")
+            return
+        self.info = info
+        self.settings.audio_index = info.default_audio
+        vbadge = f" [{info.video.range_label}]" if info.video else ""
+        ep_note = ""
+        if self.episode_context and (
+            self.episode_context["index"] + 1 < len(self.episode_context["episodes"])
+        ):
+            ep_note = "  (press n for next ep)"
+        self.flash(f'Loaded "{info.name}"{vbadge}: {len(info.audio)} audio, '
+                   f"{len(info.subtitles)} subtitle tracks.{ep_note}", "ok")
+
+    def pick_audio(self):
+        if not self.info:
+            self.flash("Select a stream first - tracks are read from the file.", "warn")
+            return
+        tracks = self.info.audio
+        if not tracks:
+            self.flash("This file has no audio tracks listed.", "warn")
+            return
+        opts = [f"#{t.index:<3} {t.label}" + ("  ★ default" if t.index == self.info.default_audio else "")
+                for t in tracks]
+        cur = next((i for i, t in enumerate(tracks) if t.index == self.settings.audio_index), 0)
+        i = self.pick(f"Audio track - {self.info.name}", opts, cur)
+        if i is not None:
+            self.settings.audio_index = tracks[i].index
+
+    def pick_subs(self):
+        if not self.info:
+            self.flash("Select a stream first - tracks are read from the file.", "warn")
+            return
+        tracks = self.info.subtitles
+        opts = ["Off"] + [f"#{t.index:<3} {t.label}" + ("  (default)" if t.is_default else "")
+                          for t in tracks]
+        cur = 0
+        if self.settings.subtitle_index is not None:
+            cur = next((i + 1 for i, t in enumerate(tracks)
+                        if t.index == self.settings.subtitle_index), 0)
+        plan = resolve_dynamic_range_plan(self.settings, self.info.video)
+        if plan == "hdr_local_transcode":
+            mode_note = "embedded MKV / WebVTT HLS (preserves HDR)"
+        elif plan == "hdr_to_sdr_tonemap":
+            mode_note = "burned into tonemapped SDR video"
+        elif self.settings.video_codec == "direct":
+            mode_note = "embedded/HLS (no video transcode)"
+        else:
+            mode_note = "burned into the video"
+        i = self.pick(f"Subtitles ({mode_note})", opts, cur)
+        if i is not None:
+            self.settings.subtitle_index = None if i == 0 else tracks[i - 1].index
+
+    # ---------------------------------------------------------------- streaming
+    def start(self):
+        if not self.parsed:
+            self.flash("Choose a Stream first (press u to paste a URL or / to search).", "err")
+            return
+        if not self.effective_api_key():
+            self.edit_api_key()
+            if not self.effective_api_key():
+                self.flash("A Jellyfin API key is required to stream (press k to set one).", "err")
+                return
+        api_key = self.effective_api_key()
+        base_url, item_id = self.parsed
+        if not self.info:
+            try:
+                self.info = fetch_item_info(base_url, item_id, api_key)
+                if self.settings.audio_index is None:
+                    self.settings.audio_index = self.info.default_audio
+            except Exception:
+                pass
+        settings = replace(self.settings)
+        src = JellyfinSource(
+            base_url, item_id, settings, api_key,
+            media_source_id=self.info.media_source_id if self.info else None,
+            title=(self.info.name if self.info else self.search_summary) or None,
+            default_audio=self.info.default_audio if self.info else None,
+            info=self.info,
+        )
+        logs = collections.deque(maxlen=500)
+
+        def log(message):
+            logs.append(f"{time.strftime('%H:%M:%S')}  {message}")
+
+        self.busy("Starting the relay…")
+        try:
+            server = RelayServer(self.mode, src, log)
+        except OSError as e:
+            alt = find_free_port(settings.port) if e.errno == errno.EADDRINUSE else None
+            if alt and self.confirm(
+                "Port in use",
+                f"Port {settings.port} is already in use.\n\nSwitch to port {alt} and start streaming?",
+            ):
+                self.settings.port = alt
+                settings.port = alt
+                src.s.port = alt
+                self.busy(f"Starting the relay on port {alt}…")
+                try:
+                    server = RelayServer(self.mode, src, log)
+                except (OSError, RuntimeError) as e2:
+                    self.alert("Can't start", str(e2))
+                    return
+            else:
+                self.alert("Can't start", f"Port {settings.port} is unavailable ({e.strerror or e}).\n"
+                                          "Is another relay already running? Pick a different port.")
+                return
+        except RuntimeError as e:
+            self.alert("Can't start", str(e))
+            return
+        if not src.is_reachable():
+            log(f"WARNING can't reach {base_url} - is Tailscale connected?")
+        server.start()
+        log(f"Relay started on port {settings.port}")
+        try:
+            self.running_screen(server, logs)
+        finally:
+            self.busy("Stopping the stream and Jellyfin transcodes…")
+            server.stop()
+        if settings.buffer_mode == "disk":
+            self.flash("Stream stopped - session cache deleted. Change settings and press s to stream again.",
+                       "info")
+        else:
+            self.flash("Stream stopped. Change settings and press s to stream again.", "info")
+
+    def running_screen(self, server, logs):
+        self.scr.timeout(500)
+        try:
+            while True:
+                self.draw_running(server, logs)
+                try:
+                    ch = self.scr.get_wch()
+                except curses.error:
+                    continue
+                except KeyboardInterrupt:
+                    return
+                if ch in ("q", "Q", "s", "S"):
+                    return
+                if ch in ("c", "C"):
+                    if copy_to_clipboard(server.local_base):
+                        server.log(f"Copied {server.local_base} to clipboard")
+                    else:
+                        server.log("WARNING couldn't copy URL to clipboard")
+                elif ch in ("v", "V"):
+                    if open_in_vlc(server.local_base):
+                        server.log(f"Opened {server.local_base} in VLC")
+                    else:
+                        server.log("WARNING VLC.app not found in /Applications")
+                elif ch in ("o", "O"):
+                    open_in_safari(server.local_player_url)
+                    server.log(f"Opened {server.local_player_url} in Safari")
+        finally:
+            self.scr.timeout(-1)
+
+    def draw_running(self, server, logs):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        self._header("● STREAMING")
+        s = server.src.s
+        y = 2
+        sub_suffix = ""
+        if s.subtitle_index is not None:
+            if server.src.dr_plan == "hdr_local_transcode":
+                sub_suffix = "  (sidecar/embedded)"
+            elif server.src.dr_plan == "hdr_to_sdr_tonemap":
+                sub_suffix = "  (burned in)"
+            else:
+                sub_suffix = "  (direct)" if s.video_codec == "direct" else "  (burned in)"
+        info_rows = [
+            ("Title", server.src.title or (self.info.name if self.info else self.url)),
+            ("Mode", MODES[server.mode]),
+            ("Video", server.video_summary),
+            ("Audio", f"{self.audio_label()}  ·  {s.audio_summary()}"),
+            ("Subtitles", self.sub_label() + sub_suffix),
+        ]
+        for label, value in info_rows:
+            put(scr, y, 2, label, self.a("dim"))
+            put(scr, y, 2 + LABEL_W, ell(value, w - 4 - LABEL_W))
+            y += 1
+        y += 1
+        put(scr, y, 2, "OPEN ON YOUR TV", self.a("title"))
+        y += 1
+        for label, url in server.endpoints():
+            put(scr, y, 4, label, self.a("dim"))
+            put(scr, y, 6 + LABEL_W, ell(url, w - 8 - LABEL_W), self.a("ok"))
+            y += 1
+        if server.mode == "airplay":
+            put(scr, y, 4, ell("Safari opened the player - click the AirPlay icon (or 'AirPlay to "
+                               "TV') and pick your TV.", w - 6), self.a("warn"))
+            y += 1
+        if not server.lan_ip:
+            put(scr, y, 4, ell("Couldn't detect this Mac's Wi-Fi IP - find it with: "
+                               "ipconfig getifaddr en0", w - 6), self.a("warn"))
+            y += 1
+
+        # Disk buffer telemetry
+        snap = server.buffer_snapshot()
+        if snap is not None:
+            if h >= 27:
+                y += 1
+            put(scr, y, 2, "DISK BUFFER", self.a("title"))
+            try:
+                scr.hline(y, 14, curses.ACS_HLINE, max(0, w - 16))
+            except curses.error:
+                pass
+            y += 1
+            bbar_w = 20
+            bfilled = min(bbar_w, int(round(snap.progress * bbar_w))) if snap.progress > 0 else 0
+            bbar = "█" * bfilled + "░" * (bbar_w - bfilled)
+            pct_s = f"{int(round(snap.progress * 100)):>3}%"
+            if snap.buffered_secs is not None and snap.total_secs is not None:
+                detail = (f"{fmt_duration(snap.buffered_secs)} / {fmt_duration(snap.total_secs)}"
+                          f"  ·  {fmt_bytes(snap.disk_bytes)} on disk")
+            elif snap.total_bytes is not None:
+                detail = f"{fmt_bytes(snap.buffered_bytes)} / {fmt_bytes(snap.total_bytes)} on disk"
+            elif snap.buffered_secs is not None:
+                detail = f"{fmt_duration(snap.buffered_secs)}  ·  {fmt_bytes(snap.disk_bytes)} on disk"
+            else:
+                detail = f"{fmt_bytes(snap.disk_bytes)} on disk"
+            put(scr, y, 4, ell(f"Progress  [{bbar}]  {pct_s}   {detail}", w - 6),
+                self.a("ok") if snap.state == "Complete" else curses.A_NORMAL)
+            y += 1
+            st_parts = [snap.state + (f" at {fmt_rate(snap.download_bps)}"
+                                      if snap.state in ("Buffering", "Encoding") else "")]
+            if snap.ahead_secs is not None:
+                st_parts.append(f"+{fmt_duration(snap.ahead_secs)} ahead")
+            elif snap.ahead_bytes is not None:
+                st_parts.append(f"+{fmt_bytes(snap.ahead_bytes)} ahead")
+            if snap.eta_secs is not None and snap.eta_secs >= 1:
+                st_parts.append(f"ETA {fmt_duration(snap.eta_secs)}")
+            total_req = snap.hits + snap.misses
+            if total_req > 0:
+                st_parts.append(f"Hits {int(round(snap.hits * 100 / total_req))}%")
+            st_attr = (self.a("ok") if snap.state == "Complete"
+                       else self.a("warn") if any(k in snap.state for k in ("Paused", "Error", "Waiting"))
+                       else curses.A_NORMAL)
+            put(scr, y, 4, ell("Status    " + "  ·  ".join(st_parts), w - 6), st_attr)
+            y += 1
+
+        # Live bitrate tracker
+        if snap is None or h >= 28:
+            y += 1
+        put(scr, y, 2, "LIVE BITRATE", self.a("title"))
+        try:
+            scr.hline(y, 15, curses.ACS_HLINE, max(0, w - 17))
+        except curses.error:
+            pass
+        y += 1
+        hist_len = max(10, min(40, w - 6 - LABEL_W))
+        now_bps, avg_bps, peak_bps, hist = server.stats.bitrate_snapshot(hist_len)
+        if s.video_codec != "direct":
+            target = s.video_bitrate + (s.audio_bitrate if s.audio_codec != "direct" else 640_000)
+            ref_bps = max(int(target * 1.15), peak_bps, 1_000_000)
+        else:
+            ref_bps = max(peak_bps, 10_000_000)
+        bar_w = 16
+        filled = min(bar_w, int(round((now_bps / ref_bps) * bar_w))) if now_bps > 0 else 0
+        bar = "█" * filled + "░" * (bar_w - filled)
+        rate_line = (f"Now {fmt_rate(now_bps):>10}  [{bar}]  "
+                     f"Avg {fmt_rate(avg_bps):>10}   Peak {fmt_rate(peak_bps):>10}")
+        put(scr, y, 4, ell(rate_line, w - 6), self.a("ok") if now_bps > 0 else self.a("dim"))
+        y += 1
+        if h >= (30 if snap is not None else 25):
+            put(scr, y, 4, f"Trend ({hist_len}s)", self.a("dim"))
+            put(scr, y, 6 + LABEL_W, ell(make_sparkline(hist, hist_len), w - 8 - LABEL_W),
+                self.a("title"))
+            y += 1
+
+        clients, active, requests, sent = server.stats.snapshot()
+        uptime = fmt_duration(time.monotonic() - server.started_at)
+        put(scr, y, 4, ell(f"Clients {clients}   Open {active}   Requests {requests}"
+                           f"   Sent {fmt_bytes(sent)}   Uptime {uptime}", w - 6), curses.A_BOLD)
+        y += 2
+        put(scr, y, 2, "ACTIVITY", self.a("title"))
+        try:
+            scr.hline(y, 11, curses.ACS_HLINE, max(0, w - 13))
+        except curses.error:
+            pass
+        y += 1
+        log_h = h - 2 - y
+        if log_h > 0:
+            for i, line in enumerate(list(logs)[-log_h:]):
+                attr = self.a("warn") if ("WARNING" in line or " error:" in line) else 0
+                put(scr, y + i, 2, ell(line, w - 4), attr)
+        try:
+            scr.hline(h - 2, 0, curses.ACS_HLINE, w)
+        except curses.error:
+            pass
+        footer = "c copy URL   v open VLC   o open Safari   q stop streaming   Ctrl+C stop"
+        put(scr, h - 1, 1, ell(footer, w - 2), self.a("dim"))
+        scr.noutrefresh()
+        curses.doupdate()
+
+    # ---------------------------------------------------------------- presets
+    def _pick_preset(self, title):
+        if not self.store.presets:
+            self.alert("No presets", 'No presets saved yet. Use "Save current settings as a '
+                                     f'preset…" or edit {self.store.path}.', "warn")
+            return None
+        width = max(len(p.name) for p in self.store.presets)
+        opts = [f"{p.name.ljust(width)}   {p.describe()}" + ("  ★" if p.name == self.store.default else "")
+                for p in self.store.presets]
+        i = self.pick(title, opts)
+        return None if i is None else self.store.presets[i]
+
+    def presets_menu(self):
+        while True:
+            default = self.store.default
+            opts = ["Load a preset…", "Save current settings as a preset…", "Delete a preset…",
+                    f"Startup default: {default or 'none'}  (change…)",
+                    f"Reload {self.store.path.name} from disk", "Back"]
+            i = self.pick(f"Presets - {self.store.path}", opts)
+            if i is None or i == 5:
+                return
+            try:
+                if i == 0:
+                    preset = self._pick_preset("Load preset")
+                    if preset:
+                        preset.apply(self.settings)
+                        self.flash(f'Loaded preset "{preset.name}".', "ok")
+                        return
+                elif i == 1:
+                    name = self.prompt_text("Save preset", "",
+                                            "Name for these settings (codecs, resolution, bitrates, HDR/SDR, port)",
+                                            lambda t: None if t else "enter a name")
+                    if name:
+                        if self.store.get(name) and not self.confirm(
+                                "Overwrite?", f'A preset named "{name}" exists. Replace it?'):
+                            continue
+                        self.store.upsert(Preset.from_settings(name, self.settings))
+                        self.flash(f'Saved preset "{name}" to {self.store.path}', "ok")
+                elif i == 2:
+                    preset = self._pick_preset("Delete preset")
+                    if preset and self.confirm("Delete preset", f'Delete "{preset.name}"?'):
+                        self.store.delete(preset.name)
+                        self.flash(f'Deleted preset "{preset.name}".', "ok")
+                elif i == 3:
+                    names = ["(none)"] + [p.name for p in self.store.presets]
+                    cur = names.index(default) if default in names else 0
+                    j = self.pick(f"Preset applied when {APP_NAME} starts", names, cur)
+                    if j is not None:
+                        self.store.set_default(None if j == 0 else names[j])
+                        self.flash(f"Startup default: {self.store.default or 'none'}", "ok")
+                elif i == 4:
+                    self.store.load()
+                    if self.store.warnings:
+                        self.flash("presets.json: " + "; ".join(self.store.warnings), "warn")
+                    else:
+                        self.flash(f"Reloaded {len(self.store.presets)} presets.", "ok")
+            except OSError as e:
+                self.alert("Couldn't save presets", str(e))
+
+    # ---------------------------------------------------------------- uninstall
+    def uninstall_flow(self):
+        if not is_installed():
+            self.alert("Not installed", f"{APP_NAME} isn't installed. Install it with:\n"
+                                        f"  python3 {Path(__file__).resolve()} --install", "warn")
+            return None
+        if not self.confirm("Uninstall",
+                            f"Remove the '{APP_NAME}' command ({LAUNCHER}) and its directory ({APP_DIR})?"):
+            return None
+        keep = not self.confirm("Saved presets & settings",
+                                f"Also delete your saved presets, server URL and API key in {PRESETS_FILE}?\n"
+                                f"(No keeps {PRESETS_FILE.name}.)")
+        try:
+            messages = uninstall(keep_presets=keep)
+        except OSError as e:
+            self.alert("Uninstall failed", str(e))
+            return None
+        return "exit:" + "\n".join(messages + [f"{APP_NAME} has been uninstalled."])
+
+
+def run_tui(settings: StreamSettings, mode: str, store: PresetStore,
+            cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None) -> None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("The interactive TUI needs a terminal. Pass a Jellyfin URL to run headless "
+                 f"(see {APP_NAME} --help).")
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        message = curses.wrapper(
+            lambda scr: TUI(scr, settings, mode, store, cli_api_key, cli_server_url).run()
+        )
+    except curses.error as e:
+        sys.exit(f"Couldn't start the TUI ({e}). Check $TERM, or pass a URL to run headless.")
+    except KeyboardInterrupt:
+        message = None
+    if message:
+        print(message)
+
+
+# ==========================================================================
+# Headless / CLI
+# ==========================================================================
+def require_api_key(cli_api_key: Optional[str], store: PresetStore, raw_url: str = "") -> str:
+    key = (cli_api_key or "").strip() or store.api_key or (extract_url_api_key(raw_url) if raw_url else "")
+    if not key:
+        sys.exit(
+            f"Error: No Jellyfin API key configured. Set one in the TUI "
+            f"(Settings → Jellyfin API key…), run '{APP_NAME} --set-api-key KEY', "
+            f"or pass --api-key KEY."
+        )
+    return key
+
+
+def require_server_url(cli_server: Optional[str], store: PresetStore) -> str:
+    srv = (cli_server or "").strip() or store.server_url
+    if not srv:
+        sys.exit(
+            f"Error: No Jellyfin server URL configured. Set one in the TUI "
+            f"(Settings → Jellyfin server…), run '{APP_NAME} --set-server URL', "
+            f"or pass --server URL."
+        )
+    return srv
+
+
+def cli_search(base_url: str, api_key: str, query: str) -> None:
+    try:
+        results = search_jellyfin(base_url, api_key, query)
+    except Exception as e:
+        sys.exit(f"Error: {e}")
+    if not results:
+        print(f'No results found for "{query}" on {base_url}.')
+        return
+    print(f'Search results for "{query}" on {base_url} ({len(results)}):\n')
+    for r in results:
+        dur = fmt_runtime_ticks(r.runtime_ticks)
+        dur_str = f"  ({dur})" if dur else ""
+        badge = f"[{r.item_type}]"
+        if r.is_series:
+            print(f"  {badge:<10} {r.display_title()}  [open TUI to browse seasons/episodes]")
+        else:
+            print(f"  {badge:<10} {r.display_title()}{dur_str}")
+            print(f"             {base_url}/Items/{r.item_id}/Download")
+
+
+def print_tracks(parsed, api_key: str) -> None:
+    try:
+        info = fetch_item_info(*parsed, api_key)
+    except Exception as e:
+        sys.exit(f"Error: {e}")
+    print(info.name)
+    if info.video:
+        print(f"Video: {info.video.describe()}")
+    print("\nAudio tracks (use --audio-track INDEX):")
+    if not info.audio:
+        print("  (none)")
+    for t in info.audio:
+        print(f"  {t.index:>3}  {t.label}" + ("  (default)" if t.index == info.default_audio else ""))
+    print("\nSubtitle tracks (use --subtitle-track INDEX):")
+    if not info.subtitles:
+        print("  (none)")
+    for t in info.subtitles:
+        print(f"  {t.index:>3}  {t.label}")
+
+
+def list_presets(store: PresetStore) -> None:
+    for warning in store.warnings:
+        print(f"Warning: {warning}")
+    suffix = "" if store.path.exists() else "  (not created yet - showing built-in presets)"
+    print(f"Presets file    : {store.path}{suffix}")
+    print(f"Jellyfin server : {store.server_url or '(not set)'}")
+    key_status = mask_api_key(store.api_key) if store.api_key else "(not set)"
+    print(f"Jellyfin API key: {key_status}\n")
+    if not store.presets:
+        print("  (none)")
+        return
+    width = max(len(p.name) for p in store.presets)
+    for p in store.presets:
+        mark = "*" if p.name == store.default else " "
+        print(f"  {mark} {p.name.ljust(width)}   {p.describe()}")
+    print('\n  * = applied at startup ("default" in presets.json)')
+
+
+def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore,
+                 api_key: str) -> None:
+    for warning in store.warnings:
+        print(f"Warning (presets.json): {warning}", file=sys.stderr)
+    base_url, item_id = parsed
+    info = None
+    try:
+        info = fetch_item_info(base_url, item_id, api_key)
+    except Exception:
+        pass
+    src = JellyfinSource(
+        base_url, item_id, settings, api_key,
+        media_source_id=info.media_source_id if info else None,
+        title=info.name if info else None,
+        default_audio=info.default_audio if info else None,
+        info=info,
+    )
+    if not src.is_reachable():
+        print(f"Warning: can't reach {base_url} right now. Is Tailscale connected? Starting anyway...")
+
+    def log(message):
+        sys.stderr.write(f"  {time.strftime('%H:%M:%S')}  {message}\n")
+
+    try:
+        server = RelayServer(mode, src, log)
+    except OSError as e:
+        sys.exit(f"Error: can't listen on port {settings.port} ({e.strerror or e}). "
+                 "Is another relay already running? Try --port.")
+    except RuntimeError as e:
+        sys.exit(f"Error: {e}")
+    print(f"\nRelaying (Video: {server.video_summary} · Audio: {settings.audio_summary()}) "
+          f"on port {settings.port}")
+    if src.title:
+        print(f"  Title            : {src.title}")
+    if src.video:
+        print(f"  Source video     : {src.video.describe()}")
+    print(f"  Buffer           : {settings.buffer_summary()}")
+    if server.session_dir:
+        print(f"  Cache            : {server.session_dir}")
+    if settings.audio_index is not None:
+        print(f"  Audio track      : #{settings.audio_index}")
+    if settings.subtitle_index is not None:
+        if src.dr_plan == "hdr_local_transcode":
+            sub_mode = "sidecar/embedded"
+        elif src.dr_plan == "hdr_to_sdr_tonemap":
+            sub_mode = "burned in"
+        else:
+            sub_mode = "direct" if settings.video_codec == "direct" else "burned in"
+        print(f"  Subtitle track   : #{settings.subtitle_index} ({sub_mode})")
+    print()
+    for label, url in server.endpoints():
+        print(f"  {label:<17}: {url}")
+    if mode == "airplay":
+        print("\n  Safari is opening the player - click the AirPlay icon (or 'AirPlay to TV') "
+              "and pick your TV.")
+    print("\nPress Ctrl+C to stop.\n", flush=True)
+    server.start()
+    try:
+        while server.thread.is_alive():
+            server.thread.join(0.5)
+    except KeyboardInterrupt:
+        print("\nStopping transcodes on Jellyfin...")
+    finally:
+        server.stop()
+        if settings.buffer_mode == "disk":
+            print("Session cache deleted.")
+        print("Stopped.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Relay a Jellyfin video to a TV via URL (VLC / web browser) or AirPlay.",
+        epilog="Run without arguments for the full-screen TUI.")
+    p.add_argument("url", nargs="?", help="Jellyfin stream URL - runs headless (no TUI)")
+    p.add_argument("--mode", choices=("url", "airplay"), default="url",
+                   help="streaming mode (default: url)")
+    p.add_argument("--preset", metavar="NAME", help="apply a saved preset (see --list-presets)")
+    p.add_argument("--codec", type=_argtype(parse_codec),
+                   help="direct, h264 or hevc (default: h264)")
+    p.add_argument("--resolution", type=_argtype(parse_resolution), metavar="RES",
+                   help="720p / 1080p / 1440p / 4K (default: 4K; ignored when --codec direct)")
+    p.add_argument("--bitrate", type=_argtype(parse_video_bitrate), metavar="MBPS",
+                   help="max video bitrate in Mbps (default: 5; ignored when --codec direct)")
+    p.add_argument("--dynamic-range", type=_argtype(parse_dynamic_range), metavar="RANGE",
+                   help="sdr or hdr (default: sdr; hdr requires --codec direct)")
+    p.add_argument("--audio-codec", type=_argtype(parse_audio_codec),
+                   help="direct or aac (default: aac)")
+    p.add_argument("--audio-bitrate", type=_argtype(parse_audio_bitrate), metavar="KBPS",
+                   help="audio bitrate in kbps (default: 192; ignored when --audio-codec direct)")
+    p.add_argument("--port", type=_argtype(parse_port), help="listen port (default: 8080)")
+    p.add_argument("--buffer", type=_argtype(parse_buffer_mode), metavar="MODE",
+                   help="disk (download ahead to ~/.jellyfin-relay/cache, default) or live")
+    p.add_argument("--no-buffer", action="store_true",
+                   help="disable disk buffer (same as --buffer live)")
+    p.add_argument("--buffer-ahead", type=_argtype(parse_buffer_ahead), metavar="MINS",
+                   help="0 = full video (default)")
+    p.add_argument("--download-limit", type=_argtype(parse_download_limit), metavar="MBPS",
+                   help="0 = unlimited (default)")
+    p.add_argument("--audio-track", type=int, metavar="INDEX",
+                   help="audio stream index (see --tracks)")
+    p.add_argument("--subtitle-track", type=int, metavar="INDEX",
+                   help="subtitle stream index (see --tracks)")
+    p.add_argument("--server", type=_argtype(parse_server_url), metavar="URL",
+                   help="Jellyfin server URL for this run (overrides saved server)")
+    p.add_argument("--api-key", type=_argtype(parse_api_key), metavar="KEY",
+                   help="Jellyfin API key for this run (overrides saved key)")
+    g = p.add_argument_group("management")
+    g.add_argument("--search", metavar="QUERY",
+                   help="search your Jellyfin library and exit")
+    g.add_argument("--set-server", type=_argtype(parse_server_url), metavar="URL",
+                   help=f"save your Jellyfin server URL to {PRESETS_FILE} and exit")
+    g.add_argument("--set-api-key", type=_argtype(parse_api_key), metavar="KEY",
+                   help=f"save your Jellyfin API key to {PRESETS_FILE} and exit")
+    g.add_argument("--tracks", action="store_true", help="list the URL's audio/subtitle tracks and exit")
+    g.add_argument("--list-presets", action="store_true",
+                   help="show saved presets, server URL & API key status and exit")
+    g.add_argument("--install", action="store_true",
+                   help=f"install as the '{APP_NAME}' command in {APP_DIR}")
+    g.add_argument("--uninstall", action="store_true", help="remove the installed command")
+    g.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation (uninstall)")
+    g.add_argument("--keep-presets", action="store_true",
+                   help="keep presets.json (presets, server URL & API key) when uninstalling")
+    g.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
+    return p
+
+
+def main() -> None:
+    def _signal_to_interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, _signal_to_interrupt)
+        except (OSError, ValueError):
+            pass
+
+    args = build_parser().parse_args()
+    if args.install:
+        install()
+        return
+    if args.uninstall:
+        cli_uninstall(args.yes, args.keep_presets)
+        return
+    store = PresetStore()
+    if args.set_server is not None:
+        store.set_server_url(args.set_server)
+        if store.server_url:
+            print(f"Saved Jellyfin server ({store.server_url}) to {store.path}")
+        else:
+            print(f"Cleared Jellyfin server URL in {store.path}")
+        return
+    if args.set_api_key is not None:
+        store.set_api_key(args.set_api_key)
+        if store.api_key:
+            print(f"Saved Jellyfin API key ({mask_api_key(store.api_key)}) to {store.path}")
+        else:
+            print(f"Cleared Jellyfin API key in {store.path}")
+        return
+    if args.list_presets:
+        list_presets(store)
+        return
+    if args.search is not None:
+        srv = require_server_url(args.server, store)
+        api_key = require_api_key(args.api_key, store)
+        cli_search(srv, api_key, args.search)
+        return
+
+    settings = StreamSettings()
+    preset = store.get(args.preset) if args.preset else store.get(store.default)
+    if args.preset and not preset:
+        sys.exit(f'Error: no preset named "{args.preset}". See: {APP_NAME} --list-presets')
+    if preset:
+        preset.apply(settings)
+    for attr, value in (("video_codec", args.codec), ("resolution", args.resolution),
+                        ("video_bitrate", args.bitrate), ("dynamic_range", args.dynamic_range),
+                        ("audio_codec", args.audio_codec), ("audio_bitrate", args.audio_bitrate),
+                        ("port", args.port), ("buffer_mode", args.buffer),
+                        ("buffer_ahead_mins", args.buffer_ahead),
+                        ("download_limit_bps", args.download_limit),
+                        ("audio_index", args.audio_track),
+                        ("subtitle_index", args.subtitle_track)):
+        if value is not None:
+            setattr(settings, attr, value)
+    if args.no_buffer:
+        settings.buffer_mode = "live"
+    if not ALLOW_LOCAL_HDR_TRANSCODE and settings.dynamic_range == "hdr" and settings.video_codec != "direct":
+        if args.dynamic_range == "hdr":
+            print("Note: HDR transcoding is currently disabled; using Jellyfin SDR tonemapping "
+                  "(use --codec direct to preserve HDR).", file=sys.stderr)
+        settings.dynamic_range = "sdr"
+
+    if args.tracks or args.url:
+        if not args.url:
+            sys.exit("Error: --tracks needs a Jellyfin URL.")
+        parsed = parse_jellyfin_url(args.url)
+        if not parsed:
+            sys.exit("Error: Could not extract a Jellyfin Item ID from that URL.")
+        api_key = require_api_key(args.api_key, store, args.url)
+        if args.tracks:
+            print_tracks(parsed, api_key)
+        else:
+            run_headless(args.mode, parsed, settings, store, api_key)
+        return
+    run_tui(settings, args.mode, store, args.api_key, args.server)
+
+
+if __name__ == "__main__":
+    main()
