@@ -9,6 +9,7 @@ run Tailscale: via VLC / the TV's web browser (URL mode), AirPlay, or Google Cas
   jellyfin-relay --cast-scan              scan LAN for Google Cast devices
   jellyfin-relay --mode airplay "URL"     stream via Safari or direct AirPlay
   jellyfin-relay --airplay-scan           scan LAN for AirPlay devices
+  jellyfin-relay --airplay-pair TARGET    pair with an AirPlay 2 device (pyatv)
   jellyfin-relay --search "QUERY"         search your Jellyfin library
   jellyfin-relay --tracks "URL"           list audio / subtitle tracks
   jellyfin-relay --list-presets           show saved presets & server/API status
@@ -61,10 +62,10 @@ import uuid
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterable, Mapping, Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.10"
+VERSION = "2.11"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -981,6 +982,12 @@ class PresetStore:
 
     def get_airplay_credential(self, device_id: str) -> str:
         return self.airplay_credentials.get(device_id, "")
+
+    def find_airplay_credential(self, keys: Iterable[str]) -> str:
+        return _lookup_credential_in_map(self.airplay_credentials, keys)
+
+    def airplay_credentials_copy(self) -> dict[str, str]:
+        return dict(self.airplay_credentials)
 
     def set_airplay_credential(self, device_id: str, cred: str) -> None:
         key = (device_id or "").strip()
@@ -5244,6 +5251,234 @@ def has_pyatv() -> bool:
     return importlib.util.find_spec("pyatv") is not None
 
 
+class AirPlayAuthBlockedError(RuntimeError):
+    """Raised when an AirPlay receiver advertises an auth policy pyatv cannot satisfy."""
+
+
+def _parse_airplay_flags_int(raw: Any) -> int:
+    s = str(raw or "").strip()
+    if not s:
+        return 0
+    if "," in s:
+        # Some records expose "0xlow,0xhigh"; status flags are normally single ints.
+        s = s.split(",", 1)[0].strip()
+    try:
+        return int(s, 16) if s.lower().startswith("0x") else int(s, 0)
+    except ValueError:
+        return 0
+
+
+def classify_airplay_access(properties: Mapping[str, Any], model: str = "") -> dict[str, Any]:
+    props = properties or {}
+    flags_int = _parse_airplay_flags_int(props.get("sf") or props.get("flags") or "")
+    act = str(props.get("act", "0") or "0").strip()
+    acl = str(props.get("acl", "0") or "0").strip()
+    pw_raw = str(props.get("pw", "false") or "false").strip().lower()
+    model_str = str(props.get("model") or model or "").strip()
+    requires_password = (pw_raw == "true") or bool(flags_int & 0x80)
+    pin_required = bool(flags_int & (0x200 | 0x8))
+    is_mac = bool(re.match(r"^(Mac|iMac)", model_str, re.IGNORECASE))
+    if act == "2":
+        access_control = "current_user"
+    elif acl == "1":
+        access_control = "home_only"
+    elif requires_password:
+        access_control = "password"
+    elif pin_required:
+        access_control = "pin_required"
+    else:
+        access_control = "open"
+    return {
+        "access_control": access_control,
+        "requires_password": requires_password,
+        "pairing_required": pin_required,
+        "is_mac": is_mac,
+        "model": model_str,
+        "act": act,
+        "acl": acl,
+    }
+
+
+def _lookup_credential_in_map(cred_map: Mapping[str, str], keys: Iterable[str]) -> str:
+    if not cred_map:
+        return ""
+    candidates = [str(k).strip() for k in keys if str(k or "").strip()]
+    for key in candidates:
+        val = cred_map.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    lower_map = {str(k).strip().lower(): str(v).strip()
+                 for k, v in cred_map.items()
+                 if isinstance(k, str) and isinstance(v, str) and v.strip()}
+    for key in candidates:
+        val = lower_map.get(key.lower())
+        if val:
+            return val
+    return ""
+
+
+def format_airplay_auth_error(device_name: str, access_info: Mapping[str, Any],
+                              auth_mode: str = "", raw_err: str = "") -> str:
+    access = str(access_info.get("access_control") or "")
+    is_mac = bool(access_info.get("is_mac"))
+    detail = f" ({raw_err})" if raw_err else ""
+    mac_hint = (
+        "On the receiving Mac, open System Settings → General → AirDrop & Handoff → "
+        "AirPlay Receiver → Allow AirPlay for: 'Anyone on the same network' (no password)"
+    )
+    if access == "current_user":
+        where = mac_hint if is_mac else (
+            "Set AirPlay access on the receiver to 'Anyone on the same network'"
+        )
+        return (f"AirPlay 2 rejected by {device_name}: access is set to 'Current User'{detail}. "
+                f"{where} — or press 'o' for Safari AirPlay")
+    if access == "home_only":
+        return (f"AirPlay 2 rejected by {device_name}: restricted to the same HomeKit home"
+                f"{detail}. Change AirPlay access to 'Anyone on the same network' — "
+                "or press 'o' for Safari AirPlay")
+    if access == "password":
+        where = (f"{mac_hint}, " if is_mac
+                 else "Disable the AirPlay password and allow 'Anyone on the same network', ")
+        return (f"AirPlay 2 rejected by {device_name}: password-protected AirPlay is not "
+                f"supported by pyatv play_url{detail}. {where}or press 'o' for Safari AirPlay")
+    if access == "pin_required":
+        if is_mac:
+            return (f"AirPlay 2 on {device_name} requires PIN/pairing{detail}. "
+                    f"pyatv marks macOS AirPlay Receiver pairing as unsupported — {mac_hint}, "
+                    f"try '{APP_NAME} --airplay-pair \"{device_name}\"', or press 'o' for Safari AirPlay")
+        return (f"AirPlay 2 on {device_name} requires pairing{detail}. "
+                f"Run '{APP_NAME} --airplay-pair \"{device_name}\"' (or press 'r' → Pair / Re-pair), "
+                "or press 'o' for Safari AirPlay")
+    if is_mac:
+        extra = (" Saved credentials may be stale or rejected by macOS."
+                 if auth_mode == "paired" else "")
+        return (f"AirPlay 2 (pyatv) auth failed on Mac receiver {device_name}{detail}.{extra} "
+                f"{mac_hint}. If macOS still rejects third-party HAP auth, press 'o' for Safari AirPlay")
+    if auth_mode == "paired":
+        return (f"AirPlay 2 (pyatv) rejected saved credentials for {device_name}{detail}. "
+                f"Re-pair with '{APP_NAME} --airplay-pair \"{device_name}\"' (or press 'r' → Pair / Re-pair), "
+                "or press 'o' for Safari AirPlay")
+    return (f"AirPlay 2 (pyatv) not authenticated on {device_name}{detail}. "
+            f"Check that AirPlay access is 'Anyone on the same network', "
+            f"run '{APP_NAME} --airplay-pair \"{device_name}\"' (or press 'r' → Pair / Re-pair), "
+            "or press 'o' for Safari AirPlay")
+
+
+def _resolve_pyatv_airplay_credentials(
+    cfg,
+    device: AirPlayDevice,
+    explicit_cred: str = "",
+    credentials_by_key: Optional[Mapping[str, str]] = None,
+) -> tuple[str, dict[str, Any]]:
+    from pyatv.auth.hap_pairing import TRANSIENT_CREDENTIALS
+    from pyatv.const import Protocol
+    from pyatv.protocols.airplay.auth import extract_credentials
+    from pyatv.protocols.airplay.utils import AirPlayMajorVersion, get_protocol_version
+    from pyatv.settings import AirPlayVersion
+
+    ap_service = cfg.get_service(Protocol.AirPlay)
+    if ap_service is None:
+        raise RuntimeError(f"No AirPlay service advertised by {device.name} ({device.host})")
+    props = ap_service.properties or {}
+    access_info = classify_airplay_access(props, device.model)
+    explicit = (explicit_cred or "").strip()
+    mapped = _lookup_credential_in_map(
+        credentials_by_key or {},
+        [
+            device.device_id,
+            getattr(cfg, "identifier", "") or "",
+            getattr(ap_service, "identifier", "") or "",
+            props.get("deviceid", ""),
+            device.host,
+        ],
+    )
+    if explicit:
+        cfg.set_credentials(Protocol.AirPlay, explicit)
+        return "paired", access_info
+    if mapped:
+        cfg.set_credentials(Protocol.AirPlay, mapped)
+        return "paired", access_info
+    if getattr(ap_service, "credentials", None):
+        return "paired", access_info
+
+    if access_info["access_control"] in ("current_user", "home_only", "password", "pin_required"):
+        raise AirPlayAuthBlockedError(
+            format_airplay_auth_error(device.name, access_info, auth_mode="none")
+        )
+
+    is_ap2 = False
+    try:
+        is_ap2 = (get_protocol_version(ap_service, AirPlayVersion.Auto)
+                  == AirPlayMajorVersion.AirPlayV2)
+    except Exception:
+        is_ap2 = False
+    if not is_ap2:
+        try:
+            is_ap2 = extract_credentials(ap_service) == TRANSIENT_CREDENTIALS
+        except Exception:
+            is_ap2 = False
+    if is_ap2:
+        # Workaround for pyatv 0.18.0: AirPlayStream.create_airplay_protocol() calls
+        # parse_credentials(service.credentials) instead of extract_credentials(service).
+        cfg.set_credentials(Protocol.AirPlay, str(TRANSIENT_CREDENTIALS))
+        return "transient", access_info
+    return "none", access_info
+
+
+async def _pyatv_load_default_storage(loop):
+    try:
+        from pyatv.storage.file_storage import FileStorage
+        storage = FileStorage.default_storage(loop)
+        await storage.load()
+        return storage
+    except Exception:
+        return None
+
+
+async def _pyatv_find_config(loop, device: AirPlayDevice, storage=None):
+    import pyatv
+    from pyatv.const import Protocol
+
+    atvs = await pyatv.scan(loop, hosts=[device.host], timeout=4, storage=storage)
+    if not atvs:
+        all_atvs = await pyatv.scan(loop, timeout=4, storage=storage)
+        target_id = device.device_id.strip().lower()
+        target_name = device.name.strip().lower()
+        matches = []
+        for cfg in all_atvs:
+            addr_match = str(getattr(cfg, "address", "")) == device.host
+            ids = {str(x).strip().lower() for x in (getattr(cfg, "all_identifiers", None) or [])}
+            ap_svc = cfg.get_service(Protocol.AirPlay)
+            if ap_svc is not None:
+                did = str((ap_svc.properties or {}).get("deviceid", "")).strip().lower()
+                if did:
+                    ids.add(did)
+            id_match = bool(target_id and target_id in ids)
+            name_match = bool(target_name and str(getattr(cfg, "name", "")).strip().lower() == target_name)
+            if addr_match or id_match or name_match:
+                matches.append(cfg)
+        atvs = matches
+    if not atvs:
+        raise RuntimeError(f"AirPlay device {device.name} ({device.host}) not found via pyatv")
+
+    target_id = device.device_id.strip().lower()
+
+    def _score(cfg) -> tuple[int, int, int]:
+        ap_svc = cfg.get_service(Protocol.AirPlay)
+        has_ap = 1 if ap_svc is not None else 0
+        id_hit = 0
+        port_hit = 0
+        if ap_svc is not None:
+            did = str((ap_svc.properties or {}).get("deviceid", "")).strip().lower()
+            if target_id and did == target_id:
+                id_hit = 1
+            if ap_svc.port == device.port:
+                port_hit = 1
+        return (has_ap, id_hit, port_hit)
+
+    return max(atvs, key=_score)
+
+
 @dataclass
 class AirPlayDevice:
     name: str
@@ -5253,6 +5488,9 @@ class AirPlayDevice:
     device_id: str = ""
     airplay2: bool = False
     instance: str = ""
+    access_control: str = ""
+    requires_password: bool = False
+    pairing_required: bool = False
 
     def addr_str(self) -> str:
         host = f"[{self.host}]" if ":" in self.host else self.host
@@ -5266,7 +5504,18 @@ class AirPlayDevice:
         if self.name != addr and self.name != self.host:
             meta.append(addr)
         suffix = f" ({' · '.join(meta)})" if meta else ""
-        tag = " [AirPlay 2]" if self.airplay2 else ""
+        if self.access_control == "current_user":
+            tag = " [AirPlay 2 · Current User only]"
+        elif self.access_control == "home_only":
+            tag = " [AirPlay 2 · HomeKit only]"
+        elif self.access_control == "password" or self.requires_password:
+            tag = " [AirPlay 2 · Password]"
+        elif self.access_control == "pin_required" or self.pairing_required:
+            tag = " [AirPlay 2 · PIN]"
+        elif self.airplay2:
+            tag = " [AirPlay 2]"
+        else:
+            tag = ""
         return f"{self.name}{suffix}{tag}"
 
     def picker_label(self) -> str:
@@ -5384,6 +5633,7 @@ def _lookup_airplay_instance(instance: str, timeout: float = 2.0) -> Optional[Ai
     except ValueError:
         srcvers_major = 0
     airplay2 = bool(txt.get("pk")) or srcvers_major >= 360
+    access_info = classify_airplay_access(txt, txt.get("model", ""))
     return AirPlayDevice(
         name=instance,
         host=ip,
@@ -5392,6 +5642,9 @@ def _lookup_airplay_instance(instance: str, timeout: float = 2.0) -> Optional[Ai
         device_id=txt.get("deviceid", ""),
         airplay2=airplay2,
         instance=instance,
+        access_control=access_info["access_control"],
+        requires_password=access_info["requires_password"],
+        pairing_required=access_info["pairing_required"],
     )
 
 
@@ -5495,24 +5748,66 @@ def pair_airplay_pyatv(device: AirPlayDevice, store: PresetStore, pin_prompt_fn,
         import pyatv
         from pyatv.const import Protocol
         loop = asyncio.get_running_loop()
-        atvs = await pyatv.scan(loop, hosts=[device.host], timeout=4)
-        if not atvs:
-            return False, f"Couldn't find AirPlay device at {device.host} via pyatv."
-        cfg = atvs[0]
-        pairing = await pyatv.pair(cfg, Protocol.AirPlay, loop)
+        storage = await _pyatv_load_default_storage(loop)
         try:
-            await pairing.begin()
+            cfg = await _pyatv_find_config(loop, device, storage=storage)
+        except Exception as e:
+            return False, str(e)
+        ap_service = cfg.get_service(Protocol.AirPlay)
+        if ap_service is None:
+            return False, f"No AirPlay service advertised by {device.name} ({device.host})."
+        access_info = classify_airplay_access(ap_service.properties or {}, device.model)
+        if access_info["access_control"] in ("current_user", "home_only", "password"):
+            return False, format_airplay_auth_error(device.name, access_info, auth_mode="pair")
+        pairing = await pyatv.pair(cfg, Protocol.AirPlay, loop, storage=storage)
+        try:
+            try:
+                await pairing.begin()
+            except Exception as e:
+                ename = type(e).__name__
+                if ename in ("AuthenticationError", "InvalidCredentialsError", "PairingError"):
+                    return False, format_airplay_auth_error(
+                        device.name, access_info, auth_mode="pair", raw_err=_short_error(e)
+                    )
+                raise
             if pairing.device_provides_pin:
                 pin = pin_prompt_fn()
                 if not pin:
                     return False, "Pairing cancelled."
-                pairing.pin(pin)
-            await pairing.finish()
+                pin_s = str(pin).strip()
+                if not pin_s.isdigit():
+                    return False, "AirPlay PIN must be digits only."
+                pairing.pin(int(pin_s))
+            else:
+                pin = pin_prompt_fn()
+                if pin and str(pin).strip().isdigit():
+                    pairing.pin(int(str(pin).strip()))
+                else:
+                    generated = secrets.randbelow(9000) + 1000
+                    if log:
+                        log(f"AirPlay pairing PIN for {device.name}: {generated:04d}")
+                    pairing.pin(generated)
+            try:
+                await pairing.finish()
+            except Exception as e:
+                ename = type(e).__name__
+                if ename in ("AuthenticationError", "InvalidCredentialsError", "PairingError"):
+                    return False, format_airplay_auth_error(
+                        device.name, access_info, auth_mode="pair", raw_err=_short_error(e)
+                    )
+                raise
             if not pairing.has_paired:
                 return False, "AirPlay pairing did not complete."
             cred = pairing.service.credentials or ""
+            canonical_key = (
+                str((ap_service.properties or {}).get("deviceid", "")).strip()
+                or str(getattr(cfg, "identifier", "") or "").strip()
+                or device.cred_key()
+            )
+            if not device.device_id and canonical_key and canonical_key != device.host:
+                device.device_id = canonical_key
             if cred:
-                store.set_airplay_credential(device.cred_key(), cred)
+                store.set_airplay_credential(canonical_key, cred)
             return True, f"Paired with {device.name}."
         finally:
             with contextlib.suppress(Exception):
@@ -5530,10 +5825,14 @@ def pair_airplay_pyatv(device: AirPlayDevice, store: PresetStore, pin_prompt_fn,
 class AirPlaySession:
     """Direct terminal AirPlay session: pure-stdlib AirPlay 1 HTTP or optional pyatv AirPlay 2."""
 
-    def __init__(self, device: AirPlayDevice, log, credential: str = ""):
+    def __init__(self, device: AirPlayDevice, log, credential: str = "",
+                 credentials_by_key: Optional[Mapping[str, str]] = None):
         self.device = device
         self.log = log
         self.credential = (credential or "").strip()
+        self.credentials_by_key: dict[str, str] = (
+            dict(credentials_by_key) if credentials_by_key else {}
+        )
         self.session_id = str(uuid.uuid4())
         self.use_pyatv = has_pyatv() and (bool(self.credential) or not device.is_loopback())
         self.backend = "AirPlay 2 (pyatv)" if self.use_pyatv else "AirPlay 1"
@@ -5679,75 +5978,153 @@ class AirPlaySession:
                                 self.state = "PLAYING"
 
     def _run_pyatv(self, stream_url: str) -> None:
+        access_info: dict[str, Any] = classify_airplay_access({}, self.device.model)
+        auth_mode = ""
+
         async def _main():
+            nonlocal access_info, auth_mode
             import pyatv
-            from pyatv.const import Protocol
+            from pyatv.const import FeatureName, FeatureState
             loop = asyncio.get_running_loop()
-            atvs = await pyatv.scan(loop, hosts=[self.device.host], timeout=4)
-            if not atvs:
-                raise RuntimeError(f"AirPlay device {self.device.host} not found via pyatv")
-            cfg = atvs[0]
-            if self.credential:
-                cfg.set_credentials(Protocol.AirPlay, self.credential)
-            atv = await pyatv.connect(cfg, loop)
+            storage = await _pyatv_load_default_storage(loop)
+            cfg = await _pyatv_find_config(loop, self.device, storage=storage)
+            auth_mode, access_info = _resolve_pyatv_airplay_credentials(
+                cfg,
+                self.device,
+                explicit_cred=self.credential,
+                credentials_by_key=self.credentials_by_key,
+            )
+            atv = await pyatv.connect(cfg, loop, storage=storage)
+            play_task = None
+            warned_rc = False
             try:
                 with self._lock:
-                    self.connected = True
-                    self.state = "PLAYING"
-                    self.current_time = 0.0
-                    self._pos_updated_at = time.monotonic()
-                await atv.stream.play_url(stream_url)
-                self.log(f"AirPlay 2 (pyatv) playing on {self.device.name}")
+                    self.connected = False
+                    self.state = "Authenticating"
+                play_task = asyncio.create_task(atv.stream.play_url(stream_url))
+                # Give immediate auth/RTSP rejections a short window before reporting PLAYING.
+                deadline = time.monotonic() + 0.6
+                while not play_task.done() and not self._stop_event.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                if play_task.done():
+                    play_task.result()
+                    with self._lock:
+                        self.connected = False
+                        self.state = "Stopped"
+                    self.log(f"AirPlay 2 (pyatv, {auth_mode}) playback ended on {self.device.name}")
+                    return
+                if not self._stop_event.is_set():
+                    with self._lock:
+                        self.connected = True
+                        self.state = "PLAYING"
+                        self.current_time = 0.0
+                        self.playback_rate = 1.0
+                        self._pos_updated_at = time.monotonic()
+                    self.log(f"AirPlay 2 (pyatv, {auth_mode}) playing on {self.device.name}")
+
                 while not self._stop_event.is_set():
+                    if play_task.done():
+                        play_task.result()
+                        with self._lock:
+                            self.connected = False
+                            self.state = "Stopped"
+                        self.log(f"AirPlay 2 (pyatv, {auth_mode}) playback ended on {self.device.name}")
+                        break
                     with self._cmd_lock:
-                        pending = list(self._cmds)
+                        pending_cmds = list(self._cmds)
                         self._cmds.clear()
-                    for cmd, val in pending:
+                    for cmd, val in pending_cmds:
                         with contextlib.suppress(Exception):
                             if cmd == "pause":
-                                await atv.remote_control.pause()
-                                with self._lock:
-                                    self.state = "PAUSED"
-                                    self.playback_rate = 0.0
+                                if atv.features.in_state(FeatureState.Available, FeatureName.Pause):
+                                    await atv.remote_control.pause()
+                                    with self._lock:
+                                        self.state = "PAUSED"
+                                        self.playback_rate = 0.0
+                                elif not warned_rc:
+                                    warned_rc = True
+                                    self.log("AirPlay target doesn't support remote pause/seek/volume via pyatv (only Stop)")
                             elif cmd == "play":
-                                await atv.remote_control.play()
-                                with self._lock:
-                                    self.state = "PLAYING"
-                                    self.playback_rate = 1.0
+                                if atv.features.in_state(FeatureState.Available, FeatureName.Play):
+                                    await atv.remote_control.play()
+                                    with self._lock:
+                                        self.state = "PLAYING"
+                                        self.playback_rate = 1.0
+                                elif not warned_rc:
+                                    warned_rc = True
+                                    self.log("AirPlay target doesn't support remote pause/seek/volume via pyatv (only Stop)")
                             elif cmd == "seek":
-                                await atv.remote_control.set_position(int(max(0, val)))
-                                with self._lock:
-                                    self.current_time = max(0.0, val)
-                                    self._pos_updated_at = time.monotonic()
+                                if atv.features.in_state(FeatureState.Available, FeatureName.SetPosition):
+                                    await atv.remote_control.set_position(int(max(0, val)))
+                                    with self._lock:
+                                        self.current_time = max(0.0, val)
+                                        self._pos_updated_at = time.monotonic()
+                                elif not warned_rc:
+                                    warned_rc = True
+                                    self.log("AirPlay target doesn't support remote pause/seek/volume via pyatv (only Stop)")
                             elif cmd == "vol_up":
-                                await atv.audio.volume_up()
+                                if atv.features.in_state(FeatureState.Available, FeatureName.VolumeUp):
+                                    await atv.audio.volume_up()
+                                elif not warned_rc:
+                                    warned_rc = True
+                                    self.log("AirPlay target doesn't support remote pause/seek/volume via pyatv (only Stop)")
                             elif cmd == "vol_down":
-                                await atv.audio.volume_down()
+                                if atv.features.in_state(FeatureState.Available, FeatureName.VolumeDown):
+                                    await atv.audio.volume_down()
+                                elif not warned_rc:
+                                    warned_rc = True
+                                    self.log("AirPlay target doesn't support remote pause/seek/volume via pyatv (only Stop)")
+                    if atv.features.in_state(FeatureState.Available, FeatureName.Position):
+                        with contextlib.suppress(Exception):
+                            playing = await atv.metadata.playing()
+                            if playing:
+                                with self._lock:
+                                    if playing.position is not None:
+                                        self.current_time = float(playing.position)
+                                        self._pos_updated_at = time.monotonic()
+                                    if playing.total_time is not None:
+                                        self.duration = float(playing.total_time)
+                                    st_name = str(getattr(playing.device_state, "name", "")).upper()
+                                    if st_name in ("PLAYING", "PAUSED", "LOADING"):
+                                        self.state = st_name
+                                        self.playback_rate = 1.0 if st_name == "PLAYING" else 0.0
+                    await asyncio.sleep(0.25)
+
+                if self._stop_event.is_set():
                     with contextlib.suppress(Exception):
-                        playing = await atv.metadata.playing()
-                        if playing:
-                            with self._lock:
-                                if playing.position is not None:
-                                    self.current_time = float(playing.position)
-                                    self._pos_updated_at = time.monotonic()
-                                if playing.total_time is not None:
-                                    self.duration = float(playing.total_time)
-                                st_name = str(getattr(playing.device_state, "name", "")).upper()
-                                if st_name in ("PLAYING", "PAUSED", "LOADING"):
-                                    self.state = st_name
-                                    self.playback_rate = 1.0 if st_name == "PLAYING" else 0.0
-                    await asyncio.sleep(0.5)
-                with contextlib.suppress(Exception):
-                    await atv.remote_control.stop()
+                        await atv.remote_control.stop()
+                    if play_task is not None and not play_task.done():
+                        play_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await play_task
             finally:
+                if play_task is not None and not play_task.done():
+                    play_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await play_task
                 with contextlib.suppress(Exception):
-                    atv.close()
+                    pending = atv.close()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
 
         try:
             asyncio.run(_main())
+        except AirPlayAuthBlockedError as e:
+            msg = str(e)
+            with self._lock:
+                self.connected = False
+                self.state = "Error"
+                self.error = msg
+            self.log(f"WARNING {msg}")
         except Exception as e:
-            msg = (f"AirPlay 2 (pyatv) error: {_short_error(e)} — "
-                   "press 'o' to use Safari AirPlay")
+            ename = type(e).__name__
+            if ename in ("AuthenticationError", "InvalidCredentialsError", "PairingError"):
+                msg = format_airplay_auth_error(
+                    self.device.name, access_info, auth_mode=auth_mode, raw_err=_short_error(e)
+                )
+            else:
+                msg = (f"AirPlay 2 (pyatv) error: {_short_error(e)} — "
+                       "press 'o' to use Safari AirPlay")
             with self._lock:
                 self.connected = False
                 self.state = "Error"
@@ -5857,12 +6234,16 @@ class RelayServer:
     def __init__(self, mode: str, src: JellyfinSource, log,
                  cast_device: Optional[CastDevice] = None,
                  airplay_device: Optional[AirPlayDevice] = None,
-                 airplay_credential: str = ""):
+                 airplay_credential: str = "",
+                 airplay_credentials: Optional[Mapping[str, str]] = None):
         self.mode, self.src, self.log = mode, src, log
         self.cast_device: Optional[CastDevice] = cast_device
         self.cast_session: Optional[CastSession] = None
         self.airplay_device: Optional[AirPlayDevice] = airplay_device
         self.airplay_credential: str = airplay_credential
+        self.airplay_credentials: dict[str, str] = (
+            dict(airplay_credentials) if airplay_credentials else {}
+        )
         self.airplay_session: Optional[AirPlaySession] = None
         self.lan_ip = get_lan_ip()
         if mode == "airplay" and not self.lan_ip and not (airplay_device and airplay_device.is_loopback()):
@@ -5988,13 +6369,21 @@ class RelayServer:
     def airplay_stream_url(self, device: AirPlayDevice) -> str:
         return f"{self.airplay_base_for(device)}{self.src.prefix}master.m3u8"
 
-    def start_airplay(self, device: AirPlayDevice, credential: str = "") -> None:
+    def start_airplay(self, device: AirPlayDevice, credential: str = "",
+                      credentials_by_key: Optional[Mapping[str, str]] = None) -> None:
         self.stop_airplay()
         self.airplay_device = device
         self.airplay_credential = credential
+        if credentials_by_key is not None:
+            self.airplay_credentials = dict(credentials_by_key)
         if self.hls_buffer is not None:
             self.hls_buffer.start()
-        session = AirPlaySession(device, self.log, credential=credential)
+        session = AirPlaySession(
+            device,
+            self.log,
+            credential=credential,
+            credentials_by_key=self.airplay_credentials,
+        )
         self.airplay_session = session
         session.start_playback(
             stream_url=self.airplay_stream_url(device),
@@ -6072,7 +6461,8 @@ class RelayServer:
                 self.log(f"WARNING couldn't start Mac HDR transcoder: {e}")
         if self.mode == "airplay":
             if self.airplay_device is not None:
-                self.start_airplay(self.airplay_device, self.airplay_credential)
+                self.start_airplay(self.airplay_device, self.airplay_credential,
+                                   credentials_by_key=self.airplay_credentials)
             else:
                 open_in_safari(self.player_url)
         elif self.mode == "cast" and self.cast_device is not None:
@@ -7430,6 +7820,19 @@ class TUI:
                 return "disconnect"
             return devices[idx]
 
+    def _pair_airplay_device(self, target: AirPlayDevice, bg_draw=None) -> tuple[bool, str]:
+        self.busy(f"Starting AirPlay pairing with {target.name}…", bg_draw=bg_draw)
+        return pair_airplay_pyatv(
+            target,
+            self.store,
+            lambda: self.prompt_text(
+                f"AirPlay PIN for {target.name}",
+                "",
+                "Enter the 4-digit PIN shown on the device (Esc to cancel)",
+                bg_draw=bg_draw,
+            ),
+        )
+
     def pick_airplay_device(self, allow_disconnect: bool = False, bg_draw=None):
         while True:
             self.busy("Scanning local network for AirPlay devices…", bg_draw=bg_draw)
@@ -7440,6 +7843,10 @@ class TUI:
             opts.append("↻  Scan again…")
             manual_idx = len(opts)
             opts.append("Enter AirPlay IP address manually…")
+            pair_idx = -1
+            if has_pyatv():
+                pair_idx = len(opts)
+                opts.append("Pair / Re-pair an AirPlay 2 device…")
             disconnect_idx = -1
             if allow_disconnect:
                 disconnect_idx = len(opts)
@@ -7474,25 +7881,59 @@ class TUI:
                 if text is not None:
                     return parse_airplay_target(text)
                 continue
+            if idx == pair_idx:
+                target_dev: Optional[AirPlayDevice] = None
+                if devices:
+                    p_opts = [d.picker_label() for d in devices] + ["Enter AirPlay IP address manually…"]
+                    p_idx = self.pick("Pair / Re-pair AirPlay 2 device", p_opts, 0, bg_draw=bg_draw)
+                    if p_idx is None:
+                        continue
+                    if p_idx < len(devices):
+                        target_dev = devices[p_idx]
+                if target_dev is None:
+                    initial = self.airplay_device.addr_str() if self.airplay_device else ""
+                    text = self.prompt_text(
+                        "AirPlay IP address to pair",
+                        initial,
+                        "e.g. 192.168.1.50 or 192.168.1.50:7000",
+                        _validator(parse_airplay_target),
+                        bg_draw=bg_draw,
+                    )
+                    if text is None:
+                        continue
+                    target_dev = parse_airplay_target(text)
+                ok, msg = self._pair_airplay_device(target_dev, bg_draw=bg_draw)
+                self.flash(msg, "ok" if ok else "warn")
+                if ok:
+                    return target_dev
+                continue
             if idx == disconnect_idx:
                 return "disconnect"
             chosen = devices[idx - 1]
-            if (chosen.airplay2 and has_pyatv()
-                    and not self.store.get_airplay_credential(chosen.cred_key())):
-                if self.confirm("Pair AirPlay 2 TV?",
-                                f"{chosen.name} appears to use AirPlay 2.\n"
+            if chosen.access_control in ("current_user", "home_only", "password"):
+                detail_msg = format_airplay_auth_error(
+                    chosen.name,
+                    classify_airplay_access(
+                        {
+                            "act": "2" if chosen.access_control == "current_user" else "0",
+                            "acl": "1" if chosen.access_control == "home_only" else "0",
+                            "pw": "true" if chosen.access_control == "password" else "false",
+                            "model": chosen.model,
+                        },
+                        chosen.model,
+                    ),
+                    auth_mode="none",
+                )
+                if self.confirm("Restricted AirPlay Receiver",
+                                f"{detail_msg}\n\nSwitch to Safari AirPlay instead?"):
+                    return "safari"
+                return chosen
+            if (chosen.pairing_required and has_pyatv()
+                    and not self.store.find_airplay_credential([chosen.device_id, chosen.host])):
+                if self.confirm("Pair AirPlay 2 device?",
+                                f"{chosen.name} requires a pairing PIN.\n"
                                 "Pair with a 4-digit PIN now using pyatv?"):
-                    self.busy(f"Starting AirPlay pairing with {chosen.name}…", bg_draw=bg_draw)
-                    ok, msg = pair_airplay_pyatv(
-                        chosen,
-                        self.store,
-                        lambda: self.prompt_text(
-                            f"AirPlay PIN for {chosen.name}",
-                            "",
-                            "Enter the 4-digit PIN shown on your TV",
-                            bg_draw=bg_draw,
-                        ),
-                    )
+                    ok, msg = self._pair_airplay_device(chosen, bg_draw=bg_draw)
                     self.flash(msg, "ok" if ok else "warn")
             return chosen
 
@@ -7524,7 +7965,9 @@ class TUI:
                 pass
         target_cast = self.cast_device if self.mode == "cast" else None
         target_ap = self.airplay_device if self.mode == "airplay" else None
-        ap_cred = self.store.get_airplay_credential(target_ap.cred_key()) if target_ap else ""
+        ap_cred = (self.store.find_airplay_credential([target_ap.device_id, target_ap.host])
+                   if target_ap else "")
+        ap_creds = self.store.airplay_credentials_copy() if target_ap else {}
         settings = replace(self.settings)
         src = JellyfinSource(
             base_url, item_id, settings, api_key,
@@ -7543,7 +7986,8 @@ class TUI:
         self.busy("Starting the relay…")
         try:
             server = RelayServer(self.mode, src, log, cast_device=target_cast,
-                                 airplay_device=target_ap, airplay_credential=ap_cred)
+                                 airplay_device=target_ap, airplay_credential=ap_cred,
+                                 airplay_credentials=ap_creds)
         except OSError as e:
             alt = find_free_port(settings.port) if e.errno == errno.EADDRINUSE else None
             if alt and self.confirm(
@@ -7556,7 +8000,8 @@ class TUI:
                 self.busy(f"Starting the relay on port {alt}…")
                 try:
                     server = RelayServer(self.mode, src, log, cast_device=target_cast,
-                                         airplay_device=target_ap, airplay_credential=ap_cred)
+                                         airplay_device=target_ap, airplay_credential=ap_cred,
+                                         airplay_credentials=ap_creds)
                 except (OSError, RuntimeError) as e2:
                     self.alert("Can't start", str(e2))
                     return
@@ -7648,8 +8093,12 @@ class TUI:
                         if not server.lan_ip and not picked.is_loopback():
                             server.log("WARNING couldn't detect this Mac's Wi-Fi IP for AirPlay")
                         else:
-                            cred = self.store.get_airplay_credential(picked.cred_key())
-                            server.start_airplay(picked, credential=cred)
+                            cred = self.store.find_airplay_credential([picked.device_id, picked.host])
+                            server.start_airplay(
+                                picked,
+                                credential=cred,
+                                credentials_by_key=self.store.airplay_credentials_copy(),
+                            )
                 elif server.cast_session is not None:
                     if ch in (" ", "p", "P"):
                         server.cast_session.toggle_pause()
@@ -8085,7 +8534,7 @@ def cli_cast_scan() -> None:
 def cli_airplay_scan() -> None:
     print("Scanning local network for AirPlay devices...")
     devices = discover_airplay_devices(timeout=3.0)
-    pyatv_note = ("pyatv installed (AirPlay 2 pairing available)"
+    pyatv_note = ("pyatv installed (AirPlay 2 transient auth + --airplay-pair available)"
                   if has_pyatv()
                   else "pyatv not installed (AirPlay 1 direct + Safari; run 'pip3 install pyatv' for AirPlay 2)")
     if not devices:
@@ -8097,6 +8546,37 @@ def cli_airplay_scan() -> None:
     for d in devices:
         print(f"  - {d.display_label()}")
     print(f"\nBackend: {pyatv_note}")
+    if has_pyatv():
+        print(f"Tip: pair a PIN-protected device with: {APP_NAME} --airplay-pair NAME_OR_IP")
+
+
+def cli_airplay_pair(spec: str, store: PresetStore) -> None:
+    raw = (spec or "").strip()
+    if not raw or raw.lower() == "safari":
+        sys.exit("Error: --airplay-pair requires a device name or IP address (not 'safari').")
+    if not has_pyatv():
+        sys.exit("Error: pyatv is required for AirPlay 2 pairing. Install it with:\n"
+                 "  pip3 install pyatv")
+    try:
+        device = resolve_airplay_device(raw)
+    except ValueError as e:
+        sys.exit(f"Error: {e}")
+    if device is None:
+        sys.exit("Error: --airplay-pair requires a device name or IP address (not 'safari').")
+    print(f"Pairing with {device.display_label()}...")
+
+    def _prompt_pin() -> Optional[str]:
+        try:
+            entered = input("Enter the 4-digit AirPlay PIN shown on the device "
+                            "(leave empty to cancel): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        return entered or None
+
+    ok, msg = pair_airplay_pyatv(device, store, _prompt_pin)
+    print(msg)
+    if not ok:
+        sys.exit(1)
 
 
 def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore,
@@ -8125,10 +8605,13 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     def log(message):
         sys.stderr.write(f"  {time.strftime('%H:%M:%S')}  {message}\n")
 
-    ap_cred = store.get_airplay_credential(airplay_device.cred_key()) if airplay_device else ""
+    ap_cred = (store.find_airplay_credential([airplay_device.device_id, airplay_device.host])
+               if airplay_device else "")
+    ap_creds = store.airplay_credentials_copy() if airplay_device else {}
     try:
         server = RelayServer(mode, src, log, cast_device=cast_device,
-                             airplay_device=airplay_device, airplay_credential=ap_cred)
+                             airplay_device=airplay_device, airplay_credential=ap_cred,
+                             airplay_credentials=ap_creds)
     except OSError as e:
         sys.exit(f"Error: can't listen on port {settings.port} ({e.strerror or e}). "
                  "Is another relay already running? Try --port.")
@@ -8243,6 +8726,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="scan the local network for Google Cast devices and exit")
     g.add_argument("--airplay-scan", action="store_true",
                    help="scan the local network for AirPlay devices and exit")
+    g.add_argument("--airplay-pair", metavar="NAME_OR_IP",
+                   help="pair with an AirPlay 2 device via pyatv and save credentials")
     g.add_argument("--search", metavar="QUERY",
                    help="search your Jellyfin library and exit")
     g.add_argument("--set-server", type=_argtype(parse_server_url), metavar="URL",
@@ -8286,6 +8771,9 @@ def main() -> None:
         cli_airplay_scan()
         return
     store = PresetStore()
+    if args.airplay_pair is not None:
+        cli_airplay_pair(args.airplay_pair, store)
+        return
     if args.set_server is not None:
         store.set_server_url(args.set_server)
         if store.server_url:

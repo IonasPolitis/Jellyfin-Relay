@@ -6,7 +6,7 @@ A zero-dependency Python terminal app and HTTP relay for streaming a single Jell
 
 - **Full-screen curses TUI & headless CLI** — run `jellyfin-relay` for the interactive interface or pass a URL and flags for scripting.
 - **Google Cast (Chromecast / Google TV)** — zero-dependency pure-stdlib CASTV2 TLS client with macOS `/usr/bin/dns-sd` discovery, manual IP fallback, 20-second disk pre-buffer delay (`--cast-prebuffer SECS`), lowercase official `fmp4`/`ts`/`mpeg2_ts` wire hints, CORS-enabled HLS relay, sidecar WebVTT subtitles, live playback state, and remote controls (`Space` play/pause, `←`/`→` seek ±15 s, `+`/`-` volume, `m` mute, `g` switch/cast on the fly).
-- **Terminal AirPlay (direct or Safari)** — zero-dependency `_airplay._tcp` discovery (`--airplay-scan`), pure-stdlib AirPlay 1 HTTP control (`POST /play`, `/rate`, `/scrub`, `/stop`, `/playback-info` plist), optional `pip3 install pyatv` for AirPlay 2 4-digit PIN pairing (saved in `presets.json`), and instant Safari AirPlay fallback (`o`).
+- **Terminal AirPlay (direct or Safari)** — zero-dependency `_airplay._tcp` discovery (`--airplay-scan`) with access-control badges, pure-stdlib AirPlay 1 HTTP control (`POST /play`, `/rate`, `/scrub`, `/stop`, `/playback-info` plist), optional `pip3 install pyatv` for AirPlay 2 with automatic HAP transient auth (working around `pyatv 0.18.0`'s `play_url` credential bug), `~/.pyatv.conf` loading, `--airplay-pair` / TUI Pair & Re-pair (saved in `presets.json`), and instant Safari AirPlay fallback (`o`). Note: when targeting a macOS AirPlay Receiver, set **System Settings → General → AirDrop & Handoff → AirPlay Receiver → Allow AirPlay for** to **Anyone on the same network** (no password); macOS `"Current User"` mode only allows Apple's private same-Apple-ID auth (use Safari `o`).
 - **Mode-aware codec restrictions** — enforces known receiver limits automatically in Google Cast and AirPlay modes (keeping URL / VLC mode unrestricted).
 - **Built-in Jellyfin library search & Web UI URL parsing** — paste a stream/download/Web UI URL or search your server directly.
 - **Disk-backed download-ahead buffer** — buffers media to disk (`~/.jellyfin-relay/cache`, auto-cleaned on exit) with configurable look-ahead and download rate limits, plus a live proxy mode (`--no-buffer` / `--buffer live`).
@@ -116,6 +116,7 @@ jellyfin-relay "https://jellyfin.example.com/Items/<ITEM_ID>/Download" --cast-de
 | --- | --- |
 | `--cast-scan` | Scan the local network for Google Cast devices and exit |
 | `--airplay-scan` | Scan the local network for AirPlay devices and exit |
+| `--airplay-pair NAME_OR_IP` | Pair with an AirPlay 2 device via `pyatv` and save credentials |
 | `--search QUERY` | Search your Jellyfin library and exit |
 | `--tracks` | List the URL's audio and subtitle tracks and exit |
 | `--list-presets` | Show saved presets, server URL, and API key status |

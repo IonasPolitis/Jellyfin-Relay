@@ -955,8 +955,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.10'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.10",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.11'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.11",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -2551,6 +2551,278 @@ def main():
             )
         finally:
             mock_cast.close()
+
+        # ================================================================
+        # 12) v2.11 pyatv AirPlay 2 auth, transient fallback & macOS diagnostics
+        # ================================================================
+        # 12a) classify_airplay_access() & AirPlayDevice.display_label()
+        c_act2 = jf_mod.classify_airplay_access({"act": "2", "model": "Mac15,6"})
+        c_acl1 = jf_mod.classify_airplay_access({"acl": "1", "model": "AppleTV14,1"})
+        c_pw_t = jf_mod.classify_airplay_access({"pw": "true", "model": "Mac15,6"})
+        c_pw_f = jf_mod.classify_airplay_access({"flags": "0x80", "model": "AppleTV6,2"})
+        c_pin_200 = jf_mod.classify_airplay_access({"flags": "0x200", "model": "AppleTV6,2"})
+        c_pin_8 = jf_mod.classify_airplay_access({"sf": "0x8", "model": "AppleTV6,2"})
+        c_open_mac = jf_mod.classify_airplay_access({"act": "0", "acl": "0", "pw": "false", "model": "Mac15,6"})
+        d_act2 = jf_mod.AirPlayDevice(
+            name="Office Mac", host="192.168.1.40", model="Mac15,6", airplay2=True,
+            access_control=c_act2["access_control"],
+        )
+        d_acl1 = jf_mod.AirPlayDevice(
+            name="Living Room", host="192.168.1.41", model="AppleTV14,1", airplay2=True,
+            access_control=c_acl1["access_control"],
+        )
+        d_pw = jf_mod.AirPlayDevice(
+            name="Den Mac", host="192.168.1.42", model="Mac15,6", airplay2=True,
+            access_control=c_pw_t["access_control"], requires_password=True,
+        )
+        d_pin = jf_mod.AirPlayDevice(
+            name="Bedroom TV", host="192.168.1.43", model="AppleTV6,2", airplay2=True,
+            access_control=c_pin_200["access_control"], pairing_required=True,
+        )
+        d_open = jf_mod.AirPlayDevice(
+            name="Open Mac", host="192.168.1.44", model="Mac15,6", airplay2=True,
+            access_control=c_open_mac["access_control"],
+        )
+        check(
+            "12a) classify_airplay_access() & display_label() flag act=2, acl=1, pw/0x80, 0x200/0x8 & open Mac",
+            c_act2["access_control"] == "current_user" and c_act2["is_mac"]
+            and c_acl1["access_control"] == "home_only" and not c_acl1["is_mac"]
+            and c_pw_t["access_control"] == "password" and c_pw_t["requires_password"]
+            and c_pw_f["access_control"] == "password" and c_pw_f["requires_password"]
+            and c_pin_200["access_control"] == "pin_required" and c_pin_200["pairing_required"]
+            and c_pin_8["access_control"] == "pin_required" and c_pin_8["pairing_required"]
+            and c_open_mac["access_control"] == "open" and c_open_mac["is_mac"]
+            and "[AirPlay 2 · Current User only]" in d_act2.display_label()
+            and "[AirPlay 2 · HomeKit only]" in d_acl1.display_label()
+            and "[AirPlay 2 · Password]" in d_pw.display_label()
+            and "[AirPlay 2 · PIN]" in d_pin.display_label()
+            and d_open.display_label().endswith("[AirPlay 2]"),
+            f"labels={[d_act2.display_label(), d_acl1.display_label(), d_pw.display_label(), d_pin.display_label(), d_open.display_label()]}",
+        )
+
+        # 12b) _resolve_pyatv_airplay_credentials() & PresetStore.find_airplay_credential()
+        import asyncio as _asyncio
+        import ipaddress as _ipaddress
+        from unittest.mock import patch as _patch
+        import pyatv as _pyatv
+        from pyatv.conf import AppleTV as _AppleTV, ManualService as _ManualService
+        from pyatv.const import FeatureName as _FeatureName, FeatureState as _FeatureState, Protocol as _Protocol
+        from pyatv.exceptions import AuthenticationError as _AuthError
+
+        def _make_ap_cfg(host="192.168.1.50", name="Test AirPlay", device_id="AA:BB:CC:DD:EE:FF",
+                         props=None, cred=None):
+            cfg = _AppleTV(_ipaddress.IPv4Address(host), name)
+            svc = _ManualService(device_id, _Protocol.AirPlay, 7000, props or {}, credentials=cred)
+            cfg.add_service(svc)
+            return cfg
+
+        home_12b = make_home()
+        pstore_12b = jf_mod.PresetStore(home_12b / "presets.json")
+        pstore_12b.set_airplay_credential("aa:bb:cc:dd:ee:ff", "SAVEDCRED1")
+        found_ci = pstore_12b.find_airplay_credential(["192.168.1.50", "AA:BB:CC:DD:EE:FF"])
+
+        # Open AirPlay 2 -> injects TRANSIENT_CREDENTIALS string
+        cfg_open_ap2 = _make_ap_cfg(props={"features": "0x4A7FFFF7,0x1C340", "model": "Mac15,6",
+                                           "deviceid": "11:22:33:44:55:66"})
+        dev_open_ap2 = jf_mod.AirPlayDevice(name="Open Mac", host="192.168.1.50", model="Mac15,6")
+        mode_tr, _ = jf_mod._resolve_pyatv_airplay_credentials(cfg_open_ap2, dev_open_ap2)
+        cred_tr = cfg_open_ap2.get_service(_Protocol.AirPlay).credentials
+
+        # Manual IP lookup matches case-insensitive MAC deviceid
+        cfg_mac_map = _make_ap_cfg(props={"features": "0x4A7FFFF7,0x1C340", "model": "AppleTV14,1",
+                                          "deviceid": "AA:BB:CC:DD:EE:FF"})
+        dev_manual_ip = jf_mod.AirPlayDevice(name="192.168.1.50", host="192.168.1.50")
+        mode_map, _ = jf_mod._resolve_pyatv_airplay_credentials(
+            cfg_mac_map, dev_manual_ip, credentials_by_key=pstore_12b.airplay_credentials_copy()
+        )
+        cred_map = cfg_mac_map.get_service(_Protocol.AirPlay).credentials
+
+        # Preserves existing FileStorage credentials
+        cfg_fs = _make_ap_cfg(props={"features": "0x4A7FFFF7,0x1C340", "model": "AppleTV14,1"},
+                              cred="FSCRED999")
+        mode_fs, _ = jf_mod._resolve_pyatv_airplay_credentials(cfg_fs, dev_manual_ip)
+        cred_fs = cfg_fs.get_service(_Protocol.AirPlay).credentials
+
+        # Restricted policies raise AirPlayAuthBlockedError with actionable guidance
+        blocked_ok = True
+        blocked_msgs = {}
+        for tag, props_b, needle in [
+            ("act2", {"features": "0x4A7FFFF7,0x1C340", "model": "Mac15,6", "act": "2"}, "Anyone on the same network"),
+            ("acl1", {"features": "0x4A7FFFF7,0x1C340", "model": "AppleTV14,1", "acl": "1"}, "HomeKit"),
+            ("pw", {"features": "0x4A7FFFF7,0x1C340", "model": "Mac15,6", "pw": "true"}, "password"),
+            ("pin", {"features": "0x4A7FFFF7,0x1C340", "model": "AppleTV6,2", "flags": "0x200"}, "--airplay-pair"),
+        ]:
+            cfg_b = _make_ap_cfg(props=props_b)
+            try:
+                jf_mod._resolve_pyatv_airplay_credentials(cfg_b, dev_manual_ip)
+                blocked_ok = False
+                blocked_msgs[tag] = "NO_ERROR"
+            except jf_mod.AirPlayAuthBlockedError as ex:
+                blocked_msgs[tag] = str(ex)
+                if needle not in str(ex) or "Safari" not in str(ex):
+                    blocked_ok = False
+
+        # AirPlay 1 (no v2 feature bits) leaves credentials unset
+        cfg_ap1 = _make_ap_cfg(props={"features": "0x1", "model": "AppleTV3,2"})
+        mode_ap1, _ = jf_mod._resolve_pyatv_airplay_credentials(cfg_ap1, dev_manual_ip)
+        cred_ap1 = cfg_ap1.get_service(_Protocol.AirPlay).credentials
+
+        check(
+            "12b) _resolve_pyatv_airplay_credentials() injects transient, matches MAC CI, preserves FileStorage, blocks restricted & skips AP1",
+            found_ci == "SAVEDCRED1"
+            and mode_tr == "transient" and cred_tr == "7472616e7369656e74:::"
+            and mode_map == "paired" and cred_map == "SAVEDCRED1"
+            and mode_fs == "paired" and cred_fs == "FSCRED999"
+            and blocked_ok
+            and mode_ap1 == "none" and cred_ap1 is None,
+            f"ci={found_ci!r}, tr=({mode_tr},{cred_tr!r}), map=({mode_map},{cred_map!r}), "
+            f"fs=({mode_fs},{cred_fs!r}), blocked={blocked_ok}/{blocked_msgs}, ap1=({mode_ap1},{cred_ap1!r})",
+        )
+
+        # 12c) AirPlaySession._run_pyatv() mocked in-process (non-blocking play_url + immediate AuthError)
+        class _FakeFeatures:
+            def __init__(self, avail):
+                self._avail = set(avail)
+
+            def in_state(self, states, *names):
+                expected = states if isinstance(states, list) else [states]
+                return all(
+                    (_FeatureState.Available if n in self._avail else _FeatureState.Unavailable) in expected
+                    for n in names
+                )
+
+        class _FakeRemote:
+            def __init__(self, stop_evt):
+                self.stop_evt = stop_evt
+                self.stopped = False
+
+            async def stop(self):
+                self.stopped = True
+                self.stop_evt.set()
+
+            async def pause(self):
+                pass
+
+            async def play(self):
+                pass
+
+            async def set_position(self, pos):
+                pass
+
+        class _FakeStream:
+            def __init__(self, stop_evt, raise_err=None):
+                self.stop_evt = stop_evt
+                self.raise_err = raise_err
+
+            async def play_url(self, url):
+                if self.raise_err is not None:
+                    raise self.raise_err
+                await self.stop_evt.wait()
+
+        class _FakeAtv:
+            def __init__(self, raise_err=None):
+                self.stop_evt = _asyncio.Event()
+                self.features = _FakeFeatures([])
+                self.remote_control = _FakeRemote(self.stop_evt)
+                self.stream = _FakeStream(self.stop_evt, raise_err=raise_err)
+                self.close_awaited = False
+
+            def close(self):
+                async def _cleanup():
+                    await _asyncio.sleep(0)
+                    self.close_awaited = True
+
+                return {_asyncio.create_task(_cleanup())}
+
+        async def _fake_load_storage(loop):
+            return None
+
+        # Sub-case 1: non-blocking play_url -> PLAYING -> logs transient -> stop -> close awaited
+        logs_ok = []
+        fake_atv_ok = _FakeAtv()
+        cfg_12c_ok = _make_ap_cfg(host="192.168.1.60", name="Mock Mac",
+                                  props={"features": "0x4A7FFFF7,0x1C340", "model": "Mac15,6"})
+        dev_12c_ok = jf_mod.AirPlayDevice(name="Mock Mac", host="192.168.1.60", model="Mac15,6")
+        sess_ok = jf_mod.AirPlaySession(dev_12c_ok, logs_ok.append)
+
+        async def _fake_scan_ok(loop, hosts=None, timeout=4, storage=None):
+            return [cfg_12c_ok]
+
+        async def _fake_connect_ok(cfg, loop, storage=None):
+            return fake_atv_ok
+
+        with _patch.object(jf_mod, "_pyatv_load_default_storage", _fake_load_storage), \
+             _patch.object(_pyatv, "scan", _fake_scan_ok), \
+             _patch.object(_pyatv, "connect", _fake_connect_ok):
+            sess_ok.start_playback("http://192.168.1.10:8080/master.m3u8", "Movie")
+            dl_12c = time.monotonic() + 5.0
+            saw_playing = False
+            while time.monotonic() < dl_12c:
+                snap = sess_ok.snapshot()
+                if snap.state == "PLAYING" and snap.connected:
+                    saw_playing = True
+                    break
+                if snap.state == "Error":
+                    break
+                time.sleep(0.05)
+            sess_ok.stop_and_close()
+
+        # Sub-case 2: immediate AuthenticationError on Mac -> Error (never PLAYING) + macOS guidance
+        logs_err = []
+        fake_atv_err = _FakeAtv(raise_err=_AuthError("not authenticated"))
+        cfg_12c_err = _make_ap_cfg(host="192.168.1.61", name="Other Mac",
+                                   props={"features": "0x4A7FFFF7,0x1C340", "model": "Mac15,6"})
+        dev_12c_err = jf_mod.AirPlayDevice(name="Other Mac", host="192.168.1.61", model="Mac15,6")
+        sess_err = jf_mod.AirPlaySession(dev_12c_err, logs_err.append)
+        seen_states = set()
+
+        async def _fake_scan_err(loop, hosts=None, timeout=4, storage=None):
+            return [cfg_12c_err]
+
+        async def _fake_connect_err(cfg, loop, storage=None):
+            return fake_atv_err
+
+        with _patch.object(jf_mod, "_pyatv_load_default_storage", _fake_load_storage), \
+             _patch.object(_pyatv, "scan", _fake_scan_err), \
+             _patch.object(_pyatv, "connect", _fake_connect_err):
+            sess_err.start_playback("http://192.168.1.10:8080/master.m3u8", "Movie")
+            dl_12ce = time.monotonic() + 5.0
+            while time.monotonic() < dl_12ce:
+                st_now = sess_err.snapshot().state
+                seen_states.add(st_now)
+                if st_now == "Error":
+                    break
+                time.sleep(0.03)
+            sess_err.stop_and_close()
+
+        snap_err = sess_err.snapshot()
+        check(
+            "12c) AirPlaySession._run_pyatv() runs non-blocking play_url, awaits close, and maps AuthError on Mac without false PLAYING",
+            saw_playing
+            and any("pyatv, transient" in l for l in logs_ok)
+            and fake_atv_ok.remote_control.stopped
+            and fake_atv_ok.close_awaited
+            and snap_err.state == "Error"
+            and "PLAYING" not in seen_states
+            and "Anyone on the same network" in (snap_err.error or "")
+            and "Safari" in (snap_err.error or "")
+            and fake_atv_err.close_awaited,
+            f"saw_playing={saw_playing}, logs_ok={logs_ok}, stopped={fake_atv_ok.remote_control.stopped}, "
+            f"close_ok={fake_atv_ok.close_awaited}, states={seen_states}, err={snap_err.error!r}, "
+            f"close_err={fake_atv_err.close_awaited}",
+        )
+
+        # 12d) CLI --help exposes --airplay-pair and --airplay-pair safari exits non-zero cleanly
+        r_hlp = subprocess.run([sys.executable, APP, "--help"], env=env_for(home_12b),
+                               capture_output=True, text=True, timeout=10)
+        r_saf = subprocess.run([sys.executable, APP, "--airplay-pair", "safari"], env=env_for(home_12b),
+                               capture_output=True, text=True, timeout=10)
+        check(
+            "12d) CLI --help includes --airplay-pair and --airplay-pair safari exits non-zero cleanly",
+            r_hlp.returncode == 0 and "--airplay-pair" in r_hlp.stdout
+            and r_saf.returncode != 0 and "not 'safari'" in r_saf.stderr,
+            f"hlp_rc={r_hlp.returncode}, saf_rc={r_saf.returncode}, saf_err={r_saf.stderr!r}",
+        )
 
     finally:
         for p in active_procs:
