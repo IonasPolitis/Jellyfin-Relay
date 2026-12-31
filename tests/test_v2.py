@@ -955,8 +955,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.13'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.13",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.15'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.15",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -3735,6 +3735,449 @@ def main():
             and parsed_14d_alias.mode == "vlc" and parsed_14d_alias.allow_lid_close is True,
             f"rc={r_hlp14.returncode}, p1={parsed_14d}, p2={parsed_14d_alias}",
         )
+
+        # ================================================================
+        # 15) v2.14 Jellyfin playback progress sync, watched marking, users & resume
+        # ================================================================
+        # 15a) classify_playback_sync(), user listing/persistence, progress/watched APIs & Preset sync_progress
+        c_skip = jf_mod.classify_playback_sync(12.0, 7200.0)
+        c_prog = jf_mod.classify_playback_sync(45.5, 7200.0)
+        c_outro = jf_mod.classify_playback_sync(2700.0, 3000.0, outro_secs=2700.0)
+        c_90 = jf_mod.classify_playback_sync(6500.0, 7200.0)
+        c_fin = jf_mod.classify_playback_sync(0.0, 7200.0, finished=True)
+        c_short = jf_mod.classify_playback_sync(10.0, 120.0)
+
+        users_15a = jf_mod.list_jellyfin_users("http://127.0.0.1:18096", "SYNC15A")
+        hit_lr = jf_mod.find_jellyfin_user(users_15a, "livingroom")
+        ok_p1, _ = jf_mod.report_jellyfin_progress("http://127.0.0.1:18096", ITEM_ID, "SYNC15A", 125.0, user_id="u2")
+        ud_p1 = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "SYNC15A", user_id="u2")
+        ok_w1, _ = jf_mod.mark_jellyfin_played("http://127.0.0.1:18096", ITEM_ID, "SYNC15A", user_id="u2", played=True)
+        ud_w1 = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "SYNC15A", user_id="u2")
+        ok_u1, _ = jf_mod.mark_jellyfin_played("http://127.0.0.1:18096", ITEM_ID, "SYNC15A", user_id="u2", played=False)
+        ud_u1 = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "SYNC15A", user_id="u2")
+
+        home_15a = make_home()
+        subprocess.run([sys.executable, APP, "--set-server", "http://127.0.0.1:18096"],
+                       env=env_for(home_15a), capture_output=True, text=True, timeout=10, check=True)
+        subprocess.run([sys.executable, APP, "--set-api-key", "SYNC15A"],
+                       env=env_for(home_15a), capture_output=True, text=True, timeout=10, check=True)
+        r_su = subprocess.run([sys.executable, APP, "--set-user", "LivingRoom"],
+                              env=env_for(home_15a), capture_output=True, text=True, timeout=10)
+        r_lp = subprocess.run([sys.executable, APP, "--list-presets"],
+                              env=env_for(home_15a), capture_output=True, text=True, timeout=10)
+        r_badu = subprocess.run([sys.executable, APP, "--set-user", "NoSuchProfile"],
+                                env=env_for(home_15a), capture_output=True, text=True, timeout=10)
+        r_clru = subprocess.run([sys.executable, APP, "--set-user", "auto"],
+                                env=env_for(home_15a), capture_output=True, text=True, timeout=10)
+        ps_15a = jf_mod.PresetStore(home_15a / ".jellyfin-relay" / "presets.json")
+        pr_nosync = jf_mod.Preset.from_dict({"name": "NoSync", "sync_progress": False})
+        s_ns = jf_mod.StreamSettings()
+        pr_nosync.apply(s_ns)
+        check(
+            "15a) classify_playback_sync(), user profile APIs, progress/watched round-trip, --set-user & Preset sync_progress",
+            c_skip == ("skip", 0)
+            and c_prog == ("progress", 455_000_000)
+            and c_outro == ("watched", 0)
+            and c_90 == ("watched", 0)
+            and c_fin == ("watched", 0)
+            and c_short == ("progress", 100_000_000)
+            and len(users_15a) == 2 and hit_lr is not None and hit_lr.user_id == "u2"
+            and ok_p1 and ud_p1 is not None and abs(ud_p1.position_seconds - 125.0) < 0.1 and not ud_p1.played
+            and ok_w1 and ud_w1 is not None and ud_w1.played and ud_w1.position_seconds == 0.0
+            and ok_u1 and ud_u1 is not None and not ud_u1.played
+            and r_su.returncode == 0 and "LivingRoom" in r_su.stdout
+            and "Jellyfin user   : LivingRoom" in r_lp.stdout
+            and r_badu.returncode != 0 and "NoSuchProfile" in r_badu.stderr
+            and r_clru.returncode == 0 and ps_15a.user_id == ""
+            and pr_nosync.to_dict().get("sync_progress") is False
+            and "sync off" in pr_nosync.describe() and s_ns.sync_progress is False,
+            f"cls=({c_skip},{c_prog},{c_outro},{c_90},{c_fin},{c_short}), users={users_15a}, "
+            f"ud=({ud_p1},{ud_w1},{ud_u1}), cli=({r_su.returncode},{r_badu.returncode},{ps_15a.user_id!r})",
+        )
+
+        # 15b) PlaybackProgressSyncer: periodic sync, stop finalize, >=90% watched, URL-buffer guard & sync_progress=False
+        info_15b = jf_mod.fetch_item_info("http://127.0.0.1:18096", ITEM_ID, "SYNC15B", user_id="u2")
+        s_15b1 = jf_mod.StreamSettings(port=18118, buffer_mode="live", sync_progress=True)
+        src_15b1 = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_15b1, "SYNC15B",
+                                         title="Sync Test", info=info_15b)
+        srv_15b1 = jf_mod.RelayServer("url", src_15b1, lambda _m: None,
+                                      user_id="u2", user_name="LivingRoom", sync_interval_secs=0.5)
+        srv_15b1.start(open_browser=False)
+        try:
+            meta_15b = srv_15b1.player_ctrl.meta_dict()
+            _http_post_json("http://127.0.0.1:18118/_player/state", {
+                "t": 95.0, "dur": 7200.0, "paused": True, "stream_id": meta_15b["stream_id"],
+            })
+            dl_15b = time.monotonic() + 3.0
+            periodic_ok = False
+            while time.monotonic() < dl_15b:
+                ud_mid = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "SYNC15B", user_id="u2")
+                if ud_mid and abs(ud_mid.position_seconds - 95.0) < 0.5:
+                    periodic_ok = True
+                    break
+                time.sleep(0.1)
+            # Advance to 142s and stop -> finalize saves 142s
+            _http_post_json("http://127.0.0.1:18118/_player/state", {
+                "t": 142.0, "dur": 7200.0, "paused": True, "stream_id": meta_15b["stream_id"],
+            })
+        finally:
+            sync_msg_15b1 = srv_15b1.stop()
+        ud_after_stop = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "SYNC15B", user_id="u2")
+
+        # URL-mode HLS prefetch with no exact player MUST NOT overwrite 142s
+        s_15b_url = jf_mod.StreamSettings(port=18119, buffer_mode="disk", sync_progress=True)
+        src_15b_url = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_15b_url, "SYNC15B",
+                                            title="URL Guard", info=info_15b)
+        srv_15b_url = jf_mod.RelayServer("url", src_15b_url, lambda _m: None,
+                                         user_id="u2", user_name="LivingRoom", sync_interval_secs=0.5)
+        srv_15b_url.start(open_browser=False)
+        try:
+            if srv_15b_url.hls_buffer:
+                srv_15b_url.hls_buffer.wait_ready(5.0)
+            time.sleep(0.4)
+        finally:
+            srv_15b_url.stop()
+        ud_after_url = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "SYNC15B", user_id="u2")
+
+        # sync_progress=False sends nothing
+        s_15b_off = jf_mod.StreamSettings(port=18120, buffer_mode="live", sync_progress=False)
+        src_15b_off = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_15b_off, "SYNC15B",
+                                            title="Sync Off", info=info_15b)
+        srv_15b_off = jf_mod.RelayServer("url", src_15b_off, lambda _m: None,
+                                         user_id="u2", user_name="LivingRoom", sync_interval_secs=0.5)
+        srv_15b_off.start(open_browser=False)
+        try:
+            m_off = srv_15b_off.player_ctrl.meta_dict()
+            _http_post_json("http://127.0.0.1:18120/_player/state", {
+                "t": 500.0, "dur": 7200.0, "paused": True, "stream_id": m_off["stream_id"],
+            })
+            time.sleep(0.4)
+        finally:
+            srv_15b_off.stop()
+        ud_after_off = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "SYNC15B", user_id="u2")
+
+        # >= 90% triggers auto-mark-watched on stop
+        s_15b_w = jf_mod.StreamSettings(port=18121, buffer_mode="live", sync_progress=True)
+        src_15b_w = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_15b_w, "SYNC15B",
+                                          title="Sync Watched", info=info_15b)
+        srv_15b_w = jf_mod.RelayServer("url", src_15b_w, lambda _m: None,
+                                       user_id="u2", user_name="LivingRoom", sync_interval_secs=30.0)
+        srv_15b_w.start(open_browser=False)
+        try:
+            m_w = srv_15b_w.player_ctrl.meta_dict()
+            _http_post_json("http://127.0.0.1:18121/_player/state", {
+                "t": 6600.0, "dur": 7200.0, "paused": True, "stream_id": m_w["stream_id"],
+            })
+        finally:
+            sync_msg_w = srv_15b_w.stop()
+        ud_after_w = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "SYNC15B", user_id="u2")
+
+        check(
+            "15b) PlaybackProgressSyncer runs periodic sync, stop finalize, >=90% auto-watched, URL guard & sync=Off",
+            periodic_ok
+            and ud_after_stop is not None and abs(ud_after_stop.position_seconds - 142.0) < 0.5
+            and "02:22" in sync_msg_15b1
+            and ud_after_url is not None and abs(ud_after_url.position_seconds - 142.0) < 0.5
+            and ud_after_off is not None and abs(ud_after_off.position_seconds - 142.0) < 0.5
+            and ud_after_w is not None and ud_after_w.played and ud_after_w.position_seconds == 0.0
+            and "Marked as watched" in sync_msg_w,
+            f"per={periodic_ok}, stop={ud_after_stop}/{sync_msg_15b1!r}, url={ud_after_url}, "
+            f"off={ud_after_off}, w={ud_after_w}/{sync_msg_w!r}",
+        )
+
+        # 15c) Legacy Jellyfin (< 10.9) endpoint fallback (/Users/{uid}/...)
+        stop_proc(mock, signal.SIGTERM)
+        mock = start_mock(items_fail=False, extra_env={"MOCK_LEGACY_USERDATA": "1"})
+        clear_log()
+        ok_leg_p, _ = jf_mod.report_jellyfin_progress("http://127.0.0.1:18096", ITEM_ID, "LEG15C", 210.0, user_id="u2")
+        ud_leg_p = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "LEG15C", user_id="u2")
+        ok_leg_w, _ = jf_mod.mark_jellyfin_played("http://127.0.0.1:18096", ITEM_ID, "LEG15C", user_id="u2", played=True)
+        ud_leg_w = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "LEG15C", user_id="u2")
+        leg_lines = read_log()
+        check(
+            "15c) Legacy Jellyfin (<10.9) fallback uses /Users/{uid}/Items/{id}/UserData & /Users/{uid}/PlayedItems/{id}",
+            ok_leg_p and ud_leg_p is not None and abs(ud_leg_p.position_seconds - 210.0) < 0.1
+            and ok_leg_w and ud_leg_w is not None and ud_leg_w.played
+            and any(f"POST /Users/u2/Items/{ITEM_ID}/UserData" in l for l in leg_lines)
+            and any(f"POST /Users/u2/PlayedItems/{ITEM_ID}" in l for l in leg_lines),
+            f"p=({ok_leg_p},{ud_leg_p}), w=({ok_leg_w},{ud_leg_w})",
+        )
+
+        # 15d) End-to-end PTY TUI: Jellyfin Resume prompt (5:15) + live 'j' Mark Watched menu + Home settings
+        stop_proc(mock, signal.SIGTERM)
+        mock = start_mock(items_fail=False, extra_env={"MOCK_RESUME_SECS": "315"})
+        clear_log()
+        home_15d = make_home()
+        subprocess.run([sys.executable, APP, "--set-api-key", "TUI15D"],
+                       env=env_for(home_15d), capture_output=True, text=True, timeout=10, check=True)
+        m15_fd, s15_fd = pty.openpty()
+        fcntl.ioctl(s15_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        p_15d = subprocess.Popen(
+            [sys.executable, APP, "--port", "18122"],
+            env=env_for(home_15d, {"TERM": "xterm-256color", "LANG": "en_US.UTF-8"}),
+            stdin=s15_fd, stdout=s15_fd, stderr=s15_fd,
+            start_new_session=True, close_fds=True,
+        )
+        active_procs.append(p_15d)
+        os.close(s15_fd)
+        c15_chunks = []
+        c15_lock = threading.Lock()
+
+        def r15():
+            while True:
+                try:
+                    data = os.read(m15_fd, 4096)
+                    if not data:
+                        break
+                    with c15_lock:
+                        c15_chunks.append(data.decode("utf-8", errors="ignore"))
+                except OSError:
+                    break
+
+        t_r15 = threading.Thread(target=r15, daemon=True)
+        t_r15.start()
+
+        def s15() -> str:
+            with c15_lock:
+                return strip_ansi("".join(c15_chunks))
+
+        def w15(subs, timeout=8.0, all_req=False, since=0) -> bool:
+            dl = time.monotonic() + timeout
+            while time.monotonic() < dl:
+                txt = s15()[since:]
+                if (all(x in txt for x in subs) if all_req else any(x in txt for x in subs)):
+                    return True
+                if p_15d.poll() is not None:
+                    return False
+                time.sleep(0.1)
+            return False
+
+        try:
+            ok15_home = w15(["Jellyfin sync", "Jellyfin user"], 5.0, all_req=True)
+            os.write(m15_fd, b"u")
+            w15(["Paste Stream URL"], 5.0)
+            time.sleep(0.2)
+            os.write(m15_fd, b"\r")
+            w15(["Jellyfin Stream URL"], 5.0)
+            time.sleep(0.2)
+            os.write(m15_fd, URL_NO_KEY.encode("utf-8"))
+            time.sleep(0.2)
+            os.write(m15_fd, b"\r")
+            ok15_load = w15(['Loaded "Test Movie (2023)"', "Resume 00:05:15"], 8.0, all_req=True)
+
+            # Start streaming -> Resume from Jellyfin prompt appears -> Enter resumes at 315s!
+            mk_res = len(s15())
+            os.write(m15_fd, b"s")
+            ok15_prompt = w15(["Resume from Jellyfin at 00:05:15", "Start from beginning"], 6.0, all_req=True, since=mk_res)
+            time.sleep(0.15)
+            os.write(m15_fd, b"\r")
+            ok15_run = w15(["STREAMING", "? shortcuts"], 10.0, all_req=True, since=mk_res)
+            ok15_port = wait_port(18122, timeout=5.0)
+            st_m15, _, b_m15 = fetch("http://127.0.0.1:18122/_player/meta", timeout=5.0) if ok15_port else (0, {}, b"")
+            meta_15d = json.loads(b_m15.decode("utf-8")) if st_m15 == 200 else {}
+
+            # Press 'j' -> Mark as watched on Jellyfin (Option 0)
+            mk_j = len(s15())
+            os.write(m15_fd, b"j")
+            ok15_jmenu = w15(["Mark as watched on Jellyfin", "Save custom timestamp"], 5.0, all_req=True, since=mk_j)
+            time.sleep(0.15)
+            os.write(m15_fd, b"\r")
+            ok15_marked = w15(["Marked watched"], 6.0, since=mk_j)
+            ud_15d = jf_mod.fetch_item_user_data("http://127.0.0.1:18096", ITEM_ID, "TUI15D", user_id="u1")
+
+            os.write(m15_fd, b"q")
+            ok15_stopped = w15(["Stream stopped"], 6.0)
+            time.sleep(0.2)
+            os.write(m15_fd, b"q")
+            try:
+                rc_15d = p_15d.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                rc_15d = -999
+            scr_15d = s15()
+            check(
+                "15d) PTY TUI prompts Jellyfin Resume (05:15), resumes at 315s & live 'j' menu marks item watched",
+                ok15_home and ok15_load and ok15_prompt and ok15_run
+                and abs(meta_15d.get("start_pos", 0.0) - 315.0) < 0.5
+                and ok15_jmenu and ok15_marked
+                and ud_15d is not None and ud_15d.played
+                and ok15_stopped and rc_15d == 0
+                and "Traceback" not in scr_15d and not session_dirs(home_15d),
+                f"home={ok15_home}, load={ok15_load}, prompt={ok15_prompt}, run={ok15_run}, "
+                f"meta={meta_15d}, jmenu={ok15_jmenu}, marked={ok15_marked}, ud={ud_15d}, rc={rc_15d}",
+            )
+        finally:
+            try:
+                os.close(m15_fd)
+            except OSError:
+                pass
+            t_r15.join(timeout=1.0)
+
+        # 15e) CLI --help & headless --resume / --start-at / --user / --no-sync-progress
+        stop_proc(mock, signal.SIGTERM)
+        mock = start_mock(items_fail=False, extra_env={"MOCK_RESUME_SECS": "315"})
+        home_15e = make_home()
+        r_hlp15 = subprocess.run([sys.executable, APP, "--help"], env=env_for(home_15e),
+                                 capture_output=True, text=True, timeout=10)
+        p_15e = start_relay(
+            [URL_NO_KEY, "--api-key", "HEAD15E", "--user", "LivingRoom",
+             "--resume", "--no-sync-progress", "--buffer", "live", "--port", "18123"],
+            home_15e, port=18123,
+        )
+        try:
+            st_15e, _, b_15e = fetch("http://127.0.0.1:18123/_player/meta", timeout=5.0)
+            meta_15e = json.loads(b_15e.decode("utf-8")) if st_15e == 200 else {}
+        finally:
+            out_15e, _ = stop_proc(p_15e)
+        check(
+            "15e) CLI --help exposes sync/user/resume flags & headless --resume starts at Jellyfin timestamp (315s)",
+            r_hlp15.returncode == 0
+            and "--no-sync-progress" in r_hlp15.stdout
+            and "--set-user" in r_hlp15.stdout
+            and "--user" in r_hlp15.stdout
+            and "--resume" in r_hlp15.stdout
+            and "--start-at" in r_hlp15.stdout
+            and st_15e == 200 and abs(meta_15e.get("start_pos", 0.0) - 315.0) < 0.5
+            and "Starting at      : 00:05:15" in out_15e
+            and "Jellyfin sync    : Off" in out_15e,
+            f"rc={r_hlp15.returncode}, meta={meta_15e}, out={out_15e!r}",
+        )
+
+        # ================================================================
+        # 16) v2.15 Decluttered TUI footers & '?' Keyboard Shortcuts pop-up
+        # ================================================================
+        # 16a) Unit test for shortcut_sections() (Home & Streaming, MacBook lid vs desktop)
+        home_lid = jf_mod.shortcut_sections("home", has_lid=True)
+        home_nolid = jf_mod.shortcut_sections("home", has_lid=False)
+        stream_lid = jf_mod.shortcut_sections("streaming", has_lid=True)
+        stream_nolid = jf_mod.shortcut_sections("streaming", has_lid=False)
+        home_keys_lid = {k for _, items in home_lid for k, _ in items}
+        home_keys_nolid = {k for _, items in home_nolid for k, _ in items}
+        stream_keys_lid = {k for _, items in stream_lid for k, _ in items}
+        stream_keys_nolid = {k for _, items in stream_nolid for k, _ in items}
+        check(
+            "16a) shortcut_sections() covers Home & Streaming key-binds and gates 'w' on MacBook lid",
+            {"u", "/", "n / N", "m", "d", "b", "w", "p", "k", "s", "?", "q"}.issubset(home_keys_lid)
+            and "w" not in home_keys_nolid
+            and {"Space / p", "e", "a / t", "j", "w", "n / N", "l", "c", "v", "o", "g / r", "?"}.issubset(stream_keys_lid)
+            and "w" not in stream_keys_nolid,
+            f"home={home_keys_lid}, stream={stream_keys_lid}",
+        )
+
+        # 16b) PTY TUI test: clean footers & '?' pop-up on both Home and Streaming screens
+        stop_proc(mock, signal.SIGTERM)
+        mock = start_mock(items_fail=False)
+        home_16b = make_home()
+        subprocess.run([sys.executable, APP, "--set-api-key", "HELP16B"],
+                       env=env_for(home_16b), capture_output=True, text=True, timeout=10, check=True)
+        m16_fd, s16_fd = pty.openpty()
+        fcntl.ioctl(s16_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        p_16b = subprocess.Popen(
+            [sys.executable, APP, "--port", "18124"],
+            env=env_for(home_16b, {"TERM": "xterm-256color", "LANG": "en_US.UTF-8"}),
+            stdin=s16_fd, stdout=s16_fd, stderr=s16_fd,
+            start_new_session=True, close_fds=True,
+        )
+        active_procs.append(p_16b)
+        os.close(s16_fd)
+        c16_chunks = []
+        c16_lock = threading.Lock()
+
+        def r16():
+            while True:
+                try:
+                    data = os.read(m16_fd, 4096)
+                    if not data:
+                        break
+                    with c16_lock:
+                        c16_chunks.append(data.decode("utf-8", errors="ignore"))
+                except OSError:
+                    break
+
+        t_r16 = threading.Thread(target=r16, daemon=True)
+        t_r16.start()
+
+        def s16() -> str:
+            with c16_lock:
+                return strip_ansi("".join(c16_chunks))
+
+        def w16(subs, timeout=8.0, all_req=False, since=0) -> bool:
+            dl = time.monotonic() + timeout
+            while time.monotonic() < dl:
+                txt = s16()[since:]
+                if (all(x in txt for x in subs) if all_req else any(x in txt for x in subs)):
+                    return True
+                if p_16b.poll() is not None:
+                    return False
+                time.sleep(0.1)
+            return False
+
+        try:
+            ok16_hfoot = w16(["? shortcuts", "q quit"], 5.0, all_req=True)
+            h_init = s16()
+            ok16_hclean = ("d HDR/SDR" not in h_init and "p presets" not in h_init)
+
+            # Open '?' on Home screen, verify sections, close with '?'
+            mk_hh = len(s16())
+            os.write(m16_fd, b"?")
+            ok16_hpop = w16(
+                ["Keyboard shortcuts — Home", "NAVIGATION", "SOURCE & QUEUE", "Search Jellyfin library"],
+                5.0, all_req=True, since=mk_hh,
+            )
+            time.sleep(0.15)
+            os.write(m16_fd, b"?")
+            time.sleep(0.2)
+
+            # Load stream & start streaming -> verify clean streaming footer & '?' Streaming pop-up
+            os.write(m16_fd, b"u")
+            w16(["Paste Stream URL"], 5.0)
+            time.sleep(0.15)
+            os.write(m16_fd, b"\r")
+            w16(["Jellyfin Stream URL"], 5.0)
+            time.sleep(0.15)
+            os.write(m16_fd, URL_NO_KEY.encode("utf-8"))
+            time.sleep(0.15)
+            os.write(m16_fd, b"\r")
+            w16(['Loaded "Test Movie (2023)"'], 8.0)
+
+            mk_st = len(s16())
+            os.write(m16_fd, b"s")
+            ok16_sfoot = w16(["STREAMING", "e edit", "? shortcuts", "q stop"], 10.0, all_req=True, since=mk_st)
+            st_snap = s16()[mk_st:]
+            ok16_sclean = ("c copy" not in st_snap and "o Safari" not in st_snap)
+
+            mk_sh = len(s16())
+            os.write(m16_fd, b"?")
+            ok16_spop = w16(
+                ["Keyboard shortcuts — Streaming", "LIVE STREAM & SYNC", "Jellyfin sync", "PLAYERS & TARGETS"],
+                5.0, all_req=True, since=mk_sh,
+            )
+            time.sleep(0.15)
+            os.write(m16_fd, b"\x1b")  # Esc closes pop-up without stopping stream
+            time.sleep(0.2)
+            os.write(m16_fd, b"q")
+            ok16_stop = w16(["Stream stopped"], 6.0)
+            time.sleep(0.2)
+            os.write(m16_fd, b"q")
+            try:
+                rc_16b = p_16b.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                rc_16b = -999
+            scr_16b = s16()
+            check(
+                "16b) PTY TUI renders clean minimal footers and opens/closes '?' shortcuts pop-up on Home & Streaming",
+                ok16_hfoot and ok16_hclean and ok16_hpop
+                and ok16_sfoot and ok16_sclean and ok16_spop
+                and ok16_stop and rc_16b == 0
+                and "Traceback" not in scr_16b and not session_dirs(home_16b),
+                f"hfoot={ok16_hfoot}, hclean={ok16_hclean}, hpop={ok16_hpop}, "
+                f"sfoot={ok16_sfoot}, sclean={ok16_sclean}, spop={ok16_spop}, stop={ok16_stop}, rc={rc_16b}",
+            )
+        finally:
+            try:
+                os.close(m16_fd)
+            except OSError:
+                pass
+            t_r16.join(timeout=1.0)
 
     finally:
         for p in active_procs:

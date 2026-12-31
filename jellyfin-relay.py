@@ -16,6 +16,7 @@ run Tailscale: via VLC / the TV's web browser (URL mode), AirPlay, or Google Cas
   jellyfin-relay --list-presets           show saved presets & server/API status
   jellyfin-relay --set-server URL         save your Jellyfin server URL
   jellyfin-relay --set-api-key KEY        save your Jellyfin API key
+  jellyfin-relay --set-user NAME_OR_ID    save your Jellyfin user for watch sync
   jellyfin-relay --install | --uninstall  manage the installed command
 
 Installed layout
@@ -68,7 +69,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.13"
+VERSION = "2.15"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -191,6 +192,10 @@ FFMPEG_AUDIO_ENCODERS = {
 }
 DEFAULT_CAST_PREBUFFER_SECS = 20
 CAST_PREBUFFER_CHOICES = [0, 10, 20, 30, 60]
+PROGRESS_SYNC_INTERVAL_SECS = 30.0
+EXACT_POSITION_SOURCES = frozenset({"cast", "airplay", "vlc", "browser"})
+MIN_SYNC_RESUME_SECS = 30.0
+WATCHED_THRESHOLD_PCT = 0.90
 DYNAMIC_RANGES = {
     "sdr": "SDR (tonemap HDR → SDR)",
     "hdr": "HDR (preserve HDR)",
@@ -270,6 +275,7 @@ Relay one Jellyfin video from your Tailnet to a TV (VLC, TV web browser, AirPlay
   jellyfin-relay "JELLYFIN_STREAM_URL"   headless; add --vlc or --mode vlc|airplay|cast,
                                          --cast-device, --cast-prebuffer SECS, --preset NAME,
                                          --codec direct, --allow-lid-close (MacBook lid awake),
+                                         --resume, --start-at MM:SS, --user NAME, --no-sync-progress,
                                          --audio-codec direct|aac|ac3|eac3|opus|mp3,
                                          --audio-channels 2.0|2.1|2.2|5.1|5.2|7.1|7.2,
                                          --dynamic-range sdr|hdr, --resolution 1080p,
@@ -280,6 +286,7 @@ Relay one Jellyfin video from your Tailnet to a TV (VLC, TV web browser, AirPlay
   jellyfin-relay --search "QUERY"        search your Jellyfin library from the terminal
   jellyfin-relay --set-server URL        save your Jellyfin server URL to presets.json
   jellyfin-relay --set-api-key KEY       save your Jellyfin API key to presets.json
+  jellyfin-relay --set-user NAME_OR_ID   save your Jellyfin user for progress/watched sync
   jellyfin-relay --tracks "URL"          list the file's audio / subtitle tracks
   jellyfin-relay --list-presets          show presets, server URL & API key status
   jellyfin-relay --uninstall             remove the command (or "Uninstall..." in the TUI)
@@ -312,6 +319,7 @@ presets.json format
   cast_prebuffer_secs: 0 (immediate) or 1-300 (default: 20)
   download_limit_mbps: 0 (unlimited) or 0.5-500
   allow_lid_close: true | false (optional, MacBook only; default: false)
+  sync_progress: true | false (optional, sync timestamps & watched state; default: true)
   port (optional): 1024-65535
 """
 
@@ -759,6 +767,7 @@ class StreamSettings:
     cast_prebuffer_secs: int = DEFAULT_CAST_PREBUFFER_SECS
     download_limit_bps: int = 0            # 0 = unlimited
     allow_lid_close: bool = False          # MacBook only: pmset disablesleep while streaming
+    sync_progress: bool = True             # sync playback position & watched state to Jellyfin
     audio_index: Optional[int] = None      # None = Jellyfin's default audio track
     subtitle_index: Optional[int] = None   # None = no subtitles
 
@@ -813,6 +822,7 @@ class Preset:
     download_limit_bps: int = 0
     cast_prebuffer_secs: Optional[int] = None
     allow_lid_close: bool = False
+    sync_progress: Optional[bool] = None
 
     @classmethod
     def from_dict(cls, d) -> "Preset":
@@ -844,11 +854,14 @@ class Preset:
             raw_cp = d.get("cast_prebuffer_secs")
             cpb = parse_cast_prebuffer(raw_cp) if raw_cp not in (None, "") else None
             lid_awake = bool(d.get("allow_lid_close", False))
+            raw_sync = d.get("sync_progress")
+            sync_p = bool(raw_sync) if raw_sync is not None else None
             return cls(name=name, resolution=res, video_codec=vcodec, video_bitrate=vbit,
                        dynamic_range=drange, audio_codec=acodec, audio_channels=achannels,
                        audio_bitrate=abit, port=port, buffer_mode=bmode,
                        buffer_ahead_mins=bahead, download_limit_bps=dlim,
-                       cast_prebuffer_secs=cpb, allow_lid_close=lid_awake)
+                       cast_prebuffer_secs=cpb, allow_lid_close=lid_awake,
+                       sync_progress=sync_p)
         except ValueError as e:
             raise ValueError(f'"{name}": {e}') from None
 
@@ -863,7 +876,8 @@ class Preset:
                    cast_prebuffer_secs=(s.cast_prebuffer_secs
                                         if s.cast_prebuffer_secs != DEFAULT_CAST_PREBUFFER_SECS
                                         else None),
-                   allow_lid_close=s.allow_lid_close)
+                   allow_lid_close=s.allow_lid_close,
+                   sync_progress=(False if not s.sync_progress else None))
 
     def to_dict(self) -> dict:
         d: dict = {"name": self.name, "video_codec": self.video_codec}
@@ -886,6 +900,8 @@ class Preset:
             d["cast_prebuffer_secs"] = self.cast_prebuffer_secs
         if self.allow_lid_close:
             d["allow_lid_close"] = True
+        if self.sync_progress is not None:
+            d["sync_progress"] = self.sync_progress
         return d
 
     def apply(self, s: StreamSettings) -> None:
@@ -908,6 +924,8 @@ class Preset:
         if self.cast_prebuffer_secs is not None:
             s.cast_prebuffer_secs = self.cast_prebuffer_secs
         s.allow_lid_close = self.allow_lid_close
+        if self.sync_progress is not None:
+            s.sync_progress = self.sync_progress
 
     def describe(self) -> str:
         if self.video_codec == "direct":
@@ -934,6 +952,8 @@ class Preset:
             extra += f", cast prebuf {self.cast_prebuffer_secs}s"
         if self.allow_lid_close:
             extra += ", lid-closed awake"
+        if self.sync_progress is False:
+            extra += ", sync off"
         return f"{vpart}, {apart}{extra}"
 
 
@@ -942,6 +962,8 @@ class PresetStore:
         self.path = path
         self.server_url: str = ""
         self.api_key: str = ""
+        self.user_id: str = ""
+        self.user_name: str = ""
         self.presets: list[Preset] = []
         self.default: Optional[str] = None
         self.airplay_credentials: dict[str, str] = {}
@@ -977,6 +999,11 @@ class PresetStore:
         raw_key = data.get("api_key")
         key = raw_key.strip() if isinstance(raw_key, str) else ""
         self.api_key = key or self._legacy_api_key()
+
+        raw_uid = data.get("user_id")
+        raw_uname = data.get("user_name")
+        self.user_id = raw_uid.strip() if isinstance(raw_uid, str) else ""
+        self.user_name = raw_uname.strip() if isinstance(raw_uname, str) else ""
 
         entries = data.get("presets", [])
         if not isinstance(entries, list):
@@ -1015,9 +1042,23 @@ class PresetStore:
             "default": self.default,
             "presets": [p.to_dict() for p in self.presets],
         }
+        if self.user_id:
+            payload["user_id"] = self.user_id
+            if self.user_name:
+                payload["user_name"] = self.user_name
         if self.airplay_credentials:
             payload["airplay_credentials"] = self.airplay_credentials
         write_json(self.path, payload)
+
+    def set_user(self, user_id: str, user_name: str = "") -> None:
+        uid = (user_id or "").strip()
+        if not uid:
+            self.user_id = ""
+            self.user_name = ""
+        else:
+            self.user_id = uid
+            self.user_name = (user_name or "").strip()
+        self.save()
 
     def get_airplay_credential(self, device_id: str) -> str:
         return self.airplay_credentials.get(device_id, "")
@@ -1267,6 +1308,31 @@ class ItemInfo:
     episode_num: Optional[int] = None
     outro_start_seconds: Optional[float] = None
     outro_source: str = ""
+    resume_seconds: float = 0.0
+    played: bool = False
+
+
+@dataclass
+class JellyfinUser:
+    user_id: str
+    name: str
+    is_admin: bool = False
+    is_disabled: bool = False
+
+    def display_label(self) -> str:
+        tags = []
+        if self.is_admin:
+            tags.append("Admin")
+        if self.is_disabled:
+            tags.append("Disabled")
+        return f"{self.name} ({', '.join(tags)})" if tags else self.name
+
+
+@dataclass
+class ItemUserData:
+    position_seconds: float = 0.0
+    played: bool = False
+    play_count: int = 0
 
 
 class PlaylistItemDetected(Exception):
@@ -1335,6 +1401,29 @@ def _get_json(url: str, api_key: str, timeout: float = 8):
         return json.loads(r.read().decode("utf-8"))
 
 
+def _request_json(method: str, url: str, api_key: str, payload: Optional[dict] = None,
+                  timeout: float = 5.0) -> tuple[int, Any]:
+    sep = "&" if "?" in url else "?"
+    full = f"{url}{sep}api_key={urllib.parse.quote(api_key)}" if api_key else url
+    headers = {**auth_headers(api_key), "Accept": "application/json"}
+    body: Optional[bytes] = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(body))
+    elif method.upper() == "POST":
+        body = b""
+        headers["Content-Length"] = "0"
+    req = urllib.request.Request(full, data=body, headers=headers, method=method.upper())
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+        parsed = None
+        if raw:
+            with contextlib.suppress(ValueError, UnicodeDecodeError):
+                parsed = json.loads(raw.decode("utf-8"))
+        return r.status, parsed
+
+
 def _short_error(e: Exception) -> str:
     if isinstance(e, urllib.error.HTTPError):
         return f"HTTP {e.code}"
@@ -1366,26 +1455,215 @@ def _track_label(stream: dict) -> str:
     return label + (f" [{', '.join(extra)}]" if extra else "")
 
 
-def resolve_user_id(base_url: str, api_key: str) -> Optional[str]:
-    """Find a Jellyfin userId so user-scoped /Items & /Shows queries work with any key."""
+def list_jellyfin_users(base_url: str, api_key: str) -> list[JellyfinUser]:
+    """Return Jellyfin user profiles (active admins first, then users)."""
     base = base_url.rstrip("/")
+    users: list[JellyfinUser] = []
+    try:
+        raw_users = _get_json(f"{base}/Users", api_key, timeout=5)
+        if isinstance(raw_users, list):
+            for u in raw_users:
+                if not isinstance(u, dict) or not u.get("Id"):
+                    continue
+                pol = u.get("Policy") or {}
+                users.append(JellyfinUser(
+                    user_id=str(u["Id"]).strip(),
+                    name=str(u.get("Name") or u["Id"]).strip(),
+                    is_admin=bool(pol.get("IsAdministrator")),
+                    is_disabled=bool(pol.get("IsDisabled")),
+                ))
+    except Exception:
+        pass
+    if not users:
+        try:
+            me = _get_json(f"{base}/Users/Me", api_key, timeout=5)
+            if isinstance(me, dict) and me.get("Id"):
+                pol = me.get("Policy") or {}
+                users.append(JellyfinUser(
+                    user_id=str(me["Id"]).strip(),
+                    name=str(me.get("Name") or me["Id"]).strip(),
+                    is_admin=bool(pol.get("IsAdministrator")),
+                    is_disabled=bool(pol.get("IsDisabled")),
+                ))
+        except Exception:
+            pass
+    users.sort(key=lambda u: (u.is_disabled, not u.is_admin, u.name.lower()))
+    return users
+
+
+def find_jellyfin_user(users: Iterable[JellyfinUser], spec: str) -> Optional[JellyfinUser]:
+    """Match a Jellyfin user by ID (dash-insensitive) or case-insensitive username."""
+    raw = (spec or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    norm = low.replace("-", "")
+    for u in users:
+        if u.user_id.lower() == low or u.user_id.lower().replace("-", "") == norm:
+            return u
+    for u in users:
+        if u.name.lower() == low:
+            return u
+    return None
+
+
+def resolve_user_profile(base_url: str, api_key: str,
+                         preferred_user: str = "",
+                         preferred_name: str = "") -> tuple[Optional[str], str]:
+    """Resolve (user_id, display_name) for user-scoped Jellyfin queries and watch sync."""
+    base = base_url.rstrip("/")
+    pref = (preferred_user or "").strip()
+    if pref:
+        users = list_jellyfin_users(base, api_key)
+        if users:
+            hit = find_jellyfin_user(users, pref)
+            if hit:
+                return hit.user_id, hit.name
+        return pref, (preferred_name or pref)
     try:
         me = _get_json(f"{base}/Users/Me", api_key, timeout=5)
         if isinstance(me, dict) and me.get("Id"):
-            return str(me["Id"])
+            return str(me["Id"]).strip(), str(me.get("Name") or me["Id"]).strip()
     except Exception:
         pass
     try:
-        users = _get_json(f"{base}/Users", api_key, timeout=5)
-        if isinstance(users, list) and users:
-            active = [u for u in users if not (u.get("Policy") or {}).get("IsDisabled")]
-            pool = active or users
-            admin = next((u for u in pool if (u.get("Policy") or {}).get("IsAdministrator")), pool[0])
-            if admin.get("Id"):
-                return str(admin["Id"])
+        users = list_jellyfin_users(base, api_key)
+        if users:
+            active = [u for u in users if not u.is_disabled]
+            chosen = active[0] if active else users[0]
+            return chosen.user_id, chosen.name
+    except Exception:
+        pass
+    return None, ""
+
+
+def resolve_user_id(base_url: str, api_key: str, preferred_user: str = "") -> Optional[str]:
+    """Find a Jellyfin userId so user-scoped /Items, /Shows & UserData queries work with any key."""
+    uid, _ = resolve_user_profile(base_url, api_key, preferred_user=preferred_user)
+    return uid
+
+
+def _parse_user_data_dict(raw: Any) -> Optional[ItemUserData]:
+    if not isinstance(raw, dict):
+        return None
+    ticks = raw.get("PlaybackPositionTicks")
+    pos = (float(ticks) / 10_000_000.0) if isinstance(ticks, (int, float)) and ticks > 0 else 0.0
+    played = bool(raw.get("Played", False))
+    pc = raw.get("PlayCount")
+    play_count = int(pc) if isinstance(pc, int) and pc >= 0 else 0
+    return ItemUserData(position_seconds=pos, played=played, play_count=play_count)
+
+
+def fetch_item_user_data(base_url: str, item_id: str, api_key: str,
+                         user_id: str = "") -> Optional[ItemUserData]:
+    """Fetch a user's saved resume position and watched flag for an item."""
+    base = base_url.rstrip("/")
+    uid = (user_id or "").strip() or (resolve_user_id(base, api_key) or "")
+    if not uid:
+        return None
+    try:
+        data = _get_json(
+            f"{base}/UserItems/{item_id}/UserData?userId={urllib.parse.quote(uid)}",
+            api_key, timeout=3.0,
+        )
+        parsed = _parse_user_data_dict(data)
+        if parsed is not None:
+            return parsed
+    except Exception:
+        pass
+    try:
+        item = _get_json(f"{base}/Users/{urllib.parse.quote(uid)}/Items/{item_id}", api_key, timeout=3.0)
+        if isinstance(item, dict):
+            return _parse_user_data_dict(item.get("UserData"))
     except Exception:
         pass
     return None
+
+
+def classify_playback_sync(
+    position_secs: Optional[float],
+    runtime_secs: Optional[float],
+    outro_secs: Optional[float] = None,
+    finished: bool = False,
+) -> tuple[str, int]:
+    """Decide whether to mark an item 'watched', save 'progress' ticks, or 'skip'."""
+    if finished:
+        return "watched", 0
+    if position_secs is None or position_secs < 0:
+        return "skip", 0
+    if outro_secs is not None and outro_secs > 0 and position_secs >= outro_secs:
+        return "watched", 0
+    if runtime_secs is not None and runtime_secs > 0 and position_secs >= runtime_secs * WATCHED_THRESHOLD_PCT:
+        return "watched", 0
+    if runtime_secs is not None and runtime_secs > 0:
+        min_pos = min(MIN_SYNC_RESUME_SECS, max(5.0, runtime_secs * 0.05))
+    else:
+        min_pos = MIN_SYNC_RESUME_SECS
+    if position_secs < min_pos:
+        return "skip", 0
+    clamped = min(position_secs, runtime_secs) if (runtime_secs and runtime_secs > 0) else position_secs
+    return "progress", max(0, int(round(clamped * 10_000_000)))
+
+
+def report_jellyfin_progress(base_url: str, item_id: str, api_key: str,
+                             position_secs: float, user_id: str = "",
+                             timeout: float = 3.0) -> tuple[bool, str]:
+    """Save PlaybackPositionTicks to Jellyfin so the item resumes from where you left off."""
+    base = base_url.rstrip("/")
+    uid = (user_id or "").strip() or (resolve_user_id(base, api_key) or "")
+    if not uid:
+        return False, "couldn't determine Jellyfin user profile"
+    secs = max(0.0, float(position_secs))
+    ticks = int(round(secs * 10_000_000))
+    payload = {"PlaybackPositionTicks": ticks}
+    urls = [
+        f"{base}/UserItems/{item_id}/UserData?userId={urllib.parse.quote(uid)}",
+        f"{base}/Users/{urllib.parse.quote(uid)}/Items/{item_id}/UserData",
+    ]
+    last_err = ""
+    for url in urls:
+        try:
+            _request_json("POST", url, api_key, payload=payload, timeout=timeout)
+            return True, f"Saved Jellyfin progress at {fmt_duration(secs)}"
+        except urllib.error.HTTPError as e:
+            last_err = _short_error(e)
+            if e.code in (404, 405):
+                continue
+            break
+        except Exception as e:
+            last_err = _short_error(e)
+            break
+    return False, f"couldn't sync progress to Jellyfin ({last_err or 'request failed'})"
+
+
+def mark_jellyfin_played(base_url: str, item_id: str, api_key: str,
+                         user_id: str = "", played: bool = True,
+                         timeout: float = 3.0) -> tuple[bool, str]:
+    """Mark an item as watched (POST) or unwatched (DELETE) on Jellyfin."""
+    base = base_url.rstrip("/")
+    uid = (user_id or "").strip() or (resolve_user_id(base, api_key) or "")
+    if not uid:
+        return False, "couldn't determine Jellyfin user profile"
+    method = "POST" if played else "DELETE"
+    urls = [
+        f"{base}/UserPlayedItems/{item_id}?userId={urllib.parse.quote(uid)}",
+        f"{base}/Users/{urllib.parse.quote(uid)}/PlayedItems/{item_id}",
+    ]
+    last_err = ""
+    for url in urls:
+        try:
+            _request_json(method, url, api_key, payload=None, timeout=timeout)
+            return True, ("Marked as watched on Jellyfin" if played else "Marked as unwatched on Jellyfin")
+        except urllib.error.HTTPError as e:
+            last_err = _short_error(e)
+            if e.code in (404, 405):
+                continue
+            break
+        except Exception as e:
+            last_err = _short_error(e)
+            break
+    verb = "mark watched" if played else "mark unwatched"
+    return False, f"couldn't {verb} on Jellyfin ({last_err or 'request failed'})"
 
 
 def _result_from_raw(d: dict) -> Optional[SearchResult]:
@@ -1612,7 +1890,7 @@ def fetch_media_segments(base_url: str, item_id: str, api_key: str) -> list[dict
 
 
 def fetch_item_info(base_url: str, item_id: str, api_key: str,
-                    fetch_segments: bool = True) -> ItemInfo:
+                    fetch_segments: bool = True, user_id: str = "") -> ItemInfo:
     """Read title + audio/subtitle tracks. Tries several endpoints for API-key auth."""
     errors, item, sources = [], None, None
     try:
@@ -1728,12 +2006,22 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str,
     outro_secs, outro_src = resolve_outro_timestamp(
         segments, (item or {}).get("Chapters") or [], runtime_seconds
     )
+    resume_secs = 0.0
+    played_flag = False
+    udata = _parse_user_data_dict((item or {}).get("UserData"))
+    if udata is None and item_type.lower() != "playlist":
+        with contextlib.suppress(Exception):
+            udata = fetch_item_user_data(base_url, item_id, api_key, user_id=user_id)
+    if udata is not None:
+        resume_secs = udata.position_seconds
+        played_flag = udata.played
     return ItemInfo(
         name, media_source_id, audio, subtitles, default_audio,
         video=video_info, runtime_seconds=runtime_seconds,
         item_type=item_type, series_id=series_id, series_name=series_name,
         season_id=season_id, season_num=s_num, episode_num=e_num,
         outro_start_seconds=outro_secs, outro_source=outro_src,
+        resume_seconds=resume_secs, played=played_flag,
     )
 
 
@@ -7438,6 +7726,224 @@ class AirPlaySession:
             self._thread.join(timeout=2.0)
 
 
+class PlaybackProgressSyncer:
+    """Periodically syncs exact playback position & watched state back to Jellyfin."""
+
+    def __init__(self, server: "RelayServer", user_id: str = "", user_name: str = "",
+                 enabled: bool = True, interval_secs: float = PROGRESS_SYNC_INTERVAL_SECS):
+        self.server = server
+        self._preferred_user = (user_id or "").strip()
+        self._resolved_uid: str = ""
+        self._resolved_uname: str = (user_name or "").strip()
+        self.enabled: bool = bool(enabled)
+        self.interval_secs: float = max(0.5, float(interval_secs or PROGRESS_SYNC_INTERVAL_SECS))
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._last_exact_pos: Optional[float] = None
+        self._last_exact_src: str = ""
+        self._last_synced_pos: Optional[float] = None
+        self._last_sync_mono: float = 0.0
+        self._saw_active: bool = False
+        self._saw_finished: bool = False
+        self.marked_watched: bool = False
+        self.last_sync_status: str = ""
+        self.last_sync_summary: str = ""
+
+    def _ensure_user(self) -> tuple[str, str]:
+        with self._lock:
+            if self._resolved_uid:
+                return self._resolved_uid, self._resolved_uname
+        uid, uname = resolve_user_profile(
+            self.server.src.base_url, self.server.src.api_key,
+            preferred_user=self._preferred_user, preferred_name=self._resolved_uname,
+        )
+        with self._lock:
+            if uid:
+                self._resolved_uid = uid
+                if uname:
+                    self._resolved_uname = uname
+            return self._resolved_uid, self._resolved_uname
+
+    def user_display(self) -> str:
+        with self._lock:
+            return self._resolved_uname or self._resolved_uid or self._preferred_user
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self.enabled = bool(enabled)
+            if not self.enabled and not self.marked_watched:
+                self.last_sync_status = "Off"
+            elif self.enabled and self.last_sync_status == "Off":
+                self.last_sync_status = ""
+        self.server.log(f"Jellyfin progress sync {'enabled' if enabled else 'disabled'}")
+
+    def _sample(self) -> tuple[Optional[float], str, bool]:
+        pos, src = self.server.estimated_playback_position()
+        cast_snap = self.server.cast_snapshot()
+        ap_snap = self.server.airplay_snapshot()
+        vlc_snap = self.server.vlc_snapshot()
+        is_playing = bool(
+            (cast_snap and cast_snap.state == "PLAYING")
+            or (ap_snap and ap_snap.state == "PLAYING")
+            or (vlc_snap and vlc_snap.state == "PLAYING")
+            or (src == "browser" and pos is not None and pos > 0)
+        )
+        with self._lock:
+            if is_playing:
+                self._saw_active = True
+            if src in EXACT_POSITION_SOURCES and pos is not None and pos >= 0:
+                self._last_exact_pos = float(pos)
+                self._last_exact_src = src
+            if self._saw_active and (
+                (cast_snap is not None and cast_snap.state == "IDLE (FINISHED)")
+                or (ap_snap is not None and ap_snap.state == "Stopped")
+                or (vlc_snap is not None and vlc_snap.state == "Stopped")
+            ):
+                self._saw_finished = True
+            return self._last_exact_pos, self._last_exact_src, self._saw_finished
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None:
+                return
+            self._last_sync_mono = time.monotonic()
+            self._thread = threading.Thread(target=self._run, name="jf-progress-sync", daemon=True)
+            self._thread.start()
+
+    def _sync_once(self, force: bool = False, force_watched: bool = False) -> str:
+        pos, _src, finished = self._sample()
+        with self._lock:
+            if not self.enabled and not force_watched:
+                return ""
+            if self.marked_watched:
+                return self.last_sync_summary
+            last_synced = self._last_synced_pos
+
+        info = self.server.src.info
+        runtime = info.runtime_seconds if info else None
+        outro = info.outro_start_seconds if info else None
+        if force_watched:
+            action = "watched"
+        else:
+            action, _ = classify_playback_sync(pos, runtime, outro, finished=finished)
+        if action == "skip":
+            return ""
+
+        uid, uname = self._ensure_user()
+        if not uid:
+            return ""
+        who = f" ({uname})" if uname else ""
+        if action == "watched":
+            ok, msg = mark_jellyfin_played(
+                self.server.src.base_url, self.server.src.item_id,
+                self.server.src.api_key, user_id=uid, played=True, timeout=3.0,
+            )
+            if ok:
+                with self._lock:
+                    self.marked_watched = True
+                    self.last_sync_status = f"Marked watched ✓{who}"
+                    self.last_sync_summary = f"Marked as watched on Jellyfin{who}"
+                    self._last_sync_mono = time.monotonic()
+                self.server.log(f"Jellyfin: marked as watched{who}")
+                return self.last_sync_summary
+            self.server.log(f"WARNING {msg}")
+            return ""
+
+        assert pos is not None
+        min_delta = 2.0 if force else 5.0
+        if last_synced is not None and abs(pos - last_synced) < min_delta:
+            return self.last_sync_summary
+        ok, msg = report_jellyfin_progress(
+            self.server.src.base_url, self.server.src.item_id,
+            self.server.src.api_key, pos, user_id=uid, timeout=3.0,
+        )
+        if ok:
+            with self._lock:
+                self._last_synced_pos = pos
+                self._last_sync_mono = time.monotonic()
+                self.last_sync_status = f"Saved {fmt_duration(pos)}{who}"
+                self.last_sync_summary = f"Jellyfin progress saved at {fmt_duration(pos)}{who}"
+            self.server.log(f"Jellyfin: saved progress at {fmt_duration(pos)}{who}")
+            return self.last_sync_summary
+        self.server.log(f"WARNING {msg}")
+        return ""
+
+    def _run(self) -> None:
+        poll_step = min(2.0, max(0.2, self.interval_secs / 4.0))
+        while not self._stop_event.wait(poll_step):
+            self._sample()
+            with self._lock:
+                due = (
+                    self.enabled
+                    and not self.marked_watched
+                    and (time.monotonic() - self._last_sync_mono) >= self.interval_secs
+                )
+            if due:
+                with contextlib.suppress(Exception):
+                    self._sync_once(force=False)
+
+    def mark_watched(self, played: bool = True) -> tuple[bool, str]:
+        uid, uname = self._ensure_user()
+        if not uid:
+            return False, "couldn't determine Jellyfin user profile"
+        who = f" ({uname})" if uname else ""
+        ok, msg = mark_jellyfin_played(
+            self.server.src.base_url, self.server.src.item_id,
+            self.server.src.api_key, user_id=uid, played=played, timeout=5.0,
+        )
+        if ok:
+            with self._lock:
+                self.marked_watched = bool(played)
+                self.last_sync_status = (f"Marked watched ✓{who}" if played else f"Marked unwatched{who}")
+                self.last_sync_summary = f"{msg}{who}"
+            self.server.log(f"Jellyfin: {msg.lower()}{who}")
+            return True, f"{msg}{who}"
+        self.server.log(f"WARNING {msg}")
+        return False, msg
+
+    def save_now(self, position_secs: float) -> tuple[bool, str]:
+        uid, uname = self._ensure_user()
+        if not uid:
+            return False, "couldn't determine Jellyfin user profile"
+        who = f" ({uname})" if uname else ""
+        pos = max(0.0, float(position_secs))
+        ok, msg = report_jellyfin_progress(
+            self.server.src.base_url, self.server.src.item_id,
+            self.server.src.api_key, pos, user_id=uid, timeout=5.0,
+        )
+        if ok:
+            with self._lock:
+                self._last_exact_pos = pos
+                self._last_synced_pos = pos
+                self._last_sync_mono = time.monotonic()
+                self.marked_watched = False
+                self.last_sync_status = f"Saved {fmt_duration(pos)}{who}"
+                self.last_sync_summary = f"Jellyfin progress saved at {fmt_duration(pos)}{who}"
+            self.server.log(f"Jellyfin: saved progress at {fmt_duration(pos)}{who}")
+            return True, f"{msg}{who}"
+        self.server.log(f"WARNING {msg}")
+        return False, msg
+
+    def last_known_exact_position(self) -> Optional[float]:
+        self._sample()
+        with self._lock:
+            return self._last_exact_pos
+
+    def finalize(self, force_watched: bool = False, skip_sync: bool = False) -> str:
+        self._stop_event.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        if skip_sync:
+            return ""
+        try:
+            return self._sync_once(force=True, force_watched=force_watched)
+        except Exception:
+            return ""
+
+
 class RelayServer:
     """Owns the HTTP server thread. Raises OSError (port busy) or RuntimeError."""
 
@@ -7448,7 +7954,10 @@ class RelayServer:
                  airplay_credentials: Optional[Mapping[str, str]] = None,
                  start_position_secs: float = 0.0,
                  queue_meta: Optional[dict] = None,
-                 vlc_binary: Optional[str] = None):
+                 vlc_binary: Optional[str] = None,
+                 user_id: str = "",
+                 user_name: str = "",
+                 sync_interval_secs: float = PROGRESS_SYNC_INTERVAL_SECS):
         self.mode, self.src, self.log = mode, src, log
         self.start_position_secs = max(0.0, float(start_position_secs or 0.0))
         self.src.start_position_secs = self.start_position_secs
@@ -7463,6 +7972,10 @@ class RelayServer:
         self.airplay_session: Optional[AirPlaySession] = None
         self._vlc_binary: Optional[str] = vlc_binary
         self.vlc_session: Optional[VlcSession] = None
+        self.progress_sync = PlaybackProgressSyncer(
+            self, user_id=user_id, user_name=user_name,
+            enabled=src.s.sync_progress, interval_secs=sync_interval_secs,
+        )
         self.player_ctrl = PlayerControlState(
             title=src.title or "Jellyfin Stream",
             src_url=f"{src.prefix}master.m3u8",
@@ -7782,8 +8295,10 @@ class RelayServer:
                 open_in_safari(self.player_url)
         elif self.mode == "cast" and self.cast_device is not None:
             self.start_cast(self.cast_device, start_position_secs=self.start_position_secs)
+        self.progress_sync.start()
 
-    def stop(self) -> None:
+    def stop(self, skip_sync: bool = False, force_watched: bool = False) -> str:
+        sync_msg = self.progress_sync.finalize(force_watched=force_watched, skip_sync=skip_sync)
         self.stop_vlc()
         self.stop_cast()
         self.stop_airplay()
@@ -7806,6 +8321,7 @@ class RelayServer:
         if self.session_dir is not None:
             self._remove_session_dir()
             self.log("Session cache deleted")
+        return sync_msg
 
 
 # ==========================================================================
@@ -7907,7 +8423,7 @@ MIN_W, MIN_H = 64, 22
 LABEL_W = 18
 CHOICE_KEYS = {"mode", "castbuf", "codec", "resolution", "vbitrate", "drange",
                "acodec", "achannels", "abitrate", "buffer", "bahead", "dlcap", "lidawake",
-               "audio", "subs"}
+               "sync", "audio", "subs"}
 STATIC_KEYS = {"header", "title"}
 
 
@@ -7952,17 +8468,87 @@ def make_sparkline(history: list[int], width: int) -> str:
     return "".join(out)
 
 
+def shortcut_sections(context: str = "home",
+                      has_lid: Optional[bool] = None) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Return grouped (section_title, [(keys, description), ...]) for the '?' shortcuts pop-up."""
+    lid = is_macbook_with_lid() if has_lid is None else bool(has_lid)
+    if context == "streaming":
+        live_rows = [
+            ("e", "Edit stream settings & tracks (resumes at current position)"),
+            ("a / t", "Quick-switch audio track / subtitles"),
+            ("j", "Jellyfin sync (mark watched, save timestamp, toggle auto-sync)"),
+        ]
+        if lid:
+            live_rows.append(("w", "Toggle MacBook lid-closed awake"))
+        return [
+            ("Playback Controls (Cast / AirPlay / Direct VLC)", [
+                ("Space / p", "Play / Pause"),
+                ("← / →", "Seek backward / forward 15s"),
+                ("+ / -", "Volume up / down (10%)"),
+                ("m", "Mute / Unmute (Google Cast)"),
+            ]),
+            ("Live Stream & Sync", live_rows),
+            ("Episodes & Playlists", [
+                ("n / N", "Next / previous episode or playlist item"),
+                ("l", "Browse season / series episodes or playlist"),
+            ]),
+            ("Players & Targets", [
+                ("c", "Copy local stream URL to clipboard"),
+                ("v", "Open in VLC (or reopen in Direct VLC mode)"),
+                ("o", "Open web player in Safari"),
+                ("g / r", "Switch or disconnect Google Cast / AirPlay target"),
+            ]),
+            ("Session", [
+                ("?", "Show this keyboard shortcuts pop-up"),
+                ("q / s", "Stop streaming and return to Home"),
+            ]),
+        ]
+    setting_rows = [
+        ("a / t", "Pick audio track / subtitles"),
+        ("d", "Toggle Dynamic Range (SDR / HDR)"),
+        ("b", "Toggle Buffer mode (Disk buffer / Live proxy)"),
+    ]
+    if lid:
+        setting_rows.append(("w", "Toggle MacBook lid-closed awake"))
+    setting_rows.extend([
+        ("p", "Open Presets menu"),
+        ("k", "Set Jellyfin API key"),
+    ])
+    return [
+        ("Navigation", [
+            ("↑ / ↓ / j / Tab", "Move between rows"),
+            ("← / → / h / l", "Cycle value on the selected row"),
+            ("Enter / Space", "Open picker or edit field"),
+        ]),
+        ("Source & Queue", [
+            ("u", "Stream menu (paste URL, search, queue)"),
+            ("/", "Search Jellyfin library directly"),
+            ("n / N", "Next / previous episode or playlist item"),
+            ("m", "Cycle streaming mode (URL / VLC / AirPlay / Cast)"),
+            ("g / r", "Select Google Cast / AirPlay target"),
+        ]),
+        ("Settings & Tracks", setting_rows),
+        ("Actions", [
+            ("s", "Start streaming"),
+            ("?", "Show this keyboard shortcuts pop-up"),
+            ("q", "Quit"),
+        ]),
+    ]
+
+
 class TUI:
     def __init__(self, scr, settings: StreamSettings, mode: str, store: PresetStore,
                  cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None,
                  cast_device: Optional[CastDevice] = None,
-                 airplay_device: Optional[AirPlayDevice] = None):
+                 airplay_device: Optional[AirPlayDevice] = None,
+                 cli_user: Optional[str] = None):
         self.scr = scr
         self.settings = settings
         self.mode = mode
         self.store = store
         self.cli_api_key = (cli_api_key or "").strip()
         self.cli_server_url = (cli_server_url or "").strip()
+        self.cli_user = (cli_user or "").strip()
         self.cast_device: Optional[CastDevice] = cast_device
         self.airplay_device: Optional[AirPlayDevice] = airplay_device
         self.url = ""
@@ -8039,6 +8625,13 @@ class TUI:
             return self.parsed[0]
         return ""
 
+    def effective_user_spec(self) -> tuple[str, str]:
+        if self.cli_user:
+            return self.cli_user, self.cli_user
+        if self.store.user_id:
+            return self.store.user_id, (self.store.user_name or self.store.user_id)
+        return "", ""
+
     # ---------------------------------------------------------------- labels
     def stream_label(self) -> str:
         if self.stream_origin == "search" and self.parsed:
@@ -8086,12 +8679,30 @@ class TUI:
             return f"{mask_api_key(self.url_api_key)}  ·  from URL (press Enter to save)"
         return "not set — press Enter or k to configure"
 
+    def user_label(self) -> str:
+        if self.cli_user:
+            return f"{self.cli_user}  ·  from --user"
+        if self.store.user_id:
+            shown = self.store.user_name or self.store.user_id
+            return f"{shown}  ·  {self.store.path.name}"
+        return "Auto (first active admin — press Enter to choose)"
+
+    def sync_label(self) -> str:
+        if self.settings.sync_progress:
+            return "On  (auto-save timestamps & mark watched)"
+        return "Off  (do not report playback status)"
+
     def title_label(self) -> str:
         if not self.info:
             return "—"
+        tags = []
         if self.info.video:
-            return f"{self.info.name}  [{self.info.video.describe()}]"
-        return self.info.name
+            tags.append(self.info.video.describe())
+        if self.info.resume_seconds >= 5.0:
+            tags.append(f"Resume {fmt_duration(self.info.resume_seconds)}")
+        elif self.info.played:
+            tags.append("Watched")
+        return f"{self.info.name}  [{' · '.join(tags)}]" if tags else self.info.name
 
     def dynamic_range_label(self) -> str:
         s = self.settings
@@ -8213,6 +8824,7 @@ class TUI:
             [("lidawake", "Lid-closed awake", self.lid_awake_label())]
             if is_macbook_with_lid() else []
         ) + [
+            ("sync", "Jellyfin sync", self.sync_label()),
             ("header", "Tracks", ""),
             ("audio", "Audio track", self.audio_label()),
             ("subs", "Subtitles", self.sub_label()),
@@ -8222,6 +8834,7 @@ class TUI:
             ("presets", "Presets…", f"{len(self.store.presets)} saved  ·  {self.store.path}"),
             ("server", "Jellyfin server…", self.server_label()),
             ("apikey", "Jellyfin API key…", self.api_key_label()),
+            ("user", "Jellyfin user…", self.user_label()),
             ("uninstall", "Uninstall…",
              str(APP_DIR) if is_installed() else "not installed - run with --install"),
             ("header", "", ""),
@@ -8283,7 +8896,7 @@ class TUI:
                             else self.a("dim") if (key == "title" or locked) else curses.A_NORMAL)
                 dim_val = ((key == "stream" and not self.parsed)
                            or (key == "castdev" and not self.cast_device)
-                           or key in ("presets", "server", "apikey", "uninstall")
+                           or key in ("presets", "server", "apikey", "user", "uninstall")
                            or locked)
                 val_attr = (self.a("warn") if (key == "apikey" and not self.effective_api_key())
                             else self.a("dim") if dim_val else curses.A_NORMAL)
@@ -8302,11 +8915,7 @@ class TUI:
         except curses.error:
             pass
         put(scr, h - 2, 1, ell(self.status, w - 2), self.a(self.status_kind))
-        ep_hint = "  n/N ep" if self.episode_context else ""
-        cast_hint = "  g cast" if self.mode == "cast" else ("  r airplay" if self.mode == "airplay" else "")
-        lid_hint = "  w lid" if is_macbook_with_lid() else ""
-        put(scr, h - 1, 1, ell(f"↑↓ move  ←→ change  Enter select  u stream  / search{ep_hint}{cast_hint}  "
-                               f"d HDR/SDR  b buffer{lid_hint}  a audio  t subs  p presets  k key  s start  q quit", w - 2),
+        put(scr, h - 1, 1, ell("↑↓ move   ←→ change   Enter select   s start   ? shortcuts   q quit", w - 2),
             self.a("dim"))
         scr.noutrefresh()
 
@@ -8456,6 +9065,69 @@ class TUI:
         (bg_draw or self.draw_home)()
         self._message_box("Please wait", message, "", None)
 
+    def show_shortcuts(self, context: str = "home", bg_draw=None) -> None:
+        draw_bg = bg_draw or self.draw_home
+        sections = shortcut_sections(context=context)
+        lines: list[tuple[str, str, str]] = []
+        key_w = max(len(k) for _, items in sections for k, _ in items)
+        for sec_i, (heading, items) in enumerate(sections):
+            if sec_i > 0:
+                lines.append(("blank", "", ""))
+            lines.append(("header", heading.upper(), ""))
+            for keys, desc in items:
+                lines.append(("item", keys, desc))
+        top = 0
+        title = "Keyboard shortcuts — Streaming" if context == "streaming" else "Keyboard shortcuts — Home"
+        while True:
+            draw_bg()
+            h, w = self.scr.getmaxyx()
+            max_line_w = max(
+                len(title) + 6,
+                max((key_w + 5 + len(desc) for kind, _, desc in lines if kind == "item"), default=44),
+            )
+            bw = min(w - 4, max(50, max_line_w + 4))
+            bh = min(h - 2, len(lines) + 4)
+            vis = max(1, bh - 4)
+            max_top = max(0, len(lines) - vis)
+            top = max(0, min(top, max_top))
+            win = self._box(bh, bw, title)
+            for i in range(vis):
+                idx = top + i
+                if idx >= len(lines):
+                    break
+                kind, col1, col2 = lines[idx]
+                y = 1 + i
+                if kind == "header":
+                    put(win, y, 2, ell(col1, bw - 4), self.a("title"))
+                elif kind == "item":
+                    put(win, y, 3, col1.ljust(key_w), self.a("ok"))
+                    desc_x = 3 + key_w + 2
+                    put(win, y, desc_x, ell(col2, bw - desc_x - 2))
+            if top > 0:
+                put(win, 1, bw - 3, "▲", self.a("dim"))
+            if top + vis < len(lines):
+                put(win, vis, bw - 3, "▼", self.a("dim"))
+            hint = ("↑↓ scroll   ? / Esc / Enter close" if max_top > 0
+                    else "Press ?, Esc, q, or Enter to close")
+            put(win, bh - 2, 2, ell(hint, bw - 4), self.a("dim"))
+            win.noutrefresh()
+            curses.doupdate()
+            ch = win.get_wch()
+            if ch in (curses.KEY_UP, "k"):
+                top = max(0, top - 1)
+            elif ch in (curses.KEY_DOWN, "j"):
+                top = min(max_top, top + 1)
+            elif ch == curses.KEY_PPAGE:
+                top = max(0, top - vis)
+            elif ch == curses.KEY_NPAGE:
+                top = min(max_top, top + vis)
+            elif ch == curses.KEY_HOME:
+                top = 0
+            elif ch == curses.KEY_END:
+                top = max_top
+            elif ch in ("\x1b", "?", "q", "Q", "\n", "\r", " ", curses.KEY_ENTER, curses.KEY_F1):
+                return
+
     # ---------------------------------------------------------------- main loop
     def run(self) -> Optional[str]:
         while True:
@@ -8482,6 +9154,8 @@ class TUI:
                 action = "stream"
             elif ch == "/":
                 action = "search_direct"
+            elif ch in ("?", curses.KEY_F1):
+                self.show_shortcuts("home")
             elif ch in ("d", "D"):
                 self.cycle("drange", 1)
             elif ch in ("b", "B"):
@@ -8602,6 +9276,8 @@ class TUI:
                                                s.download_limit_bps, step)
         elif key == "lidawake":
             s.allow_lid_close = not s.allow_lid_close
+        elif key == "sync":
+            s.sync_progress = not s.sync_progress
         elif key == "audio":
             if self.info and self.info.audio:
                 s.audio_index = cycle_value([t.index for t in self.info.audio], s.audio_index, step)
@@ -8758,6 +9434,14 @@ class TUI:
             i = self.pick("Lid-closed awake (MacBook)", opts, 1 if s.allow_lid_close else 0)
             if i is not None:
                 s.allow_lid_close = (i == 1)
+        elif key == "sync":
+            opts = [
+                "On  - auto-save resume timestamps & mark finished items watched on Jellyfin",
+                "Off - do not report playback progress or watched state to Jellyfin",
+            ]
+            i = self.pick("Jellyfin watch sync", opts, 0 if s.sync_progress else 1)
+            if i is not None:
+                s.sync_progress = (i == 0)
         elif key == "audio":
             self.pick_audio()
         elif key == "subs":
@@ -8770,6 +9454,8 @@ class TUI:
             self.edit_server_url()
         elif key == "apikey":
             self.edit_api_key()
+        elif key == "user":
+            self.edit_jellyfin_user()
         elif key == "uninstall":
             return self.uninstall_flow()
         elif key == "quit":
@@ -8839,6 +9525,58 @@ class TUI:
             return True
         self.flash(f"Cleared saved API key in {self.store.path}", "warn")
         return False
+
+    def edit_jellyfin_user(self) -> bool:
+        if not self.effective_server_url():
+            if not self.edit_server_url(require_non_empty=True):
+                self.flash("Set your Jellyfin server URL first to load users.", "warn")
+                return False
+        base_url = self.effective_server_url()
+        if not self.effective_api_key():
+            self.edit_api_key()
+            if not self.effective_api_key():
+                self.flash("A Jellyfin API key is required to list users (press k).", "warn")
+                return False
+        api_key = self.effective_api_key()
+        self.busy(f"Loading Jellyfin users from {base_url}…")
+        users = list_jellyfin_users(base_url, api_key)
+        if not users:
+            self.alert(
+                "Couldn't load users",
+                f"No Jellyfin user profiles were returned by {base_url}.\n"
+                "Check your server URL, API key, and Tailscale connection.",
+            )
+            return False
+        cur_uid, _ = self.effective_user_spec()
+        opts = ["Auto (first active admin)"] + [u.display_label() for u in users]
+        cur = 0
+        if cur_uid:
+            hit = find_jellyfin_user(users, cur_uid)
+            if hit:
+                cur = users.index(hit) + 1
+        i = self.pick("Jellyfin user (for progress & watched sync)", opts, cur)
+        if i is None:
+            return False
+        try:
+            if i == 0:
+                self.store.set_user("", "")
+                self.cli_user = ""
+                self.flash("Jellyfin user set to Auto.", "ok")
+            else:
+                chosen = users[i - 1]
+                self.store.set_user(chosen.user_id, chosen.name)
+                self.cli_user = ""
+                self.flash(f"Saved Jellyfin user: {chosen.name} ({self.store.path.name})", "ok")
+        except OSError as e:
+            self.alert("Couldn't save user", str(e))
+            return False
+        if self.parsed and self.info:
+            uid_now, _ = self.effective_user_spec()
+            udata = fetch_item_user_data(self.parsed[0], self.parsed[1], api_key, user_id=uid_now)
+            if udata is not None:
+                self.info.resume_seconds = udata.position_seconds
+                self.info.played = udata.played
+        return True
 
     def choose_stream_source(self):
         opts = [
@@ -9251,8 +9989,9 @@ class TUI:
         if not quiet_busy:
             self.busy("Reading audio and subtitle tracks from Jellyfin…")
         base_url, item_id = self.parsed
+        pref_uid, _ = self.effective_user_spec()
         try:
-            info = fetch_item_info(base_url, item_id, api_key)
+            info = fetch_item_info(base_url, item_id, api_key, user_id=pref_uid)
         except PlaylistItemDetected as pl:
             picked = self._browse_playlist(base_url, api_key, pl.playlist_id, pl.name)
             if picked is not None:
@@ -9336,6 +10075,9 @@ class TUI:
             self.episode_context = None
 
         vbadge = f" [{info.video.range_label}]" if info.video else ""
+        res_note = (f"  ·  Resume {fmt_duration(info.resume_seconds)}"
+                    if info.resume_seconds >= 5.0
+                    else ("  ·  Watched" if info.played else ""))
         ep_note = ""
         if self._queue_neighbor(1):
             ep_note = (
@@ -9344,7 +10086,7 @@ class TUI:
                 else "  (press n for next ep)"
             )
         self.flash(f'Loaded "{info.name}"{vbadge}: {len(info.audio)} audio, '
-                   f"{len(info.subtitles)} subtitle tracks.{ep_note}", "ok")
+                   f"{len(info.subtitles)} subtitle tracks.{res_note}{ep_note}", "ok")
 
     def pick_audio(self):
         if not self.info:
@@ -9662,6 +10404,7 @@ class TUI:
             if has_lid:
                 entries.append(("lidawake", f"Lid-closed awake   {'On (MacBook stays awake)' if draft.allow_lid_close else 'Off'}"))
             entries.extend([
+                ("sync", f"Jellyfin sync      {'On (auto progress & watched)' if draft.sync_progress else 'Off'}"),
                 ("audio", f"Audio track        {_fmt_audio_lbl()}"),
                 ("subs", f"Subtitles          {_fmt_sub_lbl()}"),
                 ("preset", "Load preset…"),
@@ -9679,13 +10422,21 @@ class TUI:
                     draft, self.mode, self.cast_device if self.mode == "cast" else None
                 )
                 lid_changed = (draft.allow_lid_close != self.settings.allow_lid_close)
+                sync_changed = (draft.sync_progress != self.settings.sync_progress)
                 other_changed = (
-                    replace(draft, allow_lid_close=self.settings.allow_lid_close) != self.settings
+                    replace(
+                        draft,
+                        allow_lid_close=self.settings.allow_lid_close,
+                        sync_progress=self.settings.sync_progress,
+                    ) != self.settings
                     or abs(resume_secs - orig_resume) >= 0.5
                 )
                 if lid_changed:
                     self._set_live_lid_awake(draft.allow_lid_close, server)
                     draft.allow_lid_close = self.settings.allow_lid_close
+                if sync_changed:
+                    self.settings.sync_progress = draft.sync_progress
+                    server.progress_sync.set_enabled(draft.sync_progress)
                 if not other_changed:
                     return None
                 self.settings = draft
@@ -9770,6 +10521,8 @@ class TUI:
                     draft.buffer_mode = keys[j]
             elif ekey == "lidawake":
                 draft.allow_lid_close = not draft.allow_lid_close
+            elif ekey == "sync":
+                draft.sync_progress = not draft.sync_progress
             elif ekey == "audio" and self.info and self.info.audio:
                 tracks = self.info.audio
                 cur = next((k for k, t in enumerate(tracks) if t.index == draft.audio_index), 0)
@@ -9794,6 +10547,59 @@ class TUI:
                     sanitize_settings_for_mode(
                         draft, self.mode, self.cast_device if self.mode == "cast" else None
                     )
+
+    def _jellyfin_sync_menu(self, server, logs) -> None:
+        bg = lambda: self.draw_running(server, logs)
+        syncer = server.progress_sync
+        pos, pos_src = server.estimated_playback_position()
+        exact_pos = syncer.last_known_exact_position()
+        save_pos = exact_pos if exact_pos is not None else pos
+        pos_note = (f" (at {fmt_duration(save_pos)}"
+                    + (f", {pos_src}" if pos_src and exact_pos is None else "")
+                    + ")"
+                    if (save_pos is not None and save_pos > 0) else "")
+        watched_lbl = (
+            "↺  Mark as unwatched on Jellyfin"
+            if syncer.marked_watched else "✓  Mark as watched on Jellyfin"
+        )
+        opts = [
+            watched_lbl,
+            f"⏱  Save progress to Jellyfin now{pos_note}",
+            "✎  Save custom timestamp to Jellyfin…",
+            f"Auto-sync progress: {'On' if syncer.enabled else 'Off'}  (toggle)",
+            "Back",
+        ]
+        who = syncer.user_display()
+        title = f"Jellyfin sync ({who})" if who else "Jellyfin sync"
+        i = self.pick(title, opts, 0, bg_draw=bg)
+        if i is None or i == 4:
+            return
+        if i == 0:
+            syncer.mark_watched(played=not syncer.marked_watched)
+        elif i == 1:
+            if save_pos is not None and save_pos > 0:
+                syncer.save_now(save_pos)
+            else:
+                text = self.prompt_text(
+                    "Save Jellyfin timestamp", "0:00",
+                    "Enter SS, MM:SS, or HH:MM:SS to save to Jellyfin Continue Watching",
+                    _validator(parse_timestamp), bg_draw=bg,
+                )
+                if text is not None:
+                    syncer.save_now(parse_timestamp(text))
+        elif i == 2:
+            initial = fmt_duration(save_pos) if (save_pos is not None and save_pos > 0) else "0:00"
+            text = self.prompt_text(
+                "Save Jellyfin timestamp", initial,
+                "Enter SS, MM:SS, or HH:MM:SS (e.g. 42:15 or 1:05:10)",
+                _validator(parse_timestamp), bg_draw=bg,
+            )
+            if text is not None:
+                syncer.save_now(parse_timestamp(text))
+        elif i == 3:
+            new_state = not syncer.enabled
+            self.settings.sync_progress = new_state
+            syncer.set_enabled(new_state)
 
     def _show_next_episode_popup(self, server, logs, next_item: SearchResult,
                                  outro_secs: Optional[float], outro_source: str,
@@ -9841,16 +10647,31 @@ class TUI:
                 self.flash("A Jellyfin API key is required to stream (press k to set one).", "err")
                 return
         api_key = self.effective_api_key()
+        pref_uid, pref_uname = self.effective_user_spec()
         if not self.info:
             base_url, item_id = self.parsed
             try:
-                self.info = fetch_item_info(base_url, item_id, api_key)
+                self.info = fetch_item_info(base_url, item_id, api_key, user_id=pref_uid)
                 if self.settings.audio_index is None:
                     self.settings.audio_index = self.info.default_audio
             except Exception:
                 pass
 
         start_pos = 0.0
+        if self.info and self.info.resume_seconds >= 5.0:
+            choice = self.pick(
+                f"Resume {self.info.name}?",
+                [
+                    f"▶  Resume from Jellyfin at {fmt_duration(self.info.resume_seconds)}",
+                    "↺  Start from beginning (0:00)",
+                ],
+                0,
+            )
+            if choice is None:
+                return
+            if choice == 0:
+                start_pos = self.info.resume_seconds
+
         open_browser = True
         logs = collections.deque(maxlen=500)
 
@@ -9868,6 +10689,7 @@ class TUI:
                 log(f"WARNING {msg_lid}")
                 self.settings.allow_lid_close = False
 
+        last_sync_msg = ""
         try:
             while True:
                 base_url, item_id = self.parsed
@@ -9889,7 +10711,7 @@ class TUI:
                 )
                 queue_meta = self._build_queue_meta()
                 self.busy("Starting the relay…" if start_pos <= 0
-                          else f"Restarting stream at {fmt_duration(start_pos)}…")
+                          else f"Starting stream at {fmt_duration(start_pos)}…")
                 try:
                     server = RelayServer(
                         self.mode, src, log, cast_device=target_cast,
@@ -9897,6 +10719,8 @@ class TUI:
                         airplay_credentials=ap_creds,
                         start_position_secs=start_pos,
                         queue_meta=queue_meta,
+                        user_id=pref_uid,
+                        user_name=pref_uname,
                     )
                 except OSError as e:
                     alt = find_free_port(settings.port) if e.errno == errno.EADDRINUSE else None
@@ -9915,6 +10739,8 @@ class TUI:
                                 airplay_credentials=ap_creds,
                                 start_position_secs=start_pos,
                                 queue_meta=queue_meta,
+                                user_id=pref_uid,
+                                user_name=pref_uname,
                             )
                         except (OSError, RuntimeError) as e2:
                             self.alert("Can't start", str(e2))
@@ -9930,22 +10756,31 @@ class TUI:
                     log(f"WARNING can't reach {base_url} - is Tailscale connected?")
                 server.start(open_browser=open_browser)
                 if start_pos > 0:
-                    log(f"Relay resumed on port {settings.port} at {fmt_duration(start_pos)}")
+                    log(f"Relay started on port {settings.port} at {fmt_duration(start_pos)}")
                 else:
                     log(f"Relay started on port {settings.port}")
                 action = None
                 try:
                     action = self.running_screen(server, logs)
                 finally:
+                    is_restart = isinstance(action, tuple) and action[0] == "restart"
+                    is_switch = isinstance(action, tuple) and action[0] == "switch_item"
+                    force_watched = bool(is_switch and len(action) >= 3 and action[2])
                     stop_msg = (
-                        "Applying new settings and resuming…"
-                        if (isinstance(action, tuple) and action[0] == "restart")
-                        else ("Switching stream…"
-                              if (isinstance(action, tuple) and action[0] == "switch_item")
-                              else "Stopping the stream and Jellyfin transcodes…")
+                        "Applying new settings and resuming…" if is_restart
+                        else ("Switching stream…" if is_switch
+                              else "Stopping the stream and syncing playback to Jellyfin…")
                     )
                     self.busy(stop_msg)
-                    server.stop()
+                    sync_msg = server.stop(skip_sync=is_restart, force_watched=force_watched)
+                    if not is_restart and not is_switch:
+                        last_sync_msg = sync_msg
+                        if self.info is not None:
+                            if server.progress_sync.marked_watched:
+                                self.info.played = True
+                                self.info.resume_seconds = 0.0
+                            elif server.progress_sync._last_synced_pos is not None:
+                                self.info.resume_seconds = server.progress_sync._last_synced_pos
                 if isinstance(action, tuple) and action[0] == "restart":
                     start_pos = max(0.0, float(action[1] or 0.0))
                     open_browser = False
@@ -9961,16 +10796,21 @@ class TUI:
             self._active_lid_guard = None
             lid_guard.stop()
 
-        lid_note = " · MacBook lid sleep restored" if lid_guard.restored else ""
+        notes = []
+        if last_sync_msg:
+            notes.append(last_sync_msg)
+        if lid_guard.restored:
+            notes.append("MacBook lid sleep restored")
+        extra = (" · " + " · ".join(notes)) if notes else ""
         if self.settings.buffer_mode == "disk":
             self.flash(
-                f"Stream stopped - session cache deleted{lid_note}. Change settings and press s to stream again.",
-                "info",
+                f"Stream stopped - session cache deleted{extra}. Change settings and press s to stream again.",
+                "ok" if last_sync_msg else "info",
             )
         else:
             self.flash(
-                f"Stream stopped{lid_note}. Change settings and press s to stream again.",
-                "info",
+                f"Stream stopped{extra}. Change settings and press s to stream again.",
+                "ok" if last_sync_msg else "info",
             )
 
     def running_screen(self, server, logs):
@@ -10024,7 +10864,7 @@ class TUI:
                         finally:
                             self.scr.timeout(500)
                         if play_next:
-                            return ("switch_item", nxt_ep[0])
+                            return ("switch_item", nxt_ep[0], True)
                         outro_dismissed = True
 
                 self.draw_running(server, logs)
@@ -10036,7 +10876,13 @@ class TUI:
                     return None
                 if ch in ("q", "Q", "s", "S"):
                     return None
-                if ch in ("e", "E"):
+                if ch in ("?", curses.KEY_F1):
+                    self.scr.timeout(-1)
+                    try:
+                        self.show_shortcuts("streaming", bg_draw=lambda: self.draw_running(server, logs))
+                    finally:
+                        self.scr.timeout(500)
+                elif ch in ("e", "E"):
                     self.scr.timeout(-1)
                     try:
                         res = self._edit_live_settings(server, logs)
@@ -10044,6 +10890,12 @@ class TUI:
                         self.scr.timeout(500)
                     if res:
                         return res
+                elif ch in ("j", "J"):
+                    self.scr.timeout(-1)
+                    try:
+                        self._jellyfin_sync_menu(server, logs)
+                    finally:
+                        self.scr.timeout(500)
                 elif ch in ("w", "W") and is_macbook_with_lid() and self._active_lid_guard is not None:
                     self.scr.timeout(-1)
                     try:
@@ -10219,6 +11071,8 @@ class TUI:
                 "Disabled — safe to close MacBook lid (auto-restores on stop)"
                 if lid_guard.managed else "Already disabled externally",
             ))
+        if server.progress_sync.last_sync_status:
+            info_rows.append(("Jellyfin", server.progress_sync.last_sync_status))
         if self.episode_context and self.episode_context.get("episodes"):
             q_kind = "Playlist" if self.episode_context.get("kind") == "playlist" else "Episode"
             q_idx = self.episode_context["index"] + 1
@@ -10232,7 +11086,11 @@ class TUI:
             info_rows.append(("Up Next", "  ·  ".join(q_parts)))
         for label, value in info_rows:
             put(scr, y, 2, label, self.a("dim"))
-            val_attr = self.a("ok") if label == "Lid sleep" else 0
+            val_attr = (
+                self.a("ok") if (label == "Lid sleep" or (label == "Jellyfin" and value != "Off"))
+                else self.a("dim") if label == "Jellyfin"
+                else 0
+            )
             put(scr, y, 2 + LABEL_W, ell(value, w - 4 - LABEL_W), val_attr)
             y += 1
         y += 1
@@ -10431,20 +11289,10 @@ class TUI:
             scr.hline(h - 2, 0, curses.ACS_HLINE, w)
         except curses.error:
             pass
-        q_hint = ""
-        if self.episode_context and self.episode_context.get("episodes"):
-            q_hint = "  n/N/l list" if self.episode_context.get("kind") == "playlist" else "  n/N/l ep"
-        lid_hint = ""
-        if is_macbook_with_lid():
-            lid_hint = "  w lid:ON" if (lid_guard and lid_guard.active) else "  w lid"
-        if cast_snap is not None:
-            footer = f"Space play/pause  ←→ ±15s  +- vol  m mute  e edit  a audio  t subs{q_hint}{lid_hint}  g Cast  q stop"
-        elif ap_snap is not None:
-            footer = f"Space play/pause  ←→ ±15s  +- vol  e edit  a audio  t subs{q_hint}{lid_hint}  r AirPlay  o Safari  q stop"
-        elif vlc_snap is not None:
-            footer = f"Space play/pause  ←→ ±15s  +- vol  e edit  a audio  t subs{q_hint}{lid_hint}  v reopen VLC  q stop"
+        if cast_snap is not None or ap_snap is not None or vlc_snap is not None:
+            footer = "Space play/pause   ←→ ±15s   +- vol   e edit   ? shortcuts   q stop"
         else:
-            footer = f"e edit  a audio  t subs{q_hint}{lid_hint}  c copy  v VLC  o Safari  g Cast  r AirPlay  q stop"
+            footer = "e edit   ? shortcuts   q stop"
         put(scr, h - 1, 1, ell(footer, w - 2), self.a("dim"))
         scr.noutrefresh()
         curses.doupdate()
@@ -10532,7 +11380,8 @@ class TUI:
 def run_tui(settings: StreamSettings, mode: str, store: PresetStore,
             cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None,
             cast_device: Optional[CastDevice] = None,
-            airplay_device: Optional[AirPlayDevice] = None) -> None:
+            airplay_device: Optional[AirPlayDevice] = None,
+            cli_user: Optional[str] = None) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit("The interactive TUI needs a terminal. Pass a Jellyfin URL to run headless "
                  f"(see {APP_NAME} --help).")
@@ -10544,7 +11393,8 @@ def run_tui(settings: StreamSettings, mode: str, store: PresetStore,
     try:
         message = curses.wrapper(
             lambda scr: TUI(scr, settings, mode, store, cli_api_key, cli_server_url,
-                            cast_device=cast_device, airplay_device=airplay_device).run()
+                            cast_device=cast_device, airplay_device=airplay_device,
+                            cli_user=cli_user).run()
         )
     except curses.error as e:
         sys.exit(f"Couldn't start the TUI ({e}). Check $TERM, or pass a URL to run headless.")
@@ -10628,7 +11478,9 @@ def list_presets(store: PresetStore) -> None:
     print(f"Presets file    : {store.path}{suffix}")
     print(f"Jellyfin server : {store.server_url or '(not set)'}")
     key_status = mask_api_key(store.api_key) if store.api_key else "(not set)"
-    print(f"Jellyfin API key: {key_status}\n")
+    print(f"Jellyfin API key: {key_status}")
+    user_status = (store.user_name or store.user_id) if store.user_id else "(auto)"
+    print(f"Jellyfin user   : {user_status}\n")
     if not store.presets:
         print("  (none)")
         return
@@ -10701,18 +11553,30 @@ def cli_airplay_pair(spec: str, store: PresetStore) -> None:
 
 def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore,
                  api_key: str, cast_device: Optional[CastDevice] = None,
-                 airplay_device: Optional[AirPlayDevice] = None) -> None:
+                 airplay_device: Optional[AirPlayDevice] = None,
+                 cli_user: Optional[str] = None,
+                 resume_from_jellyfin: bool = False,
+                 start_at_secs: Optional[float] = None) -> None:
     for warning in store.warnings:
         print(f"Warning (presets.json): {warning}", file=sys.stderr)
     if mode == "vlc" and not find_vlc_binary():
         sys.exit("Error: VLC not found in /Applications/VLC.app (or on PATH). "
                  "Install VLC or use --mode url.")
     base_url, item_id = parsed
+    pref_user = (cli_user or "").strip() or store.user_id
+    pref_uname = (cli_user or "").strip() or store.user_name
+    uid, uname = resolve_user_profile(base_url, api_key, preferred_user=pref_user,
+                                      preferred_name=pref_uname)
     info = None
     try:
-        info = fetch_item_info(base_url, item_id, api_key)
+        info = fetch_item_info(base_url, item_id, api_key, user_id=uid or "")
     except Exception:
         pass
+    start_pos = 0.0
+    if start_at_secs is not None:
+        start_pos = max(0.0, float(start_at_secs))
+    elif resume_from_jellyfin and info and info.resume_seconds >= 5.0:
+        start_pos = info.resume_seconds
     src = JellyfinSource(
         base_url, item_id, settings, api_key,
         media_source_id=info.media_source_id if info else None,
@@ -10721,6 +11585,7 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
         info=info,
         mode=mode,
         cast_device=cast_device,
+        start_position_secs=start_pos,
     )
     if not src.is_reachable():
         print(f"Warning: can't reach {base_url} right now. Is Tailscale connected? Starting anyway...")
@@ -10744,7 +11609,9 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     try:
         server = RelayServer(mode, src, log, cast_device=cast_device,
                              airplay_device=airplay_device, airplay_credential=ap_cred,
-                             airplay_credentials=ap_creds)
+                             airplay_credentials=ap_creds,
+                             start_position_secs=start_pos,
+                             user_id=uid or "", user_name=uname)
     except OSError as e:
         lid_guard.stop()
         sys.exit(f"Error: can't listen on port {settings.port} ({e.strerror or e}). "
@@ -10759,6 +11626,13 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     if src.video:
         print(f"  Source video     : {src.video.describe()}")
     print(f"  Buffer           : {settings.buffer_summary()}")
+    if start_pos > 0:
+        print(f"  Starting at      : {fmt_duration(start_pos)}")
+    if settings.sync_progress:
+        who = uname or uid or "auto"
+        print(f"  Jellyfin sync    : On ({who})")
+    else:
+        print("  Jellyfin sync    : Off")
     if lid_guard.active:
         print("  Lid-closed sleep : Disabled (auto-restores on stop)")
     if mode == "cast" or (mode == "airplay" and airplay_device is not None):
@@ -10808,7 +11682,9 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     except KeyboardInterrupt:
         print("\nStopping transcodes on Jellyfin...")
     finally:
-        server.stop()
+        sync_msg = server.stop()
+        if sync_msg:
+            print(f"{sync_msg}.")
         if lid_guard.stop():
             print("MacBook lid-closed sleep restored.")
         if settings.buffer_mode == "disk":
@@ -10859,6 +11735,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-lid-close", "--lid-awake", dest="allow_lid_close",
                    action="store_true", default=None,
                    help="keep a MacBook awake with the lid closed while streaming (prompts once for sudo; auto-restores)")
+    p.add_argument("--no-sync-progress", action="store_true",
+                   help="do not report playback timestamps or watched status back to Jellyfin")
+    p.add_argument("--resume", action="store_true",
+                   help="start headless playback from Jellyfin's saved resume timestamp (if any)")
+    p.add_argument("--start-at", type=_argtype(parse_timestamp), metavar="TIME",
+                   help="start headless playback at SS, MM:SS, or HH:MM:SS")
     p.add_argument("--audio-track", type=int, metavar="INDEX",
                    help="audio stream index (see --tracks)")
     p.add_argument("--subtitle-track", type=int, metavar="INDEX",
@@ -10867,6 +11749,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Jellyfin server URL for this run (overrides saved server)")
     p.add_argument("--api-key", type=_argtype(parse_api_key), metavar="KEY",
                    help="Jellyfin API key for this run (overrides saved key)")
+    p.add_argument("--user", metavar="NAME_OR_ID",
+                   help="Jellyfin user name or ID for progress/watched sync (overrides saved user)")
     g = p.add_argument_group("management")
     g.add_argument("--cast-scan", action="store_true",
                    help="scan the local network for Google Cast devices and exit")
@@ -10880,6 +11764,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"save your Jellyfin server URL to {PRESETS_FILE} and exit")
     g.add_argument("--set-api-key", type=_argtype(parse_api_key), metavar="KEY",
                    help=f"save your Jellyfin API key to {PRESETS_FILE} and exit")
+    g.add_argument("--set-user", metavar="NAME_OR_ID",
+                   help=f"save your Jellyfin user profile to {PRESETS_FILE} (pass '' or 'auto' to clear)")
     g.add_argument("--tracks", action="store_true", help="list the URL's audio/subtitle tracks and exit")
     g.add_argument("--list-presets", action="store_true",
                    help="show saved presets, server URL & API key status and exit")
@@ -10934,6 +11820,27 @@ def main() -> None:
         else:
             print(f"Cleared Jellyfin API key in {store.path}")
         return
+    if args.set_user is not None:
+        raw_u = args.set_user.strip()
+        if not raw_u or raw_u.lower() == "auto":
+            store.set_user("", "")
+            print(f"Cleared saved Jellyfin user (auto) in {store.path}")
+            return
+        srv = (args.server or "").strip() or store.server_url
+        key = (args.api_key or "").strip() or store.api_key
+        if srv and key:
+            users = list_jellyfin_users(srv, key)
+            if users:
+                hit = find_jellyfin_user(users, raw_u)
+                if not hit:
+                    avail = ", ".join(u.name for u in users)
+                    sys.exit(f'Error: no Jellyfin user matching "{raw_u}". Available users: {avail}')
+                store.set_user(hit.user_id, hit.name)
+                print(f"Saved Jellyfin user ({hit.name}, id={hit.user_id}) to {store.path}")
+                return
+        store.set_user(raw_u, raw_u)
+        print(f"Saved Jellyfin user ({raw_u}) to {store.path}")
+        return
     if args.list_presets:
         list_presets(store)
         return
@@ -10965,6 +11872,8 @@ def main() -> None:
             setattr(settings, attr, value)
     if args.no_buffer:
         settings.buffer_mode = "live"
+    if args.no_sync_progress:
+        settings.sync_progress = False
     if not ALLOW_LOCAL_HDR_TRANSCODE and settings.dynamic_range == "hdr" and settings.video_codec != "direct":
         if args.dynamic_range == "hdr":
             print("Note: HDR transcoding is currently disabled; using Jellyfin SDR tonemapping "
@@ -11000,7 +11909,10 @@ def main() -> None:
             for note in sanitize_settings_for_mode(settings, mode, cast_dev):
                 print(f"Note: {note}.", file=sys.stderr)
             run_headless(mode, parsed, settings, store, api_key,
-                         cast_device=cast_dev, airplay_device=airplay_dev)
+                         cast_device=cast_dev, airplay_device=airplay_dev,
+                         cli_user=args.user,
+                         resume_from_jellyfin=args.resume,
+                         start_at_secs=args.start_at)
         return
     cast_dev = None
     airplay_dev = None
@@ -11017,7 +11929,8 @@ def main() -> None:
     for note in sanitize_settings_for_mode(settings, mode, cast_dev):
         print(f"Note: {note}.", file=sys.stderr)
     run_tui(settings, mode, store, args.api_key, args.server,
-            cast_device=cast_dev, airplay_device=airplay_dev)
+            cast_device=cast_dev, airplay_device=airplay_dev,
+            cli_user=args.user)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -293,6 +294,66 @@ ITEMS_BY_ID = {
 
 CATALOG = [ITEM, HDR_ITEM, HLG_ITEM, SERIES, EPISODE, PLAYLIST]
 
+MOCK_USERS = [
+    {"Id": "u1", "Name": "AdminUser", "Policy": {"IsAdministrator": True, "IsDisabled": False}},
+    {"Id": "u2", "Name": "LivingRoom", "Policy": {"IsAdministrator": False, "IsDisabled": False}},
+]
+USER_DATA_LOCK = threading.Lock()
+USER_DATA: dict[tuple[str, str], dict] = {}
+
+
+def _get_user_data(uid: str, item_id: str) -> dict:
+    key = (uid, item_id.replace("-", "").lower())
+    with USER_DATA_LOCK:
+        if key not in USER_DATA:
+            init_resume = 0
+            if key[1] == ITEM_ID.lower():
+                raw = os.environ.get("MOCK_RESUME_SECS", "0")
+                try:
+                    init_resume = int(round(float(raw) * 10_000_000))
+                except ValueError:
+                    init_resume = 0
+            USER_DATA[key] = {
+                "PlaybackPositionTicks": init_resume,
+                "Played": False,
+                "PlayCount": 0,
+            }
+        return dict(USER_DATA[key])
+
+
+def _update_user_data(uid: str, item_id: str, patch: dict) -> dict:
+    key = (uid, item_id.replace("-", "").lower())
+    with USER_DATA_LOCK:
+        cur = USER_DATA.get(key) or {
+            "PlaybackPositionTicks": 0,
+            "Played": False,
+            "PlayCount": 0,
+        }
+        if "PlaybackPositionTicks" in patch and isinstance(patch["PlaybackPositionTicks"], (int, float)):
+            cur["PlaybackPositionTicks"] = max(0, int(patch["PlaybackPositionTicks"]))
+        if "Played" in patch and isinstance(patch["Played"], bool):
+            cur["Played"] = patch["Played"]
+        if "PlayCount" in patch and isinstance(patch["PlayCount"], int):
+            cur["PlayCount"] = max(0, patch["PlayCount"])
+        USER_DATA[key] = cur
+        return dict(cur)
+
+
+def _mark_played(uid: str, item_id: str, played: bool) -> dict:
+    key = (uid, item_id.replace("-", "").lower())
+    with USER_DATA_LOCK:
+        cur = USER_DATA.get(key) or {
+            "PlaybackPositionTicks": 0,
+            "Played": False,
+            "PlayCount": 0,
+        }
+        cur["Played"] = bool(played)
+        if played:
+            cur["PlaybackPositionTicks"] = 0
+            cur["PlayCount"] = int(cur.get("PlayCount") or 0) + 1
+        USER_DATA[key] = cur
+        return dict(cur)
+
 
 def search_catalog(term: str):
     q = term.strip().lower()
@@ -314,11 +375,12 @@ class MockJellyfinV2(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _record(self, method: str):
+    def _record(self, method: str, extra: str = ""):
         auth = self.headers.get("Authorization", "")
         rng = self.headers.get("Range", "")
+        tail = f" {extra}" if extra else ""
         with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(f"{method} {self.path} AUTH={auth} RANGE={rng} PORT={self.client_address[1]}\n")
+            f.write(f"{method} {self.path} AUTH={auth} RANGE={rng} PORT={self.client_address[1]}{tail}\n")
             f.flush()
 
     def _send(self, status: int, body: bytes = b"", ctype: str = "application/octet-stream", send_body: bool = True):
@@ -440,9 +502,17 @@ class MockJellyfinV2(BaseHTTPRequestHandler):
             else:
                 self._send_json(200, {"Items": [ITEM]}, send_body)
         elif path == "/Users":
-            self._send_json(200, [{"Id": "u1", "Policy": {"IsAdministrator": True}}], send_body)
-        elif path.startswith("/Users/u1/Items/"):
-            chosen = next((obj for iid, obj in ITEMS_BY_ID.items() if iid in path), ITEM)
+            self._send_json(200, MOCK_USERS, send_body)
+        elif (m_ud := re.match(r"^/UserItems/([a-fA-F0-9-]{32,36})/UserData$", path)):
+            if os.environ.get("MOCK_LEGACY_USERDATA") == "1":
+                self._send(404, b"Not Found", "text/plain", send_body)
+            else:
+                uid = (qs.get("userId") or ["u1"])[0]
+                self._send_json(200, _get_user_data(uid, m_ud.group(1)), send_body)
+        elif (m_ui := re.match(r"^/Users/([^/]+)/Items/([a-fA-F0-9-]{32,36})$", path)):
+            uid, iid = m_ui.group(1), m_ui.group(2).replace("-", "").lower()
+            chosen = dict(ITEMS_BY_ID.get(iid, ITEM))
+            chosen["UserData"] = _get_user_data(uid, iid)
             self._send_json(200, chosen, send_body)
         elif path.endswith(".vtt"):
             vtt = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nSample HDR Subtitle\n"
@@ -529,8 +599,59 @@ class MockJellyfinV2(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self._handle_get(False)
 
+    def do_POST(self):
+        parts = urllib.parse.urlsplit(self.path)
+        path = parts.path
+        qs = urllib.parse.parse_qs(parts.query)
+        raw_len = int(self.headers.get("Content-Length") or 0)
+        raw_body = self.rfile.read(raw_len) if raw_len > 0 else b""
+        body_str = raw_body.decode("utf-8", errors="replace").strip()
+        self._record("POST", f"BODY={body_str}" if body_str else "")
+        payload = {}
+        if body_str:
+            try:
+                payload = json.loads(body_str)
+            except ValueError:
+                payload = {}
+        legacy_only = os.environ.get("MOCK_LEGACY_USERDATA") == "1"
+        if (m := re.match(r"^/UserItems/([a-fA-F0-9-]{32,36})/UserData$", path)):
+            if legacy_only:
+                self._send(404, b"Not Found", "text/plain", True)
+                return
+            uid = (qs.get("userId") or ["u1"])[0]
+            self._send_json(200, _update_user_data(uid, m.group(1), payload), True)
+            return
+        if (m := re.match(r"^/Users/([^/]+)/Items/([a-fA-F0-9-]{32,36})/UserData$", path)):
+            self._send_json(200, _update_user_data(m.group(1), m.group(2), payload), True)
+            return
+        if (m := re.match(r"^/UserPlayedItems/([a-fA-F0-9-]{32,36})$", path)):
+            if legacy_only:
+                self._send(404, b"Not Found", "text/plain", True)
+                return
+            uid = (qs.get("userId") or ["u1"])[0]
+            self._send_json(200, _mark_played(uid, m.group(1), True), True)
+            return
+        if (m := re.match(r"^/Users/([^/]+)/PlayedItems/([a-fA-F0-9-]{32,36})$", path)):
+            self._send_json(200, _mark_played(m.group(1), m.group(2), True), True)
+            return
+        self._send(404, b"", "text/plain", True)
+
     def do_DELETE(self):
+        parts = urllib.parse.urlsplit(self.path)
+        path = parts.path
+        qs = urllib.parse.parse_qs(parts.query)
         self._record("DELETE")
+        legacy_only = os.environ.get("MOCK_LEGACY_USERDATA") == "1"
+        if (m := re.match(r"^/UserPlayedItems/([a-fA-F0-9-]{32,36})$", path)):
+            if legacy_only:
+                self._send(404, b"Not Found", "text/plain", True)
+                return
+            uid = (qs.get("userId") or ["u1"])[0]
+            self._send_json(200, _mark_played(uid, m.group(1), False), True)
+            return
+        if (m := re.match(r"^/Users/([^/]+)/PlayedItems/([a-fA-F0-9-]{32,36})$", path)):
+            self._send_json(200, _mark_played(m.group(1), m.group(2), False), True)
+            return
         self.send_response(204)
         self.send_header("Content-Length", "0")
         self.end_headers()
