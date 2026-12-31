@@ -69,7 +69,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.16"
+VERSION = "2.17"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -219,6 +219,17 @@ HDR_RANGE_TYPES_HEVC = (
 )
 HDR_RANGE_TYPES_VP9 = "SDR,HDR10,HDR10Plus,HLG"
 TEXT_SUBTITLE_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "vtt", "mov_text", "text", "ttml", "smi"}
+STYLED_SUBTITLE_CODECS = {"ass", "ssa"}
+SUBTITLE_MODES = {
+    "auto": "Auto (soft; burn in ASS/SSA & image subs when transcoding)",
+    "soft": "Always soft (separate track, never burned in)",
+    "burn": "Burn in whenever video is transcoded",
+}
+SUBTITLE_MODE_ALIASES = {
+    "auto": "auto", "smart": "auto",
+    "soft": "soft", "separate": "soft", "embed": "soft",
+    "burn": "burn", "burnin": "burn", "burn-in": "burn", "encode": "burn", "hard": "burn",
+}
 FMP4_AUDIO_CODECS = {
     "aac": "mp4a.40.2",
     "ac3": "ac-3",
@@ -320,6 +331,7 @@ presets.json format
   download_limit_mbps: 0 (unlimited) or 0.5-500
   allow_lid_close: true | false (optional, MacBook only; default: false)
   sync_progress: true | false (optional, sync timestamps & watched state; default: true)
+  subtitle_mode: auto | soft | burn (optional; default: auto)
   port (optional): 1024-65535
 """
 
@@ -663,6 +675,13 @@ def parse_buffer_mode(text) -> str:
     return key
 
 
+def parse_subtitle_mode(text) -> str:
+    key = SUBTITLE_MODE_ALIASES.get(str(text).strip().lower())
+    if not key:
+        raise ValueError("choose auto, soft or burn")
+    return key
+
+
 def parse_buffer_ahead(text) -> int:
     raw = str(text).strip().lower()
     if raw in ("", "0", "full", "all", "unlimited"):
@@ -768,6 +787,7 @@ class StreamSettings:
     download_limit_bps: int = 0            # 0 = unlimited
     allow_lid_close: bool = False          # MacBook only: pmset disablesleep while streaming
     sync_progress: bool = True             # sync playback position & watched state to Jellyfin
+    subtitle_mode: str = "auto"            # auto | soft | burn
     audio_index: Optional[int] = None      # None = Jellyfin's default audio track
     subtitle_index: Optional[int] = None   # None = no subtitles
 
@@ -823,6 +843,7 @@ class Preset:
     cast_prebuffer_secs: Optional[int] = None
     allow_lid_close: bool = False
     sync_progress: Optional[bool] = None
+    subtitle_mode: str = "auto"
 
     @classmethod
     def from_dict(cls, d) -> "Preset":
@@ -856,12 +877,14 @@ class Preset:
             lid_awake = bool(d.get("allow_lid_close", False))
             raw_sync = d.get("sync_progress")
             sync_p = bool(raw_sync) if raw_sync is not None else None
+            raw_sm = d.get("subtitle_mode")
+            sub_mode = parse_subtitle_mode(raw_sm) if raw_sm not in (None, "") else "auto"
             return cls(name=name, resolution=res, video_codec=vcodec, video_bitrate=vbit,
                        dynamic_range=drange, audio_codec=acodec, audio_channels=achannels,
                        audio_bitrate=abit, port=port, buffer_mode=bmode,
                        buffer_ahead_mins=bahead, download_limit_bps=dlim,
                        cast_prebuffer_secs=cpb, allow_lid_close=lid_awake,
-                       sync_progress=sync_p)
+                       sync_progress=sync_p, subtitle_mode=sub_mode)
         except ValueError as e:
             raise ValueError(f'"{name}": {e}') from None
 
@@ -877,7 +900,8 @@ class Preset:
                                         if s.cast_prebuffer_secs != DEFAULT_CAST_PREBUFFER_SECS
                                         else None),
                    allow_lid_close=s.allow_lid_close,
-                   sync_progress=(False if not s.sync_progress else None))
+                   sync_progress=(False if not s.sync_progress else None),
+                   subtitle_mode=s.subtitle_mode)
 
     def to_dict(self) -> dict:
         d: dict = {"name": self.name, "video_codec": self.video_codec}
@@ -902,6 +926,8 @@ class Preset:
             d["allow_lid_close"] = True
         if self.sync_progress is not None:
             d["sync_progress"] = self.sync_progress
+        if self.subtitle_mode != "auto":
+            d["subtitle_mode"] = self.subtitle_mode
         return d
 
     def apply(self, s: StreamSettings) -> None:
@@ -926,6 +952,7 @@ class Preset:
         s.allow_lid_close = self.allow_lid_close
         if self.sync_progress is not None:
             s.sync_progress = self.sync_progress
+        s.subtitle_mode = self.subtitle_mode
 
     def describe(self) -> str:
         if self.video_codec == "direct":
@@ -954,6 +981,10 @@ class Preset:
             extra += ", lid-closed awake"
         if self.sync_progress is False:
             extra += ", sync off"
+        if self.subtitle_mode == "soft":
+            extra += ", subs soft"
+        elif self.subtitle_mode == "burn":
+            extra += ", subs burn-in"
         return f"{vpart}, {apart}{extra}"
 
 
@@ -1146,6 +1177,230 @@ class Track:
     is_forced: bool = False
 
 
+_VTT_CUE_RE = re.compile(
+    r"^(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})(\s*-->\s*)"
+    r"(\d{2,}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})(.*)$"
+)
+
+
+def _parse_vtt_ts(ts: str) -> float:
+    parts = ts.strip().split(":")
+    if len(parts) == 3:
+        h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
+    else:
+        h, m, s = 0, int(parts[0]), float(parts[1])
+    return h * 3600.0 + m * 60.0 + s
+
+
+def _fmt_vtt_ts(secs: float) -> str:
+    ms_total = max(0, int(round(secs * 1000.0)))
+    h, rem = divmod(ms_total, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+
+
+def clean_webvtt_bytes(data: bytes, add_ts_map: bool = False) -> bytes:
+    """Strip UTF-8 BOM and optionally inject X-TIMESTAMP-MAP for MPEG-TS HLS sync."""
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    if not add_ts_map:
+        return data
+    text = data.decode("utf-8", errors="replace")
+    eol = "\r\n" if "\r\n" in text[:128] else "\n"
+    lines = text.splitlines()
+    if not lines:
+        return f"WEBVTT{eol}X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0{eol}{eol}".encode("utf-8")
+    # Inspect only header block (before first blank line) for an existing X-TIMESTAMP-MAP.
+    header_end = len(lines)
+    for idx, line in enumerate(lines):
+        if line.strip() == "":
+            header_end = idx
+            break
+    if any("X-TIMESTAMP-MAP" in ln.upper() for ln in lines[:header_end]):
+        return data
+    if lines[0].strip().upper().startswith("WEBVTT"):
+        lines.insert(1, "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0")
+    else:
+        lines[0:0] = ["WEBVTT", "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0", ""]
+    return (eol.join(lines) + eol).encode("utf-8")
+
+
+def shift_webvtt_bytes(data: bytes, offset_secs: float) -> bytes:
+    """Shift WebVTT cue timestamps by -offset_secs for seeked external sidecar playback."""
+    if offset_secs <= 0:
+        return data
+    text = clean_webvtt_bytes(data, add_ts_map=False).decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    # Preserve header block verbatim.
+    while i < len(lines) and lines[i].strip() != "":
+        out.append(lines[i])
+        i += 1
+    out.append("")
+    while i < len(lines) and lines[i].strip() == "":
+        i += 1
+    # Process cue blocks separated by blank lines.
+    while i < len(lines):
+        block: list[str] = []
+        while i < len(lines) and lines[i].strip() != "":
+            block.append(lines[i])
+            i += 1
+        while i < len(lines) and lines[i].strip() == "":
+            i += 1
+        if not block:
+            continue
+        cue_idx = next((idx for idx, ln in enumerate(block) if _VTT_CUE_RE.match(ln.strip())), None)
+        if cue_idx is None:
+            out.extend(block)
+            out.append("")
+            continue
+        m = _VTT_CUE_RE.match(block[cue_idx].strip())
+        assert m is not None
+        start_s = _parse_vtt_ts(m.group(1)) - offset_secs
+        end_s = _parse_vtt_ts(m.group(3)) - offset_secs
+        if end_s <= 0:
+            continue
+        new_cue = f"{_fmt_vtt_ts(max(0.0, start_s))}{m.group(2)}{_fmt_vtt_ts(end_s)}{m.group(4)}"
+        block[cue_idx] = new_cue
+        out.extend(block)
+        out.append("")
+    return ("\n".join(out).rstrip("\n") + "\n").encode("utf-8")
+
+
+def _strip_subtitles_attr(stream_inf_line: str) -> str:
+    cleaned = re.sub(r',?\s*SUBTITLES="[^"]*"', "", stream_inf_line)
+    return cleaned.replace(":,", ":")
+
+
+def ensure_hls_master_subtitles(
+    master_text: str,
+    sub_track: Optional[Track] = None,
+    *,
+    expect_sub: bool = False,
+    strip_subs: bool = False,
+    fallback_name: str = "Subtitles",
+) -> str:
+    """Normalize HLS master playlist subtitles so text tracks default ON and never double-render."""
+    lines = master_text.splitlines()
+    if strip_subs or not expect_sub:
+        out: list[str] = []
+        for line in lines:
+            if line.startswith("#EXT-X-MEDIA:") and "TYPE=SUBTITLES" in line.upper():
+                continue
+            if line.startswith("#EXT-X-STREAM-INF:") and "SUBTITLES=" in line.upper():
+                out.append(_strip_subtitles_attr(line))
+            else:
+                out.append(line)
+        return "\n".join(out) + "\n"
+
+    sub_group = "subs"
+    has_sub_media = False
+    out = []
+    for line in lines:
+        if line.startswith("#EXT-X-MEDIA:") and "TYPE=SUBTITLES" in line.upper():
+            has_sub_media = True
+            gm = re.search(r'GROUP-ID="([^"]+)"', line)
+            if gm:
+                sub_group = gm.group(1)
+            norm = line
+            if re.search(r"\bDEFAULT=", norm):
+                norm = re.sub(r"\bDEFAULT=NO\b", "DEFAULT=YES", norm)
+            else:
+                norm += ",DEFAULT=YES"
+            if re.search(r"\bAUTOSELECT=", norm):
+                norm = re.sub(r"\bAUTOSELECT=NO\b", "AUTOSELECT=YES", norm)
+            else:
+                norm += ",AUTOSELECT=YES"
+            if re.search(r'URI="[^"]*"', norm):
+                norm = re.sub(r'URI="[^"]*"', 'URI="subtitles.m3u8"', norm)
+            else:
+                norm += ',URI="subtitles.m3u8"'
+            out.append(norm)
+        else:
+            out.append(line)
+
+    if not has_sub_media:
+        raw_name = (sub_track.label if sub_track else fallback_name) or fallback_name
+        safe_name = raw_name.replace('"', "'").replace(",", " ").strip() or "Subtitles"
+        lang = (sub_track.language if (sub_track and sub_track.language) else "").strip()
+        lang_attr = f'LANGUAGE="{lang}",' if lang else ""
+        forced_attr = "FORCED=YES," if (sub_track and sub_track.is_forced) else ""
+        sub_line = (
+            f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="{safe_name}",'
+            f'{lang_attr}DEFAULT=YES,AUTOSELECT=YES,{forced_attr}URI="subtitles.m3u8"'
+        )
+        ins_idx = next((i for i, ln in enumerate(out) if ln.startswith("#EXT-X-STREAM-INF:")), None)
+        if ins_idx is None:
+            ins_idx = 1 if (out and out[0].strip() == "#EXTM3U") else 0
+        out.insert(ins_idx, sub_line)
+        sub_group = "subs"
+
+    final_out: list[str] = []
+    for line in out:
+        if line.startswith("#EXT-X-STREAM-INF:") and "SUBTITLES=" not in line.upper():
+            final_out.append(f'{line},SUBTITLES="{sub_group}"')
+        else:
+            final_out.append(line)
+    return "\n".join(final_out) + "\n"
+
+
+def render_hls_subtitle_playlist(runtime_secs: Optional[float],
+                                 vtt_name: str = "subtitles.vtt") -> bytes:
+    """Render a reliable VOD HLS WebVTT subtitle playlist served directly by the relay."""
+    dur = int(round(runtime_secs)) if (runtime_secs and runtime_secs > 0) else 14400
+    dur = max(1, dur)
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        f"#EXT-X-TARGETDURATION:{dur}",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        f"#EXTINF:{dur:.3f},",
+        vtt_name,
+        "#EXT-X-ENDLIST",
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def subtitle_delivery_summary(s: "StreamSettings", sub: Optional[Track],
+                              mode: str, is_static_direct: bool,
+                              burned: bool = False) -> str:
+    """Human-readable subtitle delivery label for TUI and CLI summaries."""
+    is_styled = (sub is not None and (sub.codec or "").lower() in STYLED_SUBTITLE_CODECS)
+    if burned:
+        if is_styled:
+            return "burned in · ASS styling kept"
+        if sub is not None and not sub.is_text:
+            return "burned in · image subtitle"
+        return "burned in"
+    if sub is not None and not sub.is_text:
+        if mode in ("airplay", "cast") or (not is_static_direct and s.buffer_mode == "disk"):
+            return "bitmap · MKV/VLC only; skipped in HLS"
+        return "direct · embedded MKV" if is_static_direct else "soft · embedded MKV"
+    if sub is not None and sub.is_external:
+        if mode == "cast":
+            label = "sidecar WebVTT"
+        elif mode == "vlc":
+            label = "soft · ASS sidecar file" if is_styled else "soft · sidecar WebVTT"
+        else:
+            label = "soft · HLS WebVTT"
+    elif mode == "cast":
+        label = "sidecar WebVTT"
+    elif mode == "airplay":
+        label = "soft · HLS WebVTT"
+    elif is_static_direct:
+        label = "direct · embedded MKV"
+    elif s.buffer_mode == "disk":
+        label = "soft · ASS sidecar file" if (is_styled and mode == "vlc") else "soft · HLS WebVTT"
+    else:
+        label = "soft · embedded MKV"
+    if is_styled and label in ("soft · HLS WebVTT", "sidecar WebVTT"):
+        return f"{label} (ASS styling simplified)"
+    return label
+
+
 def match_track_preference(
     prev_track: Optional[Track],
     prev_ordinal: Optional[int],
@@ -1289,6 +1544,26 @@ class VideoInfo:
         if self.bitrate:
             parts.append(fmt_mbps(self.bitrate))
         return " ".join(parts)
+
+
+def resolution_for_video(video: Optional[VideoInfo],
+                         allowed: Optional[Iterable[str]] = None) -> Optional[str]:
+    """Map source video dimensions to the matching resolution preset (clamped to allowed)."""
+    if not video or not (video.width and video.height) or video.width <= 0 or video.height <= 0:
+        return None
+    matched = "4K"
+    for key, (mw, mh) in RESOLUTIONS.items():
+        if video.width <= int(mw * 1.02) and video.height <= int(mh * 1.02):
+            matched = key
+            break
+    if allowed is not None:
+        allowed_list = list(allowed)
+        if allowed_list and matched not in allowed_list:
+            order = list(RESOLUTIONS)
+            m_idx = order.index(matched)
+            lower = [r for r in allowed_list if r in order and order.index(r) <= m_idx]
+            matched = lower[-1] if lower else allowed_list[-1]
+    return matched
 
 
 @dataclass
@@ -2185,6 +2460,36 @@ class JellyfinSource:
             return None
         return next((t for t in self.info.subtitles if t.index == self.s.subtitle_index), None)
 
+    def video_is_transcoded(self) -> bool:
+        if self.uses_local_hdr:
+            return False
+        if self.dr_plan == "hdr_to_sdr_tonemap":
+            return True
+        if self.dr_plan == "hdr_direct" and (
+            self.s.video_codec == "direct" or (self.video and self.video.is_dovi_only)
+        ):
+            return False
+        return self.s.video_codec != "direct"
+
+    def subtitle_burned_in(self) -> bool:
+        if self.s.subtitle_index is None or not self.video_is_transcoded():
+            return False
+        if self.s.subtitle_mode == "soft":
+            return False
+        if self.s.subtitle_mode == "burn":
+            return True
+        sub = self.selected_subtitle_track()
+        if sub is None:
+            return False
+        return (not sub.is_text) or (sub.codec or "").lower() in STYLED_SUBTITLE_CODECS
+
+    def has_hls_text_subtitle(self) -> bool:
+        """True when a subtitle is selected and can be delivered as HLS/sidecar WebVTT."""
+        if self.s.subtitle_index is None or self.subtitle_burned_in():
+            return False
+        sub = self.selected_subtitle_track()
+        return sub is None or sub.is_text
+
     def is_static_direct(self) -> bool:
         """True when progressive HTTP can serve the untouched raw container (static=true)."""
         if self.dr_plan in ("hdr_to_sdr_tonemap", "hdr_local_transcode", "sdr_unknown"):
@@ -2194,7 +2499,8 @@ class JellyfinSource:
             return False
         if self.s.audio_codec != "direct":
             return False
-        if self.s.subtitle_index is not None:
+        sub = self.selected_subtitle_track()
+        if sub is not None and sub.is_external and self.mode not in ("vlc",):
             return False
         if self.s.audio_index is not None:
             if self.default_audio is None or self.s.audio_index != self.default_audio:
@@ -2235,7 +2541,6 @@ class JellyfinSource:
 
     def _stream_params(self, for_hls: bool) -> dict:
         q: dict = {"mediaSourceId": self.media_source_id, "deviceId": DEVICE_ID}
-        video_is_direct = False
         mc = mode_constraints(self.mode, self.cast_device)
         direct_vcodecs = mc["direct_hls_vcodecs"] if for_hls else DIRECT_MKV_VIDEO_CODECS
         transcoded_h264 = False
@@ -2266,13 +2571,11 @@ class JellyfinSource:
             self.s.video_codec == "direct" or (self.video and self.video.is_dovi_only)
         ):
             # Case 4A: Source is HDR, Option is HDR, Direct stream-copy.
-            video_is_direct = True
             q["allowVideoStreamCopy"] = "true"
             q["videoCodec"] = direct_vcodecs
             self._apply_hdr_range_params(q)
         elif self.s.video_codec == "direct":
             # Case 1 / Case 3 / unknown SDR with Direct video.
-            video_is_direct = True
             q["allowVideoStreamCopy"] = "true"
             q["videoCodec"] = direct_vcodecs
             if self.s.dynamic_range == "sdr":
@@ -2321,10 +2624,13 @@ class JellyfinSource:
             q["audioStreamIndex"] = self.s.audio_index
         if self.s.subtitle_index is not None:
             q["subtitleStreamIndex"] = self.s.subtitle_index
-            if video_is_direct:
-                q["subtitleMethod"] = "Hls" if for_hls else "Embed"
-            else:
+            if self.subtitle_burned_in():
                 q["subtitleMethod"] = "Encode"
+            elif for_hls:
+                sub = self.selected_subtitle_track()
+                q["subtitleMethod"] = "Drop" if (sub is not None and not sub.is_text) else "Hls"
+            else:
+                q["subtitleMethod"] = "Embed"
         return q
 
     def progressive_url(self) -> str:
@@ -2680,6 +2986,7 @@ class DiskHlsBuffer:
         self.segments: list[dict] = []
         self.init: Optional[dict] = None
         self.master_bytes: Optional[bytes] = None
+        self.master_nosub_bytes: Optional[bytes] = None
         self.index_bytes: Optional[bytes] = None
         self.ready = False
         self.failed: Optional[str] = None
@@ -2797,7 +3104,22 @@ class DiskHlsBuffer:
                 master_out.append("cached-hls/index.m3u8")
             else:
                 master_out.append(line)
-        master_bytes = strip_api_key("\n".join(master_out) + "\n").encode("utf-8")
+        raw_master = strip_api_key("\n".join(master_out) + "\n")
+        sub_track = self.src.selected_subtitle_track()
+        fallback_name = (f"Subtitle #{self.src.s.subtitle_index}"
+                         if self.src.s.subtitle_index is not None else "Subtitles")
+        master_bytes = ensure_hls_master_subtitles(
+            raw_master, sub_track,
+            expect_sub=self.src.has_hls_text_subtitle(),
+            strip_subs=False, fallback_name=fallback_name,
+        ).encode("utf-8")
+        master_nosub_bytes = ensure_hls_master_subtitles(
+            raw_master, sub_track,
+            expect_sub=False, strip_subs=True,
+        ).encode("utf-8")
+        if sub_track is not None and not sub_track.is_text and not self.src.subtitle_burned_in():
+            self.log(f"INFO bitmap subtitle #{sub_track.index} ({sub_track.codec or 'image'}) "
+                     "can't be sent over HLS; skipped (use Direct/Live MKV in VLC)")
 
         variant_url = urllib.parse.urljoin(master_url, chosen[3])
         variant_txt = self._fetch_text(variant_url)
@@ -2877,6 +3199,7 @@ class DiskHlsBuffer:
         total_secs = sum(s["dur"] for s in segments)
         with self.cond:
             self.master_bytes = master_bytes
+            self.master_nosub_bytes = master_nosub_bytes
             self.index_bytes = index_bytes
             self.init = init_entry
             self.segments = segments
@@ -4115,7 +4438,8 @@ class PlayerControlState:
     """Thread-safe metadata, browser telemetry & queue-navigation bridge for /player."""
 
     def __init__(self, title: str, src_url: str, start_pos: float = 0.0,
-                 duration: Optional[float] = None, queue_meta: Optional[dict] = None):
+                 duration: Optional[float] = None, queue_meta: Optional[dict] = None,
+                 has_text_sub: bool = False):
         qm = queue_meta if isinstance(queue_meta, dict) else None
         self._lock = threading.Lock()
         self.stream_id = uuid.uuid4().hex[:12]
@@ -4123,6 +4447,7 @@ class PlayerControlState:
         self.src_url = src_url
         self.start_pos = max(0.0, float(start_pos or 0.0))
         self.duration = float(duration) if (duration is not None and duration > 0) else None
+        self.has_text_sub = bool(has_text_sub)
         self.is_queue = bool(qm)
         self.queue_kind = str(qm.get("kind") or "") if qm else ""
         self.prev_title = (str(qm["prev_title"]) if (qm and qm.get("prev_title")) else None)
@@ -4199,6 +4524,7 @@ class PlayerControlState:
                 "next_title": self.next_title,
                 "outro_secs": self.outro_secs,
                 "outro_source": self.outro_source,
+                "has_text_sub": self.has_text_sub,
             }
 
 
@@ -4271,6 +4597,7 @@ PLAYER_HTML = """<!doctype html>
   let hls = null;
   let pendingSeek = (curMeta.start_pos > 0) ? curMeta.start_pos : 0;
   let dismissedFor = '';
+  let autoSubDoneFor = '';
   const v = document.getElementById('v');
   const qnav = document.getElementById('qnav');
   const prevBtn = document.getElementById('prev-btn');
@@ -4371,9 +4698,34 @@ PLAYER_HTML = """<!doctype html>
     }).catch(() => {});
   }
 
+  function activatePreferredTextTrack() {
+    if (!curMeta.has_text_sub) return;
+    const sid = curMeta.stream_id || 'default';
+    if (autoSubDoneFor === sid) return;
+    if (hls) {
+      if (hls.subtitleTracks && hls.subtitleTracks.length > 0) {
+        hls.subtitleDisplay = true;
+        if (hls.subtitleTrack < 0) hls.subtitleTrack = 0;
+        autoSubDoneFor = sid;
+      }
+      return;
+    }
+    const tracks = v.textTracks;
+    if (!tracks || tracks.length === 0) return;
+    for (let i = 0; i < tracks.length; i++) {
+      const tr = tracks[i];
+      if (tr.kind === 'subtitles' || tr.kind === 'captions') {
+        if (tr.mode !== 'showing') tr.mode = 'showing';
+        autoSubDoneFor = sid;
+        break;
+      }
+    }
+  }
+
   function loadStream(srcUrl, startPos) {
     document.getElementById('err').style.display = 'none';
     pendingSeek = (startPos && startPos > 0) ? startPos : 0;
+    autoSubDoneFor = '';
     if (hls) {
       try { hls.destroy(); } catch (_) {}
       hls = null;
@@ -4382,7 +4734,9 @@ PLAYER_HTML = """<!doctype html>
       v.src = srcUrl;                    // Safari / AirPlay / many TV browsers
       v.load();
     } else if (window.Hls && Hls.isSupported()) {
-      hls = new Hls({startPosition: pendingSeek > 0 ? pendingSeek : -1});
+      hls = new Hls({startPosition: pendingSeek > 0 ? pendingSeek : -1, subtitleDisplay: true});
+      hls.on(Hls.Events.MANIFEST_PARSED, activatePreferredTextTrack);
+      hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, activatePreferredTextTrack);
       hls.on(Hls.Events.ERROR, (_, data) => { if (data && data.fatal) showDecodeError(); });
       hls.loadSource(srcUrl);
       hls.attachMedia(v);
@@ -4393,15 +4747,20 @@ PLAYER_HTML = """<!doctype html>
     v.play().catch(() => {});
   }
 
+  if (v.textTracks && v.textTracks.addEventListener) {
+    v.textTracks.addEventListener('addtrack', activatePreferredTextTrack);
+  }
+
   v.addEventListener('loadedmetadata', () => {
     applyMediaMetadata();
+    activatePreferredTextTrack();
     if (pendingSeek > 0) {
       const target = pendingSeek;
       pendingSeek = 0;
       try { v.currentTime = target; } catch (_) {}
     }
   });
-  v.addEventListener('play', () => { applyMediaMetadata(); postState(); });
+  v.addEventListener('play', () => { applyMediaMetadata(); activatePreferredTextTrack(); postState(); });
   v.addEventListener('pause', postState);
   v.addEventListener('seeked', postState);
   v.addEventListener('timeupdate', checkOutroPopup);
@@ -4420,6 +4779,7 @@ PLAYER_HTML = """<!doctype html>
         if (m.stream_id !== curMeta.stream_id) {
           curMeta = m;
           dismissedFor = '';
+          autoSubDoneFor = '';
           nextPlay.textContent = 'Play Next';
           nextPopup.style.display = 'none';
           applyMediaMetadata();
@@ -4463,6 +4823,7 @@ def render_player_html(src: JellyfinSource,
             "next_title": None,
             "outro_secs": None,
             "outro_source": "",
+            "has_text_sub": src.has_hls_text_subtitle(),
         }
     )
     meta_js = json.dumps(meta_obj, ensure_ascii=False).replace("</", "<\\/")
@@ -4529,7 +4890,9 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                  player_ctrl: Optional[PlayerControlState] = None):
     html = render_player_html(src, player_ctrl)
     master_path = f"{src.prefix}master.m3u8"
+    subtitles_m3u8_path = f"{src.prefix}subtitles.m3u8"
     subtitles_vtt_path = f"{src.prefix}subtitles.vtt"
+    subtitles_hls_vtt_path = f"{src.prefix}subtitles-hls.vtt"
     media_mkv_path = f"/media/{safe_media_filename(src.title, '.mkv')}"
     local_hls_prefix = f"{src.prefix}local-hls/"
     cached_prefix = f"{src.prefix}cached-hls/"
@@ -4832,7 +5195,7 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                 return self._status(502)
             return self._serve_local_file(path, _segment_content_type(name), body)
 
-        def _proxy(self, upstream, body, playlist=False):
+        def _proxy(self, upstream, body, playlist=False, is_master=False, strip_subs=False):
             hdrs = src.headers()
             if "Range" in self.headers:
                 hdrs["Range"] = self.headers["Range"]
@@ -4842,8 +5205,18 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
             try:
                 with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
                     if playlist:
-                        data = strip_api_key(
-                            r.read().decode("utf-8", errors="replace")).encode("utf-8")
+                        txt = strip_api_key(r.read().decode("utf-8", errors="replace"))
+                        if is_master:
+                            sub_track = src.selected_subtitle_track()
+                            fb_name = (f"Subtitle #{src.s.subtitle_index}"
+                                       if src.s.subtitle_index is not None else "Subtitles")
+                            txt = ensure_hls_master_subtitles(
+                                txt, sub_track,
+                                expect_sub=src.has_hls_text_subtitle(),
+                                strip_subs=strip_subs,
+                                fallback_name=fb_name,
+                            )
+                        data = txt.encode("utf-8")
                         started = True
                         self._send_bytes(r.status, "application/vnd.apple.mpegurl",
                                          data, body, {"Cache-Control": "no-cache"})
@@ -4882,6 +5255,24 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                     self._status(504)
                 else:
                     self.close_connection = True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+        def _proxy_vtt(self, upstream, body, add_ts_map=False):
+            req = urllib.request.Request(upstream, headers=src.headers(), method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
+                    data = clean_webvtt_bytes(r.read(), add_ts_map=add_ts_map)
+                    self._send_bytes(r.status, "text/vtt; charset=utf-8",
+                                     data, body, {"Cache-Control": "no-cache"})
+            except urllib.error.HTTPError as e:
+                self._status(e.code)
+            except urllib.error.URLError as e:
+                log(f"{self.client_address[0]:<15} WARNING Jellyfin unreachable: {e.reason}")
+                self._status(502)
+            except TimeoutError:
+                log(f"{self.client_address[0]:<15} WARNING Jellyfin timed out")
+                self._status(504)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
 
@@ -4943,34 +5334,65 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                 return self._send_bytes(200, "application/json", body_bytes, body,
                                         {"Cache-Control": "no-cache"})
             if path == master_path:
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                strip_subs = "sidecar" in qs.get("sub", [])
                 if local_hdr is not None:
                     try:
                         local_hdr.ensure_hls_started()
                     except Exception as e:
                         log(f"{self.client_address[0]:<15} WARNING local HDR HLS error: {e}")
                         return self._status(502)
+                    data = local_hdr.master_playlist_bytes()
+                    if strip_subs:
+                        data = ensure_hls_master_subtitles(
+                            data.decode("utf-8", errors="replace"),
+                            src.selected_subtitle_track(),
+                            expect_sub=False, strip_subs=True,
+                        ).encode("utf-8")
                     return self._send_bytes(200, "application/vnd.apple.mpegurl",
-                                            local_hdr.master_playlist_bytes(), body,
+                                            data, body,
                                             {"Cache-Control": "no-cache"})
                 if hls_buffer is not None:
                     hls_buffer.start()
                     if hls_buffer.wait_ready(30.0) and hls_buffer.master_bytes:
+                        data = (hls_buffer.master_nosub_bytes
+                                if (strip_subs and hls_buffer.master_nosub_bytes is not None)
+                                else hls_buffer.master_bytes)
                         return self._send_bytes(200, "application/vnd.apple.mpegurl",
-                                                hls_buffer.master_bytes, body,
+                                                data, body,
                                                 {"Cache-Control": "no-cache"})
                     if hls_buffer.unusable:
-                        return self._proxy(src.hls_master_url(), body, playlist=True)
+                        return self._proxy(src.hls_master_url(), body, playlist=True,
+                                           is_master=True, strip_subs=strip_subs)
                     return self._status(502)
-                return self._proxy(src.hls_master_url(), body, playlist=True)
+                return self._proxy(src.hls_master_url(), body, playlist=True,
+                                   is_master=True, strip_subs=strip_subs)
             if hls_buffer is not None and path.startswith(cached_prefix):
                 return self._serve_cached_hls(path[len(cached_prefix):], body)
             if local_hdr is not None and path.startswith(local_hls_prefix):
                 return self._serve_local_hls(path[len(local_hls_prefix):], body)
-            if path == subtitles_vtt_path:
-                sub = src.selected_subtitle_track()
-                if not sub:
+            if path == subtitles_m3u8_path:
+                if not src.has_hls_text_subtitle():
                     return self._status(404)
-                return self._proxy(src.external_subtitle_url(sub.index, "vtt"), body)
+                vtt_name = "subtitles.vtt" if src.uses_fmp4_hls() else "subtitles-hls.vtt"
+                dur = src.info.runtime_seconds if src.info else None
+                return self._send_bytes(200, "application/vnd.apple.mpegurl",
+                                        render_hls_subtitle_playlist(dur, vtt_name), body,
+                                        {"Cache-Control": "no-cache"})
+            if path == subtitles_vtt_path:
+                if not src.has_hls_text_subtitle():
+                    return self._status(404)
+                return self._proxy_vtt(
+                    src.external_subtitle_url(src.s.subtitle_index, "vtt"),
+                    body, add_ts_map=False,
+                )
+            if path == subtitles_hls_vtt_path:
+                if not src.has_hls_text_subtitle():
+                    return self._status(404)
+                return self._proxy_vtt(
+                    src.external_subtitle_url(src.s.subtitle_index, "vtt"),
+                    body, add_ts_map=not src.uses_fmp4_hls(),
+                )
             if path.startswith(src.prefix):
                 return self._proxy(src.upstream_for(self.path), body,
                                    playlist=path.lower().endswith(".m3u8"))
@@ -5178,6 +5600,7 @@ class VlcSession:
         self.title: str = ""
         self.error: str = ""
         self._time_offset: float = 0.0
+        self._sub_temp_dir: Optional[Path] = None
 
     def _estimated_position(self) -> Optional[float]:
         if self.current_time is None:
@@ -5226,10 +5649,38 @@ class VlcSession:
             if isinstance(raw_vol, (int, float)) and raw_vol >= 0:
                 self.volume_level = float(raw_vol) / 256.0
 
+    def _download_subtitle_file(self, url: str, headers: Optional[dict],
+                                offset_secs: float = 0.0) -> Optional[Path]:
+        tmp = Path(tempfile.mkdtemp(prefix="jellyfin-relay-sub-"))
+        self._sub_temp_dir = tmp
+        is_ass = urllib.parse.urlsplit(url).path.lower().endswith("stream.ass")
+        sub_path = tmp / ("subtitle.ass" if is_ass else "subtitle.vtt")
+        try:
+            req = urllib.request.Request(url, headers=headers or {}, method="GET")
+            with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
+                data = r.read()
+            if is_ass:
+                raw = data[3:] if data.startswith(b"\xef\xbb\xbf") else data
+            else:
+                raw = clean_webvtt_bytes(data, add_ts_map=False)
+                if offset_secs > 0:
+                    raw = shift_webvtt_bytes(raw, offset_secs)
+            sub_path.write_bytes(raw)
+            return sub_path
+        except Exception as e:
+            self.log(f"WARNING VLC subtitle download failed: {_short_error(e)}")
+            shutil.rmtree(tmp, ignore_errors=True)
+            self._sub_temp_dir = None
+            return None
+
     def start_playback(self, stream_url: str, title: str,
                        start_position_secs: float = 0.0,
                        time_offset_secs: float = 0.0,
-                       duration_secs: Optional[float] = None) -> None:
+                       duration_secs: Optional[float] = None,
+                       subtitle_track_index: Optional[int] = None,
+                       subtitle_vtt_url: Optional[str] = None,
+                       subtitle_headers: Optional[dict] = None,
+                       subtitle_offset_secs: float = 0.0) -> None:
         binary = self._vlc_binary or find_vlc_binary()
         with self._lock:
             self.title = title or "Jellyfin Relay"
@@ -5258,6 +5709,14 @@ class VlcSession:
         ]
         if start_position_secs >= 1.0:
             cmd.extend(["--start-time", f"{start_position_secs:.2f}"])
+        if subtitle_vtt_url:
+            sub_path = self._download_subtitle_file(
+                subtitle_vtt_url, subtitle_headers, offset_secs=subtitle_offset_secs,
+            )
+            if sub_path is not None:
+                cmd.extend(["--sub-file", str(sub_path)])
+        if subtitle_track_index is not None:
+            cmd.extend(["--sub-track", str(subtitle_track_index)])
         cmd.append(stream_url)
         try:
             self._proc = subprocess.Popen(
@@ -5356,6 +5815,9 @@ class VlcSession:
                     proc.wait(timeout=1.0)
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        if self._sub_temp_dir is not None:
+            shutil.rmtree(self._sub_temp_dir, ignore_errors=True)
+            self._sub_temp_dir = None
 
 
 def find_free_port(start_port: int) -> Optional[int]:
@@ -7987,6 +8449,7 @@ class RelayServer:
             start_pos=self.start_position_secs,
             duration=src.info.runtime_seconds if src.info else None,
             queue_meta=self.queue_meta,
+            has_text_sub=src.has_hls_text_subtitle(),
         )
         self.lan_ip = get_lan_ip()
         if mode == "airplay" and not self.lan_ip and not (airplay_device and airplay_device.is_loopback()):
@@ -8070,16 +8533,19 @@ class RelayServer:
         return self.local_base if device.is_loopback() else self.base
 
     def cast_stream_url(self, device: CastDevice) -> str:
-        return f"{self.cast_base_for(device)}{self.src.prefix}master.m3u8"
+        url = f"{self.cast_base_for(device)}{self.src.prefix}master.m3u8"
+        if self.cast_subtitle_info(device)[0] is not None:
+            return f"{url}?sub=sidecar"
+        return url
 
     def cast_subtitle_info(self, device: CastDevice) -> tuple[Optional[str], Optional[str], Optional[str]]:
-        if self.src.s.video_codec != "direct" or self.src.dr_plan == "hdr_to_sdr_tonemap":
+        if not self.src.has_hls_text_subtitle():
             return (None, None, None)
         sub = self.src.selected_subtitle_track()
-        if not sub or not sub.is_text:
-            return (None, None, None)
         vtt_url = f"{self.cast_base_for(device)}{self.src.prefix}subtitles.vtt"
-        return (vtt_url, sub.label, sub.language or "en")
+        if sub is not None:
+            return (vtt_url, sub.label, sub.language or "en")
+        return (vtt_url, f"Subtitle #{self.src.s.subtitle_index}", "en")
 
     def start_cast(self, device: CastDevice,
                    start_position_secs: Optional[float] = None) -> None:
@@ -8158,12 +8624,44 @@ class RelayServer:
         session = self.airplay_session
         return session.snapshot() if session is not None else None
 
+    def _vlc_uses_hls(self) -> bool:
+        return (self.file_buffer is None
+                and (self.hls_buffer is not None
+                     or (self.local_hdr is not None and self.src.s.buffer_mode == "disk")))
+
+    def vlc_subtitle_config(self) -> tuple[Optional[int], Optional[str], bool]:
+        """Return (sub_track_index, sub_file_url, use_sidecar_hls) for Direct VLC."""
+        if self.src.s.subtitle_index is None:
+            return (-1, None, False)
+        if self.src.subtitle_burned_in():
+            return (None, None, False)
+        sub = self.src.selected_subtitle_track()
+        server_seeked = (self.src.s.buffer_mode != "disk" and not self.src.is_static_direct())
+        is_styled = (sub is not None and (sub.codec or "").lower() in STYLED_SUBTITLE_CODECS)
+        sidecar_fmt = "ass" if (is_styled and not server_seeked) else "vtt"
+        if self._vlc_uses_hls():
+            if sub is None or sub.is_text:
+                return (None, self.src.external_subtitle_url(self.src.s.subtitle_index, sidecar_fmt), True)
+            return (-1, None, False)
+        if sub is not None and sub.is_external:
+            if sub.is_text:
+                return (None, self.src.external_subtitle_url(sub.index, sidecar_fmt), False)
+            return (-1, None, False)
+        if self.src.is_static_direct():
+            embedded = ([t for t in self.src.info.subtitles if not t.is_external]
+                        if self.src.info else [])
+            ordinal = next((i for i, t in enumerate(embedded)
+                            if t.index == self.src.s.subtitle_index), 0)
+            return (ordinal, None, False)
+        return (0, None, False)
+
     def vlc_stream_url(self) -> str:
         loop = f"http://127.0.0.1:{self.src.s.port}"
         if self.file_buffer is not None:
             return f"{loop}/media/{safe_media_filename(self.src.title, '.mkv')}"
-        if self.hls_buffer is not None or (self.local_hdr is not None and self.src.s.buffer_mode == "disk"):
-            return f"{loop}{self.src.prefix}master.m3u8"
+        if self._vlc_uses_hls():
+            base = f"{loop}{self.src.prefix}master.m3u8"
+            return f"{base}?sub=sidecar" if self.vlc_subtitle_config()[2] else base
         return f"{loop}/media/{safe_media_filename(self.src.title, '.mkv')}"
 
     def start_vlc(self, start_position_secs: Optional[float] = None,
@@ -8175,6 +8673,14 @@ class RelayServer:
         server_seeked = (self.src.s.buffer_mode != "disk" and not self.src.is_static_direct())
         vlc_start = 0.0 if server_seeked else start_pos
         vlc_offset = start_pos if server_seeked else 0.0
+        sub_track, sub_vtt_url, _ = self.vlc_subtitle_config()
+        sub = self.src.selected_subtitle_track()
+        if sub is not None and not sub.is_text and self._vlc_uses_hls() and not self.src.subtitle_burned_in():
+            self.log(f"INFO bitmap subtitle #{sub.index} ({sub.codec or 'image'}) "
+                     "can't be sent over HLS; skipped (use Direct or Live buffer for MKV)")
+        is_vtt_sidecar = bool(
+            sub_vtt_url and urllib.parse.urlsplit(sub_vtt_url).path.lower().endswith(".vtt")
+        )
         session = VlcSession(
             self.log,
             vlc_binary=self._vlc_binary,
@@ -8188,6 +8694,10 @@ class RelayServer:
             start_position_secs=vlc_start,
             time_offset_secs=vlc_offset,
             duration_secs=self.src.info.runtime_seconds if self.src.info else None,
+            subtitle_track_index=sub_track,
+            subtitle_vtt_url=sub_vtt_url,
+            subtitle_headers=self.src.headers() if sub_vtt_url else None,
+            subtitle_offset_secs=(vlc_offset if is_vtt_sidecar else 0.0),
         )
 
     def stop_vlc(self) -> None:
@@ -8428,7 +8938,7 @@ MIN_W, MIN_H = 64, 22
 LABEL_W = 18
 CHOICE_KEYS = {"mode", "castbuf", "codec", "resolution", "vbitrate", "drange",
                "acodec", "achannels", "abitrate", "buffer", "bahead", "dlcap", "lidawake",
-               "sync", "audio", "subs"}
+               "sync", "audio", "subs", "submode"}
 STATIC_KEYS = {"header", "title"}
 
 
@@ -8526,7 +9036,7 @@ def shortcut_sections(context: str = "home",
             ("Enter / Space", "Open picker or edit field"),
         ]),
         ("Source & Queue", [
-            ("u", "Stream menu (paste URL, search, queue)"),
+            ("u", "Stream menu (search Jellyfin, paste URL, queue)"),
             ("/", "Search Jellyfin library directly"),
             ("n / N", "Next / previous episode or playlist item"),
             ("m", "Cycle streaming mode (URL / VLC / AirPlay / Cast)"),
@@ -8546,7 +9056,8 @@ class TUI:
                  cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None,
                  cast_device: Optional[CastDevice] = None,
                  airplay_device: Optional[AirPlayDevice] = None,
-                 cli_user: Optional[str] = None):
+                 cli_user: Optional[str] = None,
+                 resolution_explicit: bool = False):
         self.scr = scr
         self.settings = settings
         self.mode = mode
@@ -8565,15 +9076,17 @@ class TUI:
         self.parsed = None
         self.info: Optional[ItemInfo] = None
         self._active_lid_guard: Optional[LidSleepGuard] = None
+        self._pending_cli_resolution: bool = bool(resolution_explicit)
+        self._resolution_customized: bool = bool(resolution_explicit)
         self.sel = 1                      # the "Mode" row
         self.top = 0
         if self.effective_api_key():
             self.status, self.status_kind = (
-                "Select Stream (press u) to paste a URL or search Jellyfin (press /).", "info"
+                "Select Stream (press Enter, /, or u) to search Jellyfin or paste a URL.", "info"
             )
         else:
             self.status, self.status_kind = (
-                "Set your Jellyfin API key (press k), then choose Stream (press u or /).", "warn"
+                "Set your Jellyfin API key (press k), then choose Stream (press / or u) to search.", "warn"
             )
         if store.warnings:
             self.flash("presets.json: " + "; ".join(store.warnings), "warn")
@@ -8644,7 +9157,7 @@ class TUI:
             return f"Search: {shown}  ({self.parsed[0]})"
         if self.url:
             return self.url
-        return "‹ press Enter (or u) to paste a URL or search Jellyfin ›"
+        return "‹ press Enter (or / · u) to search Jellyfin or paste a URL ›"
 
     def cast_device_label(self) -> str:
         if self.cast_device:
@@ -8835,6 +9348,7 @@ class TUI:
             ("header", "Tracks", ""),
             ("audio", "Audio track", self.audio_label()),
             ("subs", "Subtitles", self.sub_label()),
+            ("submode", "Subtitle mode", SUBTITLE_MODES[s.subtitle_mode]),
             ("header", "", ""),
             ("start", "▶  Start streaming", ""),
             ("header", "Settings", ""),
@@ -9262,6 +9776,8 @@ class TUI:
                 s.dynamic_range = "sdr"
         elif key == "resolution":
             s.resolution = cycle_value(mc["resolutions"], s.resolution, step)
+            self._resolution_customized = True
+            self._pending_cli_resolution = False
         elif key == "vbitrate":
             s.video_bitrate = cycle_value([int(m * 1_000_000) for m in VIDEO_BITRATES_MBPS],
                                           s.video_bitrate, step)
@@ -9296,6 +9812,8 @@ class TUI:
                                                s.subtitle_index, step)
             else:
                 self.flash("Select a stream first - tracks are read from the file.", "warn")
+        elif key == "submode":
+            s.subtitle_mode = cycle_value(list(SUBTITLE_MODES), s.subtitle_mode, step)
 
     def activate(self, key):
         if self._warn_direct_locked(key):
@@ -9348,11 +9866,16 @@ class TUI:
                     s.dynamic_range = "sdr"
         elif key == "resolution":
             keys = mc["resolutions"]
-            opts = [f"{k:<6} up to {RESOLUTIONS[k][0]}x{RESOLUTIONS[k][1]}" for k in keys]
+            src_res = resolution_for_video(self.info.video) if (self.info and self.info.video) else None
+            opts = [f"{k:<6} up to {RESOLUTIONS[k][0]}x{RESOLUTIONS[k][1]}"
+                    + ("  (source)" if k == src_res else "")
+                    for k in keys]
             cur = keys.index(s.resolution) if s.resolution in keys else len(keys) - 1
             i = self.pick(f"Max resolution ({mc['label']})", opts, cur)
             if i is not None:
                 s.resolution = keys[i]
+                self._resolution_customized = True
+                self._pending_cli_resolution = False
         elif key == "vbitrate":
             value = self._pick_number(
                 "Video bitrate (max)", [int(m * 1_000_000) for m in VIDEO_BITRATES_MBPS],
@@ -9453,6 +9976,12 @@ class TUI:
             self.pick_audio()
         elif key == "subs":
             self.pick_subs()
+        elif key == "submode":
+            keys = list(SUBTITLE_MODES)
+            i = self.pick("Subtitle mode", [SUBTITLE_MODES[k] for k in keys],
+                          keys.index(s.subtitle_mode))
+            if i is not None:
+                s.subtitle_mode = keys[i]
         elif key == "start":
             self.start()
         elif key == "presets":
@@ -9587,8 +10116,8 @@ class TUI:
 
     def choose_stream_source(self):
         opts = [
-            "Paste Stream URL…       (paste a Jellyfin page URL or Copy Stream URL)",
             "Search Jellyfin server… (search movies, shows, episodes & playlists)",
+            "Paste Stream URL…       (paste a Jellyfin page URL or Copy Stream URL)",
         ]
         ctx = self.episode_context
         prev_idx = -1
@@ -9609,12 +10138,11 @@ class TUI:
                 opts.append(f'Browse playlist: {ctx["heading"]}…')
             else:
                 opts.append(f'Browse season / series episodes ({ctx["series_title"]})…')
-        cur = 1 if self.stream_origin == "search" else 0
-        i = self.pick("Stream", opts, cur)
+        i = self.pick("Stream", opts, 0)
         if i == 0:
-            self.edit_url()
-        elif i == 1:
             self.search_media_flow()
+        elif i == 1:
+            self.edit_url()
         elif i == next_idx:
             self.step_episode(1)
         elif i == prev_idx:
@@ -10039,6 +10567,20 @@ class TUI:
             self.settings.audio_index = info.default_audio
             self.settings.subtitle_index = info.default_subtitle
 
+        if not preserve_tracks:
+            if self._pending_cli_resolution:
+                self._pending_cli_resolution = False
+                self._resolution_customized = True
+            else:
+                self._resolution_customized = False
+                auto_res = resolution_for_video(info.video, self._mode_constraints()["resolutions"])
+                if auto_res:
+                    self.settings.resolution = auto_res
+        elif not self._resolution_customized:
+            auto_res = resolution_for_video(info.video, self._mode_constraints()["resolutions"])
+            if auto_res:
+                self.settings.resolution = auto_res
+
         itype = (info.item_type or "").lower()
         if itype == "episode" and info.series_id:
             in_existing = (
@@ -10121,15 +10663,12 @@ class TUI:
         if self.settings.subtitle_index is not None:
             cur = next((i + 1 for i, t in enumerate(tracks)
                         if t.index == self.settings.subtitle_index), 0)
-        plan = resolve_dynamic_range_plan(self.settings, self.info.video)
-        if plan == "hdr_local_transcode":
-            mode_note = "embedded MKV / WebVTT HLS (preserves HDR)"
-        elif plan == "hdr_to_sdr_tonemap":
-            mode_note = "burned into tonemapped SDR video"
-        elif self.settings.video_codec == "direct":
-            mode_note = "embedded/HLS (no video transcode)"
+        if self.settings.subtitle_mode == "soft":
+            mode_note = "always soft · ASS styling may be simplified in HLS"
+        elif self.settings.subtitle_mode == "burn":
+            mode_note = "burned in when transcoding"
         else:
-            mode_note = "burned into the video"
+            mode_note = "auto · SRT soft; ASS/SSA & image subs burned in when transcoding"
         i = self.pick(f"Subtitles ({mode_note})", opts, cur)
         if i is not None:
             self.settings.subtitle_index = None if i == 0 else tracks[i - 1].index
@@ -10414,6 +10953,7 @@ class TUI:
                 ("sync", f"Jellyfin sync      {'On (auto progress & watched)' if draft.sync_progress else 'Off'}"),
                 ("audio", f"Audio track        {_fmt_audio_lbl()}"),
                 ("subs", f"Subtitles          {_fmt_sub_lbl()}"),
+                ("submode", f"Subtitle mode      {SUBTITLE_MODES[draft.subtitle_mode]}"),
                 ("preset", "Load preset…"),
                 ("cancel", "Cancel"),
             ])
@@ -10446,6 +10986,9 @@ class TUI:
                     server.progress_sync.set_enabled(draft.sync_progress)
                 if not other_changed:
                     return None
+                if draft.resolution != self.settings.resolution:
+                    self._resolution_customized = True
+                    self._pending_cli_resolution = False
                 self.settings = draft
                 return ("restart", resume_secs)
             if ekey == "resume":
@@ -10466,9 +11009,12 @@ class TUI:
                         draft.dynamic_range = "sdr"
             elif ekey == "resolution" and not v_direct:
                 keys = mc["resolutions"]
+                src_res = resolution_for_video(self.info.video) if (self.info and self.info.video) else None
                 cur = keys.index(draft.resolution) if draft.resolution in keys else len(keys) - 1
                 j = self.pick(f"Resolution ({mc['label']})",
-                              [f"{k:<6} up to {RESOLUTIONS[k][0]}x{RESOLUTIONS[k][1]}" for k in keys],
+                              [f"{k:<6} up to {RESOLUTIONS[k][0]}x{RESOLUTIONS[k][1]}"
+                               + ("  (source)" if k == src_res else "")
+                               for k in keys],
                               cur, bg_draw=bg)
                 if j is not None:
                     draft.resolution = keys[j]
@@ -10545,6 +11091,12 @@ class TUI:
                               cur, bg_draw=bg)
                 if j is not None:
                     draft.subtitle_index = None if j == 0 else tracks[j - 1].index
+            elif ekey == "submode":
+                keys = list(SUBTITLE_MODES)
+                j = self.pick("Subtitle mode", [SUBTITLE_MODES[k] for k in keys],
+                              keys.index(draft.subtitle_mode), bg_draw=bg)
+                if j is not None:
+                    draft.subtitle_mode = keys[j]
             elif ekey == "preset" and self.store.presets:
                 width = max(len(p.name) for p in self.store.presets)
                 p_opts = [f"{p.name.ljust(width)}   {p.describe()}" for p in self.store.presets]
@@ -10632,7 +11184,7 @@ class TUI:
 
     def start(self):
         if not self.parsed:
-            self.flash("Choose a Stream first (press u to paste a URL or / to search).", "err")
+            self.flash("Choose a Stream first (press / or u to search Jellyfin or paste a URL).", "err")
             return
         if self.mode == "vlc" and not find_vlc_binary():
             self.alert(
@@ -10663,6 +11215,12 @@ class TUI:
                     self.settings.audio_index = self.info.default_audio
                 if self.settings.subtitle_index is None:
                     self.settings.subtitle_index = self.info.default_subtitle
+                if not self._resolution_customized:
+                    auto_res = resolution_for_video(
+                        self.info.video, self._mode_constraints()["resolutions"]
+                    )
+                    if auto_res:
+                        self.settings.resolution = auto_res
             except Exception:
                 pass
 
@@ -11061,12 +11619,12 @@ class TUI:
         y = 2
         sub_suffix = ""
         if s.subtitle_index is not None:
-            if server.src.dr_plan == "hdr_local_transcode":
-                sub_suffix = "  (sidecar/embedded)"
-            elif server.src.dr_plan == "hdr_to_sdr_tonemap":
-                sub_suffix = "  (burned in)"
-            else:
-                sub_suffix = "  (direct)" if s.video_codec == "direct" else "  (burned in)"
+            sub_mode = subtitle_delivery_summary(
+                s, server.src.selected_subtitle_track(),
+                server.mode, server.src.is_static_direct(),
+                burned=server.src.subtitle_burned_in(),
+            )
+            sub_suffix = f"  ({sub_mode})"
         info_rows = [
             ("Title", server.src.title or (self.info.name if self.info else self.url)),
             ("Mode", MODES[server.mode]),
@@ -11332,6 +11890,9 @@ class TUI:
                     preset = self._pick_preset("Load preset")
                     if preset:
                         preset.apply(self.settings)
+                        if preset.video_codec != "direct":
+                            self._resolution_customized = True
+                            self._pending_cli_resolution = False
                         self.flash(f'Loaded preset "{preset.name}".', "ok")
                         self._apply_mode_constraints(announce=True)
                         return
@@ -11390,7 +11951,8 @@ def run_tui(settings: StreamSettings, mode: str, store: PresetStore,
             cli_api_key: Optional[str] = None, cli_server_url: Optional[str] = None,
             cast_device: Optional[CastDevice] = None,
             airplay_device: Optional[AirPlayDevice] = None,
-            cli_user: Optional[str] = None) -> None:
+            cli_user: Optional[str] = None,
+            resolution_explicit: bool = False) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit("The interactive TUI needs a terminal. Pass a Jellyfin URL to run headless "
                  f"(see {APP_NAME} --help).")
@@ -11403,7 +11965,8 @@ def run_tui(settings: StreamSettings, mode: str, store: PresetStore,
         message = curses.wrapper(
             lambda scr: TUI(scr, settings, mode, store, cli_api_key, cli_server_url,
                             cast_device=cast_device, airplay_device=airplay_device,
-                            cli_user=cli_user).run()
+                            cli_user=cli_user,
+                            resolution_explicit=resolution_explicit).run()
         )
     except curses.error as e:
         sys.exit(f"Couldn't start the TUI ({e}). Check $TERM, or pass a URL to run headless.")
@@ -11566,7 +12129,8 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
                  cli_user: Optional[str] = None,
                  resume_from_jellyfin: bool = False,
                  start_at_secs: Optional[float] = None,
-                 subtitle_explicit: bool = False) -> None:
+                 subtitle_explicit: bool = False,
+                 resolution_explicit: bool = False) -> None:
     for warning in store.warnings:
         print(f"Warning (presets.json): {warning}", file=sys.stderr)
     if mode == "vlc" and not find_vlc_binary():
@@ -11583,6 +12147,12 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     except Exception:
         pass
     settings = replace(settings)
+    if not resolution_explicit and info and info.video:
+        auto_res = resolution_for_video(
+            info.video, mode_constraints(mode, cast_device)["resolutions"]
+        )
+        if auto_res:
+            settings.resolution = auto_res
     if not subtitle_explicit and settings.subtitle_index is None and info and info.default_subtitle is not None:
         settings.subtitle_index = info.default_subtitle
     start_pos = 0.0
@@ -11667,12 +12237,11 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     if settings.audio_index is not None:
         print(f"  Audio track      : #{settings.audio_index}")
     if settings.subtitle_index is not None:
-        if src.dr_plan == "hdr_local_transcode":
-            sub_mode = "sidecar/embedded"
-        elif src.dr_plan == "hdr_to_sdr_tonemap":
-            sub_mode = "burned in"
-        else:
-            sub_mode = "direct" if settings.video_codec == "direct" else "burned in"
+        sub_mode = subtitle_delivery_summary(
+            settings, src.selected_subtitle_track(),
+            mode, src.is_static_direct(),
+            burned=src.subtitle_burned_in(),
+        )
         print(f"  Subtitle track   : #{settings.subtitle_index} ({sub_mode})")
     print()
     for label, url in server.endpoints():
@@ -11725,7 +12294,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--codec", type=_argtype(parse_codec),
                    help="direct, h264 or hevc (default: h264)")
     p.add_argument("--resolution", type=_argtype(parse_resolution), metavar="RES",
-                   help="720p / 1080p / 1440p / 4K (default: 4K; ignored when --codec direct)")
+                   help="720p / 1080p / 1440p / 4K (default: auto from media, fallback 4K; ignored when --codec direct)")
     p.add_argument("--bitrate", type=_argtype(parse_video_bitrate), metavar="MBPS",
                    help="max video bitrate in Mbps (default: 5; ignored when --codec direct)")
     p.add_argument("--dynamic-range", type=_argtype(parse_dynamic_range), metavar="RANGE",
@@ -11758,6 +12327,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="audio stream index (see --tracks)")
     p.add_argument("--subtitle-track", type=int, metavar="INDEX",
                    help="subtitle stream index (see --tracks; -1 for off)")
+    p.add_argument("--subtitle-mode", type=_argtype(parse_subtitle_mode), metavar="MODE",
+                   help="auto (default: burn in ASS/SSA & image subs only when transcoding), soft, or burn")
     p.add_argument("--server", type=_argtype(parse_server_url), metavar="URL",
                    help="Jellyfin server URL for this run (overrides saved server)")
     p.add_argument("--api-key", type=_argtype(parse_api_key), metavar="KEY",
@@ -11879,6 +12450,7 @@ def main() -> None:
                         ("cast_prebuffer_secs", args.cast_prebuffer),
                         ("download_limit_bps", args.download_limit),
                         ("allow_lid_close", args.allow_lid_close),
+                        ("subtitle_mode", args.subtitle_mode),
                         ("audio_index", args.audio_track)):
         if value is not None:
             setattr(settings, attr, value)
@@ -11898,6 +12470,7 @@ def main() -> None:
     mode = args.mode or (
         "vlc" if args.vlc else ("cast" if args.cast_device else ("airplay" if args.airplay_device else "url"))
     )
+    resolution_explicit = (args.resolution is not None or args.preset is not None)
 
     if args.tracks or args.url:
         if not args.url:
@@ -11928,7 +12501,8 @@ def main() -> None:
                          cli_user=args.user,
                          resume_from_jellyfin=args.resume,
                          start_at_secs=args.start_at,
-                         subtitle_explicit=subtitle_explicit)
+                         subtitle_explicit=subtitle_explicit,
+                         resolution_explicit=resolution_explicit)
         return
     cast_dev = None
     airplay_dev = None
@@ -11946,7 +12520,8 @@ def main() -> None:
         print(f"Note: {note}.", file=sys.stderr)
     run_tui(settings, mode, store, args.api_key, args.server,
             cast_device=cast_dev, airplay_device=airplay_dev,
-            cli_user=args.user)
+            cli_user=args.user,
+            resolution_explicit=resolution_explicit)
 
 
 if __name__ == "__main__":

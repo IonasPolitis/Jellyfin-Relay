@@ -955,8 +955,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.16'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.16",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.17'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.17",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -1609,11 +1609,13 @@ def main():
                   ok5b_ui and tui_saved_key == "TUIKEY5678",
                   f"ui={ok5b_ui}, saved={tui_saved_key!r}")
 
-            # 5c) Open Stream menu ('u'), check both options, pick Option 1 (Paste Stream URL - HDR movie!)
+            # 5c) Open Stream menu ('u'), check both options, pick Option 2 (Paste Stream URL - HDR movie!)
             os.write(master_fd, b"u")
             ok5c_menu = wait_for(["Paste Stream URL", "Search Jellyfin server"], 5.0, all_required=True)
-            time.sleep(0.2)
-            os.write(master_fd, b"\r")  # Option 1: Paste Stream URL
+            time.sleep(0.15)
+            os.write(master_fd, b"j")   # move to Option 2: Paste Stream URL
+            time.sleep(0.15)
+            os.write(master_fd, b"\r")  # Option 2: Paste Stream URL
             time.sleep(0.4)
             os.write(master_fd, URL_HDR.encode("utf-8"))
             time.sleep(0.2)
@@ -1643,12 +1645,10 @@ def main():
                 f"menu={ok5c_menu}, load={ok5c_load}, locked={ok5c_locked}, hdr={ok5c_hdr}, buf={ok5c_buf}, saved_srv={tui_saved_srv!r}",
             )
 
-            # 5d) Open Stream menu ('u'), pick Option 2 (Search Jellyfin server) -> Series -> Season 2 -> Episode
+            # 5d) Open Stream menu ('u'), pick default Option 1 (Search Jellyfin server) -> Series -> Season 2 -> Episode
             os.write(master_fd, b"u")
             time.sleep(0.4)
-            os.write(master_fd, b"j")   # move to Option 2: Search Jellyfin server
-            time.sleep(0.2)
-            os.write(master_fd, b"\r")
+            os.write(master_fd, b"\r")  # Option 1 (default): Search Jellyfin server
             time.sleep(0.4)
             os.write(master_fd, b"Test Show")
             time.sleep(0.2)
@@ -2012,6 +2012,8 @@ def main():
                 ok_home = c3_wait(["Google Cast", "127.0.0.1:18009"], 5.0, all_req=True)
                 os.write(m_fd, b"u")
                 time.sleep(0.3)
+                os.write(m_fd, b"j")
+                time.sleep(0.15)
                 os.write(m_fd, b"\r")  # Paste Stream URL
                 time.sleep(0.3)
                 os.write(m_fd, URL_NO_KEY.encode("utf-8"))
@@ -2412,6 +2414,8 @@ def main():
                     ok_ap_home = ap_wait(["AirPlay target", "127.0.0.1:17000", "Pre-buffer delay"], 5.0, all_req=True)
                     os.write(ma_fd, b"u")
                     time.sleep(0.3)
+                    os.write(ma_fd, b"j")
+                    time.sleep(0.15)
                     os.write(ma_fd, b"\r")
                     time.sleep(0.3)
                     os.write(ma_fd, URL_NO_KEY.encode("utf-8"))
@@ -3079,7 +3083,9 @@ def main():
             # Load EPISODE_ID via direct URL (auto-loads full series queue across S1 & S2)
             os.write(m13_fd, b"u")
             w13(["Paste Stream URL"], 5.0)
-            time.sleep(0.2)
+            time.sleep(0.15)
+            os.write(m13_fd, b"j")
+            time.sleep(0.15)
             os.write(m13_fd, b"\r")
             w13(["Jellyfin Stream URL"], 5.0)
             time.sleep(0.2)
@@ -3395,7 +3401,9 @@ def main():
             w14(["Stream", "1080p"], 5.0, all_req=True)
             os.write(m14_fd, b"u")
             w14(["Paste Stream URL"], 5.0)
-            time.sleep(0.2)
+            time.sleep(0.15)
+            os.write(m14_fd, b"j")
+            time.sleep(0.15)
             os.write(m14_fd, b"\r")
             w14(["Jellyfin Stream URL"], 5.0)
             time.sleep(0.2)
@@ -3956,7 +3964,9 @@ def main():
             ok15_home = w15(["Jellyfin sync", "Jellyfin user"], 5.0, all_req=True)
             os.write(m15_fd, b"u")
             w15(["Paste Stream URL"], 5.0)
-            time.sleep(0.2)
+            time.sleep(0.15)
+            os.write(m15_fd, b"j")
+            time.sleep(0.15)
             os.write(m15_fd, b"\r")
             w15(["Jellyfin Stream URL"], 5.0)
             time.sleep(0.2)
@@ -4131,6 +4141,8 @@ def main():
             os.write(m16_fd, b"u")
             w16(["Paste Stream URL"], 5.0)
             time.sleep(0.15)
+            os.write(m16_fd, b"j")
+            time.sleep(0.15)
             os.write(m16_fd, b"\r")
             w16(["Jellyfin Stream URL"], 5.0)
             time.sleep(0.15)
@@ -4287,6 +4299,8 @@ def main():
             os.write(m17_fd, b"u")
             w17(["Paste Stream URL"], 5.0)
             time.sleep(0.15)
+            os.write(m17_fd, b"j")
+            time.sleep(0.15)
             os.write(m17_fd, b"\r")
             w17(["Jellyfin Stream URL"], 5.0)
             time.sleep(0.15)
@@ -4318,6 +4332,579 @@ def main():
             except OSError:
                 pass
             t_r17.join(timeout=1.0)
+
+        # ================================================================
+        # 18) v2.17 Soft subtitles across Direct, Transcoded, HLS, Cast & VLC
+        # ================================================================
+        # 18a) Pure unit tests for HLS master normalization, WebVTT cleanup/TS-map, shifting & playlist
+        sub_eng_forced = jf_mod.Track(
+            index=3, label="English - SUBRIP", codec="subrip",
+            is_text=True, language="eng", is_forced=True,
+        )
+        sub_pgs = jf_mod.Track(
+            index=4, label="English - PGSSUB", codec="pgssub",
+            is_text=False, language="eng",
+        )
+        m_default_no = (
+            "#EXTM3U\n"
+            '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s1",NAME="English",'
+            'DEFAULT=NO,AUTOSELECT=NO,URI="old.m3u8?ApiKey=SECRET"\n'
+            "#EXT-X-STREAM-INF:BANDWIDTH=4000000\n"
+            "main.m3u8\n"
+        )
+        m_norm = jf_mod.ensure_hls_master_subtitles(m_default_no, sub_eng_forced, expect_sub=True)
+        m_missing = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000\nmain.m3u8\n"
+        m_inj = jf_mod.ensure_hls_master_subtitles(m_missing, sub_eng_forced, expect_sub=True)
+        m_strip = jf_mod.ensure_hls_master_subtitles(m_inj, sub_eng_forced, expect_sub=False, strip_subs=True)
+        m_drop_bmp = jf_mod.ensure_hls_master_subtitles(m_default_no, sub_pgs, expect_sub=False)
+
+        vtt_bom = b"\xef\xbb\xbfWEBVTT\n\n00:00:05.000 --> 00:00:08.500\nHello\n\n00:00:15.000 --> 00:00:18.000\nWorld\n"
+        vtt_clean = jf_mod.clean_webvtt_bytes(vtt_bom, add_ts_map=False)
+        vtt_ts = jf_mod.clean_webvtt_bytes(vtt_bom, add_ts_map=True)
+        vtt_ts_idem = jf_mod.clean_webvtt_bytes(vtt_ts, add_ts_map=True)
+        vtt_shifted = jf_mod.shift_webvtt_bytes(vtt_bom, 10.0)
+        sub_pl_ts = jf_mod.render_hls_subtitle_playlist(7200.4, "subtitles-hls.vtt").decode("utf-8")
+        check(
+            "18a) Soft-subtitle helpers rewrite DEFAULT=NO, inject missing TYPE=SUBTITLES, strip sidecar/bitmap & clean/shift VTT",
+            "DEFAULT=YES" in m_norm and "AUTOSELECT=YES" in m_norm and 'URI="subtitles.m3u8"' in m_norm
+            and 'SUBTITLES="s1"' in m_norm
+            and 'TYPE=SUBTITLES,GROUP-ID="subs"' in m_inj and 'LANGUAGE="eng"' in m_inj
+            and "FORCED=YES" in m_inj and 'SUBTITLES="subs"' in m_inj
+            and "TYPE=SUBTITLES" not in m_strip and "SUBTITLES=" not in m_strip
+            and "TYPE=SUBTITLES" not in m_drop_bmp and "SUBTITLES=" not in m_drop_bmp
+            and not vtt_clean.startswith(b"\xef\xbb\xbf") and b"X-TIMESTAMP-MAP" not in vtt_clean
+            and b"X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0" in vtt_ts
+            and vtt_ts_idem.count(b"X-TIMESTAMP-MAP") == 1
+            and b"Hello" not in vtt_shifted
+            and b"00:00:05.000 --> 00:00:08.000" in vtt_shifted and b"World" in vtt_shifted
+            and "#EXT-X-TARGETDURATION:7200" in sub_pl_ts and "subtitles-hls.vtt" in sub_pl_ts
+            and "#EXT-X-ENDLIST" in sub_pl_ts,
+            f"m_norm={m_norm!r}, m_inj={m_inj!r}, m_strip={m_strip!r}, vtt_ts={vtt_ts!r}, shifted={vtt_shifted!r}",
+        )
+
+        # 18b) Transcoded H.264 + text subtitle #3: never Encode, injects missing master subs, TS X-TIMESTAMP-MAP, ?sub=sidecar & player flag
+        clear_log()
+        p_18b = start_relay(
+            [URL_NO_KEY, "--api-key", "SUB18B", "--codec", "h264", "--audio-codec", "aac",
+             "--subtitle-track", "3", "--buffer", "live", "--port", "18128"],
+            home_17a, port=18128,
+            extra_env={"MOCK_SUB_MODE": "omit", "MOCK_VTT_BOM": "1"},
+        )
+        try:
+            st_mkv18, _, _ = fetch(f"http://127.0.0.1:18128/stream.mkv")
+            st_m18, _, b_m18 = fetch(f"http://127.0.0.1:18128/Videos/{ITEM_ID}/master.m3u8")
+            st_ms18, _, b_ms18 = fetch(f"http://127.0.0.1:18128/Videos/{ITEM_ID}/master.m3u8?sub=sidecar")
+            st_sp18, _, b_sp18 = fetch(f"http://127.0.0.1:18128/Videos/{ITEM_ID}/subtitles.m3u8")
+            st_vh18, _, b_vh18 = fetch(f"http://127.0.0.1:18128/Videos/{ITEM_ID}/subtitles-hls.vtt")
+            st_vc18, _, b_vc18 = fetch(f"http://127.0.0.1:18128/Videos/{ITEM_ID}/subtitles.vtt")
+            st_meta18, _, b_meta18 = fetch("http://127.0.0.1:18128/_player/meta")
+            st_pl18, _, b_pl18 = fetch("http://127.0.0.1:18128/player")
+            lines_18b = read_log()
+        finally:
+            out_18b, _ = stop_proc(p_18b)
+        txt_m18 = b_m18.decode("utf-8", errors="replace")
+        txt_ms18 = b_ms18.decode("utf-8", errors="replace")
+        txt_sp18 = b_sp18.decode("utf-8", errors="replace")
+        meta_18b = json.loads(b_meta18.decode("utf-8")) if st_meta18 == 200 else {}
+        html_18b = b_pl18.decode("utf-8", errors="replace")
+        check(
+            "18b) Transcoded H.264 uses Embed (MKV) & Hls (HLS), never Encode, injects subs & serves TS/Cast VTT",
+            st_mkv18 == 200 and st_m18 == 200 and st_ms18 == 200 and st_sp18 == 200
+            and st_vh18 == 200 and st_vc18 == 200
+            and any("/stream.mkv" in l and "subtitleStreamIndex=3" in l and "subtitleMethod=Embed" in l
+                    and "subtitleMethod=Encode" not in l for l in lines_18b)
+            and any("/master.m3u8" in l and "subtitleStreamIndex=3" in l and "subtitleMethod=Hls" in l
+                    and "subtitleMethod=Encode" not in l for l in lines_18b)
+            and "TYPE=SUBTITLES" in txt_m18 and "DEFAULT=YES" in txt_m18 and 'URI="subtitles.m3u8"' in txt_m18
+            and "TYPE=SUBTITLES" not in txt_ms18 and "SUBTITLES=" not in txt_ms18
+            and "subtitles-hls.vtt" in txt_sp18
+            and not b_vh18.startswith(b"\xef\xbb\xbf") and b"X-TIMESTAMP-MAP=" in b_vh18
+            and not b_vc18.startswith(b"\xef\xbb\xbf") and b"X-TIMESTAMP-MAP=" not in b_vc18
+            and meta_18b.get("has_text_sub") is True
+            and "subtitleDisplay: true" in html_18b and "activatePreferredTextTrack" in html_18b
+            and "burned in" not in out_18b.lower() and "soft ·" in out_18b.lower(),
+            f"m18={txt_m18!r}, ms18={txt_ms18!r}, vh={b_vh18!r}, vc={b_vc18!r}, out={out_18b!r}",
+        )
+
+        # 18c) Direct+Direct embedded sub keeps static=true MKV; bitmap pgssub burns in on auto & uses Embed/Drop on --subtitle-mode soft
+        info_18c = jf_mod.fetch_item_info("http://127.0.0.1:18096", ITEM_ID, "SUB18C")
+        s_18c_dir = jf_mod.StreamSettings(video_codec="direct", audio_codec="direct",
+                                          subtitle_index=3, buffer_mode="disk")
+        src_18c_dir = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_18c_dir, "SUB18C",
+                                            default_audio=info_18c.default_audio, info=info_18c, mode="vlc")
+        clear_log()
+        p_18c = start_relay(
+            [URL_NO_KEY, "--api-key", "SUB18C", "--codec", "h264", "--audio-codec", "aac",
+             "--subtitle-track", "4", "--buffer", "live", "--port", "18129"],
+            home_17a, port=18129,
+        )
+        try:
+            fetch("http://127.0.0.1:18129/stream.mkv")
+            st_mb18, _, b_mb18 = fetch(f"http://127.0.0.1:18129/Videos/{ITEM_ID}/master.m3u8")
+            st_sb18, _, _ = fetch(f"http://127.0.0.1:18129/Videos/{ITEM_ID}/subtitles.m3u8")
+            lines_18c = read_log()
+        finally:
+            out_18c, _ = stop_proc(p_18c)
+
+        clear_log()
+        p_18c_soft = start_relay(
+            [URL_NO_KEY, "--api-key", "SUB18C", "--codec", "h264", "--audio-codec", "aac",
+             "--subtitle-track", "4", "--subtitle-mode", "soft", "--buffer", "live", "--port", "18135"],
+            home_17a, port=18135,
+        )
+        try:
+            fetch("http://127.0.0.1:18135/stream.mkv")
+            st_mbs18, _, b_mbs18 = fetch(f"http://127.0.0.1:18135/Videos/{ITEM_ID}/master.m3u8")
+            st_sbs18, _, _ = fetch(f"http://127.0.0.1:18135/Videos/{ITEM_ID}/subtitles.m3u8")
+            lines_18c_soft = read_log()
+        finally:
+            out_18c_soft, _ = stop_proc(p_18c_soft)
+
+        check(
+            "18c) Direct+Direct keeps static=true MKV; bitmap pgssub uses Encode on auto & Embed/Drop on --subtitle-mode soft",
+            src_18c_dir.is_static_direct() is True
+            and src_18c_dir.has_hls_text_subtitle() is True
+            and any("/stream.mkv" in l and "subtitleStreamIndex=4" in l and "subtitleMethod=Encode" in l for l in lines_18c)
+            and any("/master.m3u8" in l and "subtitleStreamIndex=4" in l and "subtitleMethod=Encode" in l for l in lines_18c)
+            and st_mb18 == 200 and "TYPE=SUBTITLES" not in b_mb18.decode("utf-8", errors="replace")
+            and st_sb18 == 404
+            and "burned in" in out_18c.lower()
+            and any("/stream.mkv" in l and "subtitleStreamIndex=4" in l and "subtitleMethod=Embed" in l
+                    and "subtitleMethod=Encode" not in l for l in lines_18c_soft)
+            and any("/master.m3u8" in l and "subtitleStreamIndex=4" in l and "subtitleMethod=Drop" in l
+                    and "subtitleMethod=Encode" not in l for l in lines_18c_soft)
+            and st_mbs18 == 200 and "TYPE=SUBTITLES" not in b_mbs18.decode("utf-8", errors="replace")
+            and st_sbs18 == 404
+            and "burned in" not in out_18c_soft.lower(),
+            f"static={src_18c_dir.is_static_direct()}, auto={lines_18c}/{out_18c!r}, soft={lines_18c_soft}/{out_18c_soft!r}",
+        )
+
+        # 18d) Google Cast with transcoded H.264 + text subtitle sends WebVTT sidecar & ?sub=sidecar stream URL
+        mock_cast_18d = MockCastReceiver(port=18010)
+        try:
+            clear_log()
+            mock_cast_18d.clear()
+            p_18d = start_relay(
+                [URL_NO_KEY, "--api-key", "SUB18D", "--cast-device", "127.0.0.1:18010",
+                 "--codec", "h264", "--audio-codec", "aac", "--subtitle-track", "3",
+                 "--cast-prebuffer", "0", "--port", "18130"],
+                home_17a, port=18130,
+            )
+            try:
+                dl_18d = time.monotonic() + 12.0
+                load_18d = None
+                while time.monotonic() < dl_18d:
+                    with mock_cast_18d.lock:
+                        loads = [m for m in mock_cast_18d.messages if m["payload"].get("type") == "LOAD"]
+                        if loads:
+                            load_18d = loads[0]
+                            break
+                    time.sleep(0.1)
+                media_18d = (load_18d["payload"].get("media") or {}) if load_18d else {}
+                tracks_18d = media_18d.get("tracks") or []
+                cid_18d = media_18d.get("contentId", "")
+            finally:
+                stop_proc(p_18d)
+            check(
+                "18d) Google Cast with transcoded H.264 + text sub sends WebVTT sidecar & ?sub=sidecar URL",
+                load_18d is not None
+                and cid_18d.endswith(f"/Videos/{ITEM_ID}/master.m3u8?sub=sidecar")
+                and load_18d["payload"].get("activeTrackIds") == [1]
+                and len(tracks_18d) == 1
+                and tracks_18d[0].get("trackContentId", "").endswith(f"/Videos/{ITEM_ID}/subtitles.vtt"),
+                f"cid={cid_18d!r}, payload={load_18d['payload'] if load_18d else None}",
+            )
+        finally:
+            mock_cast_18d.close()
+
+        # 18e) VlcSession subtitle flags: static Direct MKV (--sub-track ordinal / -1), transcoded MKV (--sub-track 0), HLS (--sub-file + ?sub=sidecar)
+        home_18e = make_home()
+        argv_18e = home_18e / "vlc_argv.json"
+        fake_vlc_18e = home_18e / "fake_vlc.py"
+        fake_vlc_18e.write_text(
+            f"#!{sys.executable}\n"
+            "import json, signal, sys, time\n"
+            f"with open({str(argv_18e)!r}, 'w', encoding='utf-8') as f:\n"
+            "    json.dump(sys.argv[1:], f)\n"
+            "stop = False\n"
+            "def _s(a, b):\n"
+            "    global stop; stop = True\n"
+            "signal.signal(signal.SIGTERM, _s)\n"
+            "while not stop:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        fake_vlc_18e.chmod(0o755)
+        mock_vlc_18e = MockVlcHttpServer("VLC18EPW")
+
+        def run_vlc_case(srv):
+            argv_18e.unlink(missing_ok=True)
+            srv.start(open_browser=False, open_vlc=False)
+            srv.start_vlc(http_port=mock_vlc_18e.port, http_password="VLC18EPW")
+            dl = time.monotonic() + 5.0
+            while time.monotonic() < dl and not argv_18e.exists():
+                time.sleep(0.05)
+            time.sleep(0.1)
+            argv = json.loads(argv_18e.read_text(encoding="utf-8")) if argv_18e.exists() else []
+            sub_dir = srv.vlc_session._sub_temp_dir if srv.vlc_session else None
+            sub_ok = False
+            if "--sub-file" in argv:
+                sf = Path(argv[argv.index("--sub-file") + 1])
+                if sf.exists():
+                    sf_bytes = sf.read_bytes()
+                    sub_ok = (b"WEBVTT" in sf_bytes or b"[Script Info]" in sf_bytes)
+            srv.stop()
+            sub_cleaned = (sub_dir is None) or (not sub_dir.exists())
+            return argv, sub_ok, sub_cleaned
+
+        try:
+            # Static Direct MKV + embedded text sub #3 -> --sub-track 0 (no --sub-file)
+            s_18e1 = jf_mod.StreamSettings(video_codec="direct", audio_codec="direct",
+                                           subtitle_index=3, port=18131, buffer_mode="disk")
+            src_18e1 = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_18e1, "V18E1",
+                                             title="Sub Direct", default_audio=info_18c.default_audio,
+                                             info=info_18c, mode="vlc")
+            srv_18e1 = jf_mod.RelayServer("vlc", src_18e1, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+            av1, _, cl1 = run_vlc_case(srv_18e1)
+
+            # Static Direct MKV + subtitles Off -> --sub-track -1
+            s_18e2 = jf_mod.StreamSettings(video_codec="direct", audio_codec="direct",
+                                           subtitle_index=None, port=18132, buffer_mode="disk")
+            src_18e2 = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_18e2, "V18E2",
+                                             title="Sub Off", default_audio=info_18c.default_audio,
+                                             info=info_18c, mode="vlc")
+            srv_18e2 = jf_mod.RelayServer("vlc", src_18e2, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+            av2, _, cl2 = run_vlc_case(srv_18e2)
+
+            # Transcoded live MKV + embedded text sub #3 -> --sub-track 0
+            s_18e3 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac",
+                                           subtitle_index=3, port=18133, buffer_mode="live")
+            src_18e3 = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_18e3, "V18E3",
+                                             title="Sub Live", default_audio=info_18c.default_audio,
+                                             info=info_18c, mode="vlc")
+            srv_18e3 = jf_mod.RelayServer("vlc", src_18e3, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+            av3, _, cl3 = run_vlc_case(srv_18e3)
+
+            # Transcoded disk HLS + text sub #3 -> --sub-file <vtt> + ?sub=sidecar (no --sub-track -1)
+            s_18e4 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac",
+                                           subtitle_index=3, port=18134, buffer_mode="disk")
+            src_18e4 = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_18e4, "V18E4",
+                                             title="Sub HLS", default_audio=info_18c.default_audio,
+                                             info=info_18c, mode="vlc")
+            srv_18e4 = jf_mod.RelayServer("vlc", src_18e4, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+            av4, sf4_ok, cl4 = run_vlc_case(srv_18e4)
+
+            # 18g) Direct VLC ASS sidecar (Direct Video + transcoded audio HLS) vs burned-in ASS (Transcoded Video + auto)
+            info_ep2_18g = jf_mod.fetch_item_info("http://127.0.0.1:18096", EPISODE2_ID, "V18G")
+            s_18g5 = jf_mod.StreamSettings(video_codec="direct", audio_codec="aac",
+                                           subtitle_index=4, port=18136, buffer_mode="disk")
+            src_18g5 = jf_mod.JellyfinSource("http://127.0.0.1:18096", EPISODE2_ID, s_18g5, "V18G5",
+                                             title="ASS Direct HLS", default_audio=info_ep2_18g.default_audio,
+                                             info=info_ep2_18g, mode="vlc")
+            srv_18g5 = jf_mod.RelayServer("vlc", src_18g5, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+            av5, sf5_ok, cl5 = run_vlc_case(srv_18g5)
+
+            s_18g6 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac",
+                                           subtitle_index=4, subtitle_mode="auto",
+                                           port=18137, buffer_mode="disk")
+            src_18g6 = jf_mod.JellyfinSource("http://127.0.0.1:18096", EPISODE2_ID, s_18g6, "V18G6",
+                                             title="ASS Burned", default_audio=info_ep2_18g.default_audio,
+                                             info=info_ep2_18g, mode="vlc")
+            srv_18g6 = jf_mod.RelayServer("vlc", src_18g6, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+            av6, _, cl6 = run_vlc_case(srv_18g6)
+        finally:
+            mock_vlc_18e.close()
+
+        check(
+            "18e) VlcSession selects --sub-track ordinal/-1 on MKV and downloads --sub-file + ?sub=sidecar on HLS (cleaned on stop)",
+            "--sub-track" in av1 and av1[av1.index("--sub-track") + 1] == "0" and "--sub-file" not in av1 and cl1
+            and "--sub-track" in av2 and av2[av2.index("--sub-track") + 1] == "-1" and cl2
+            and "--sub-track" in av3 and av3[av3.index("--sub-track") + 1] == "0" and "--sub-file" not in av3 and cl3
+            and "--sub-file" in av4 and sf4_ok and "--sub-track" not in av4
+            and any(a.endswith(f"/Videos/{ITEM_ID}/master.m3u8?sub=sidecar") for a in av4) and cl4,
+            f"av1={av1}, av2={av2}, av3={av3}, av4={av4}, sf4={sf4_ok}, cl={(cl1,cl2,cl3,cl4)}",
+        )
+
+        # 18f) Subtitle mode (auto/soft/burn) rules for ASS/SRT/Direct + parser & Preset round-trip
+        info_ep2_18f = jf_mod.fetch_item_info("http://127.0.0.1:18096", EPISODE2_ID, "K18F")
+        src_18f_ass_auto = jf_mod.JellyfinSource(
+            "http://127.0.0.1:18096", EPISODE2_ID,
+            jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", subtitle_index=4, subtitle_mode="auto"),
+            "K18F", default_audio=info_ep2_18f.default_audio, info=info_ep2_18f,
+        )
+        src_18f_ass_soft = jf_mod.JellyfinSource(
+            "http://127.0.0.1:18096", EPISODE2_ID,
+            jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", subtitle_index=4, subtitle_mode="soft"),
+            "K18F", default_audio=info_ep2_18f.default_audio, info=info_ep2_18f,
+        )
+        src_18f_ass_dir = jf_mod.JellyfinSource(
+            "http://127.0.0.1:18096", EPISODE2_ID,
+            jf_mod.StreamSettings(video_codec="direct", audio_codec="direct", subtitle_index=4, subtitle_mode="auto"),
+            "K18F", default_audio=info_ep2_18f.default_audio, info=info_ep2_18f,
+        )
+        src_18f_srt_auto = jf_mod.JellyfinSource(
+            "http://127.0.0.1:18096", EPISODE2_ID,
+            jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", subtitle_index=3, subtitle_mode="auto"),
+            "K18F", default_audio=info_ep2_18f.default_audio, info=info_ep2_18f,
+        )
+        src_18f_srt_burn = jf_mod.JellyfinSource(
+            "http://127.0.0.1:18096", EPISODE2_ID,
+            jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", subtitle_index=3, subtitle_mode="burn"),
+            "K18F", default_audio=info_ep2_18f.default_audio, info=info_ep2_18f,
+        )
+        src_18f_dir_burn = jf_mod.JellyfinSource(
+            "http://127.0.0.1:18096", EPISODE2_ID,
+            jf_mod.StreamSettings(video_codec="direct", audio_codec="aac", subtitle_index=4, subtitle_mode="burn"),
+            "K18F", default_audio=info_ep2_18f.default_audio, info=info_ep2_18f,
+        )
+        bad_sm_raised = False
+        try:
+            jf_mod.parse_subtitle_mode("invalid-mode")
+        except ValueError:
+            bad_sm_raised = True
+        p_18f_burn = jf_mod.Preset.from_dict({"name": "X", "subtitle_mode": "burn"})
+        p_18f_def = jf_mod.Preset(name="Y")
+        check(
+            "18f) Subtitle mode auto/soft/burn rules for ASS, SRT & Direct, parse_subtitle_mode() & Preset round-trip",
+            src_18f_ass_auto.subtitle_burned_in() is True
+            and src_18f_ass_auto._stream_params(True)["subtitleMethod"] == "Encode"
+            and src_18f_ass_auto._stream_params(False)["subtitleMethod"] == "Encode"
+            and src_18f_ass_auto.has_hls_text_subtitle() is False
+            and src_18f_ass_soft.subtitle_burned_in() is False
+            and src_18f_ass_soft._stream_params(True)["subtitleMethod"] == "Hls"
+            and src_18f_ass_soft._stream_params(False)["subtitleMethod"] == "Embed"
+            and src_18f_ass_dir.subtitle_burned_in() is False
+            and src_18f_ass_dir.is_static_direct() is True
+            and src_18f_srt_auto.subtitle_burned_in() is False
+            and src_18f_srt_auto._stream_params(True)["subtitleMethod"] == "Hls"
+            and src_18f_srt_auto._stream_params(False)["subtitleMethod"] == "Embed"
+            and src_18f_srt_burn.subtitle_burned_in() is True
+            and src_18f_srt_burn._stream_params(True)["subtitleMethod"] == "Encode"
+            and src_18f_srt_burn._stream_params(False)["subtitleMethod"] == "Encode"
+            and src_18f_dir_burn.subtitle_burned_in() is False
+            and jf_mod.parse_subtitle_mode("burn-in") == "burn"
+            and bad_sm_raised
+            and p_18f_burn.to_dict().get("subtitle_mode") == "burn"
+            and "subtitle_mode" not in p_18f_def.to_dict(),
+            f"ass_auto={src_18f_ass_auto.subtitle_burned_in()}/{src_18f_ass_auto._stream_params(True).get('subtitleMethod')}, "
+            f"ass_soft={src_18f_ass_soft._stream_params(True).get('subtitleMethod')}, "
+            f"srt_auto={src_18f_srt_auto._stream_params(True).get('subtitleMethod')}, "
+            f"srt_burn={src_18f_srt_burn._stream_params(True).get('subtitleMethod')}",
+        )
+
+        sf5_arg = av5[av5.index("--sub-file") + 1] if "--sub-file" in av5 else ""
+        check(
+            "18g) Direct VLC downloads subtitle.ass sidecar for soft ASS on HLS and omits sub flags when ASS is burned in",
+            "--sub-file" in av5 and sf5_arg.endswith("subtitle.ass") and sf5_ok
+            and "--sub-track" not in av5
+            and any(a.endswith(f"/Videos/{EPISODE2_ID}/master.m3u8?sub=sidecar") for a in av5)
+            and cl5
+            and "--sub-file" not in av6 and "--sub-track" not in av6
+            and not any("sub=sidecar" in a for a in av6)
+            and cl6,
+            f"av5={av5}, sf5_ok={sf5_ok}, av6={av6}, cl={(cl5, cl6)}",
+        )
+
+        # 18h) resolution_for_video() mapping & headless CLI auto-resolution (+ explicit downscale)
+        rfv = jf_mod.resolution_for_video
+        VI = jf_mod.VideoInfo
+        rfv_ok = (
+            rfv(VI(width=640, height=480)) == "720p"
+            and rfv(VI(width=1280, height=536)) == "720p"
+            and rfv(VI(width=1920, height=1080)) == "1080p"
+            and rfv(VI(width=1920, height=1088)) == "1080p"
+            and rfv(VI(width=1920, height=700)) == "1080p"
+            and rfv(VI(width=1440, height=1080)) == "1080p"
+            and rfv(VI(width=2560, height=1440)) == "1440p"
+            and rfv(VI(width=2560, height=1080)) == "1440p"
+            and rfv(VI(width=3840, height=2160)) == "4K"
+            and rfv(VI(width=3840, height=1400)) == "4K"
+            and rfv(VI(width=4096, height=2160)) == "4K"
+            and rfv(VI(width=3840, height=2160), allowed=["720p", "1080p"]) == "1080p"
+            and rfv(None) is None
+            and rfv(VI(width=0, height=0)) is None
+        )
+        clear_log()
+        p_18h1 = start_relay(
+            [URL_HLG, "--api-key", "RES18H", "--codec", "h264", "--buffer", "live", "--port", "18138"],
+            home_17a, port=18138,
+        )
+        try:
+            fetch(f"http://127.0.0.1:18138/Videos/{HLG_ID}/master.m3u8")
+            lines_18h1 = [l for l in read_log() if f"/Videos/{HLG_ID}/master.m3u8" in l]
+        finally:
+            out_18h1, _ = stop_proc(p_18h1)
+
+        clear_log()
+        p_18h2 = start_relay(
+            [URL_HLG, "--api-key", "RES18H", "--codec", "h264", "--resolution", "720p",
+             "--buffer", "live", "--port", "18139"],
+            home_17a, port=18139,
+        )
+        try:
+            fetch(f"http://127.0.0.1:18139/Videos/{HLG_ID}/master.m3u8")
+            lines_18h2 = [l for l in read_log() if f"/Videos/{HLG_ID}/master.m3u8" in l]
+        finally:
+            out_18h2, _ = stop_proc(p_18h2)
+
+        check(
+            "18h) resolution_for_video() maps aspect ratios & clamps Cast; headless auto-sets 1080p on HLG & allows 720p downscale",
+            rfv_ok
+            and any("maxWidth=1920" in l and "maxHeight=1080" in l
+                    and "maxWidth=3840" not in l and "maxHeight=2160" not in l for l in lines_18h1)
+            and "up to 1080p (1920x1080)" in out_18h1
+            and any("maxWidth=1280" in l and "maxHeight=720" in l for l in lines_18h2),
+            f"rfv_ok={rfv_ok}, h1={lines_18h1[:1]}/{out_18h1!r}, h2={lines_18h2[:1]}",
+        )
+
+        # 18i) PTY TUI: Search-first Stream default, arrow-rotatable Subtitle mode, 1080p/4K auto-resolution & downscale
+        home_18i = make_home()
+        subprocess.run([sys.executable, APP, "--set-server", "http://127.0.0.1:18096"],
+                       env=env_for(home_18i), capture_output=True, text=True, timeout=10, check=True)
+        subprocess.run([sys.executable, APP, "--set-api-key", "TUI18I"],
+                       env=env_for(home_18i), capture_output=True, text=True, timeout=10, check=True)
+        m18_fd, s18_fd = pty.openpty()
+        fcntl.ioctl(s18_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        p_18i = subprocess.Popen(
+            [sys.executable, APP, "--port", "18140"],
+            env=env_for(home_18i, {"TERM": "xterm-256color", "LANG": "en_US.UTF-8"}),
+            stdin=s18_fd, stdout=s18_fd, stderr=s18_fd,
+            start_new_session=True, close_fds=True,
+        )
+        active_procs.append(p_18i)
+        os.close(s18_fd)
+        c18_chunks = []
+        c18_lock = threading.Lock()
+
+        def r18():
+            while True:
+                try:
+                    data = os.read(m18_fd, 4096)
+                    if not data:
+                        break
+                    with c18_lock:
+                        c18_chunks.append(data.decode("utf-8", errors="ignore"))
+                except OSError:
+                    break
+
+        t_r18 = threading.Thread(target=r18, daemon=True)
+        t_r18.start()
+
+        def s18() -> str:
+            with c18_lock:
+                return strip_ansi("".join(c18_chunks))
+
+        def w18(subs, timeout=8.0, all_req=False, since=0) -> bool:
+            dl = time.monotonic() + timeout
+            while time.monotonic() < dl:
+                txt = s18()[since:]
+                if (all(x in txt for x in subs) if all_req else any(x in txt for x in subs)):
+                    return True
+                if p_18i.poll() is not None:
+                    return False
+                time.sleep(0.08)
+            return False
+
+        try:
+            ok18_home = w18(["search Jellyfin or paste a URL", "Subtitle mode"], 6.0, all_req=True)
+            # Step down to Subtitle mode until cyclable '‹ Auto (' appears
+            ok18_sub_sel = False
+            for _ in range(18):
+                mk_j = len(s18())
+                os.write(m18_fd, b"j")
+                if w18(["‹ Auto ("], 0.35, since=mk_j):
+                    ok18_sub_sel = True
+                    break
+            mk_r1 = len(s18())
+            os.write(m18_fd, b"\x1bOC")
+            ok18_rot_soft = w18(["lways soft"], 3.0, since=mk_r1)
+            mk_r2 = len(s18())
+            os.write(m18_fd, b"\x1bOC")
+            ok18_rot_burn = w18(["Burn in"], 3.0, since=mk_r2)
+            mk_l1 = len(s18())
+            os.write(m18_fd, b"\x1bOD")
+            ok18_rot_back1 = w18(["Always soft"], 3.0, since=mk_l1)
+            mk_l2 = len(s18())
+            os.write(m18_fd, b"\x1bOD")
+            ok18_rot_back2 = w18(["uto ("], 3.0, since=mk_l2)
+
+            # Open Stream menu ('u') -> Search is Option 1 (before Paste Stream URL), Enter opens Search directly
+            mk_u = len(s18())
+            os.write(m18_fd, b"u")
+            ok18_u = w18(["Search Jellyfin server", "Paste Stream URL"], 5.0, all_req=True, since=mk_u)
+            u_snap = s18()[mk_u:]
+            ok18_order = (ok18_u and u_snap.find("Search Jellyfin server") < u_snap.find("Paste Stream URL"))
+            time.sleep(0.15)
+            mk_sp = len(s18())
+            os.write(m18_fd, b"\r")
+            ok18_sprompt = w18(["Search Jellyfin"], 5.0, since=mk_sp)
+            time.sleep(0.15)
+            os.write(m18_fd, b"Nature HLG")
+            time.sleep(0.15)
+            os.write(m18_fd, b"\r")
+            ok18_sres = w18(["Nature HLG Doc"], 8.0, since=mk_sp)
+            time.sleep(0.15)
+            mk_1080 = len(s18())
+            os.write(m18_fd, b"\r")
+            ok18_auto_1080 = w18(['Loaded "Nature HLG Doc (2024)"', "1080p  (1920x1080)"],
+                                 8.0, all_req=True, since=mk_1080)
+
+            # Move from Video codec -> Resolution (1 'j') and downscale 1080p -> 720p via Left arrow
+            mk_res1080 = len(s18())
+            os.write(m18_fd, b"j")
+            ok18_sel_1080 = w18(["‹ up to 1080p  (1920x1080) ›"], 4.0, since=mk_res1080)
+            mk_d720 = len(s18())
+            os.write(m18_fd, b"\x1bOD")
+            ok18_down_720 = w18(["720p"], 4.0, since=mk_d720)
+
+            # Paste 4K Test Movie via Option 2 ('u' -> 'j' -> Enter) -> auto-sets 4K, then downscale -> 1440p
+            mk_u2 = len(s18())
+            os.write(m18_fd, b"u")
+            w18(["Paste Stream URL"], 5.0, since=mk_u2)
+            time.sleep(0.15)
+            os.write(m18_fd, b"j")
+            time.sleep(0.15)
+            os.write(m18_fd, b"\r")
+            w18(["Jellyfin Stream URL"], 5.0, since=mk_u2)
+            time.sleep(0.15)
+            os.write(m18_fd, URL_NO_KEY.encode("utf-8"))
+            time.sleep(0.15)
+            mk_4k = len(s18())
+            os.write(m18_fd, b"\r")
+            ok18_load_4k = w18(['Test Movie (2023)"'], 8.0, since=mk_4k)
+            mk_res4k = len(s18())
+            os.write(m18_fd, b"j")
+            ok18_sel_4k = w18(["‹ up to 4K  (3840x2160) ›"], 4.0, since=mk_res4k)
+            mk_d1440 = len(s18())
+            os.write(m18_fd, b"\x1bOD")
+            ok18_down_1440 = w18(["1440p"], 4.0, since=mk_d1440)
+
+            time.sleep(0.15)
+            os.write(m18_fd, b"q")
+            try:
+                rc_18i = p_18i.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                rc_18i = -999
+            scr_18i = s18()
+            check(
+                "18i) PTY TUI defaults Stream to Search, rotates Subtitle mode with arrows, auto-sets 1080p/4K & allows downscaling",
+                "submode" in jf_mod.CHOICE_KEYS
+                and ok18_home and ok18_sub_sel and ok18_rot_soft and ok18_rot_burn
+                and ok18_rot_back1 and ok18_rot_back2
+                and ok18_order and ok18_sprompt and ok18_sres
+                and ok18_auto_1080 and ok18_sel_1080 and ok18_down_720
+                and ok18_load_4k and ok18_sel_4k and ok18_down_1440
+                and rc_18i == 0 and "Traceback" not in scr_18i,
+                f"home={ok18_home}, sub=({ok18_sub_sel},{ok18_rot_soft},{ok18_rot_burn},{ok18_rot_back1},{ok18_rot_back2}), "
+                f"search=({ok18_order},{ok18_sprompt},{ok18_sres}), "
+                f"res=({ok18_auto_1080},{ok18_sel_1080},{ok18_down_720},{ok18_load_4k},{ok18_sel_4k},{ok18_down_1440}), rc={rc_18i}",
+            )
+        finally:
+            try:
+                os.close(m18_fd)
+            except OSError:
+                pass
+            t_r18.join(timeout=1.0)
 
     finally:
         for p in active_procs:

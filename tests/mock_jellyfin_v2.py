@@ -576,7 +576,21 @@ class MockJellyfinV2(BaseHTTPRequestHandler):
             self._send_json(200, chosen, send_body)
         elif path.endswith(".vtt"):
             vtt = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nSample HDR Subtitle\n"
+            if os.environ.get("MOCK_VTT_BOM") == "1":
+                vtt = b"\xef\xbb\xbf" + vtt
             self._send(200, vtt, "text/vtt", send_body)
+        elif path.endswith(".ass"):
+            ass = (
+                "[Script Info]\n"
+                "ScriptType: v4.00+\n\n"
+                "[V4+ Styles]\n"
+                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
+                "[Events]\n"
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,Sample ASS Subtitle\n"
+            ).encode("utf-8")
+            self._send(200, ass, "text/x-ssa", send_body)
         elif path.endswith("/subtitles.m3u8"):
             data = (
                 "#EXTM3U\n"
@@ -603,10 +617,12 @@ class MockJellyfinV2(BaseHTTPRequestHandler):
         elif path.endswith("/master.m3u8"):
             lines = ["#EXTM3U"]
             inf = "#EXT-X-STREAM-INF:BANDWIDTH=5192000"
-            if "subtitleStreamIndex" in qs:
+            sub_mode = os.environ.get("MOCK_SUB_MODE", "")
+            if "subtitleStreamIndex" in qs and sub_mode != "omit":
+                dflt = "NO" if sub_mode == "default_no" else "YES"
                 lines.append(
-                    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",'
-                    'DEFAULT=YES,AUTOSELECT=YES,URI="subtitles.m3u8?ApiKey=SECRET"'
+                    f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",'
+                    f'DEFAULT={dflt},AUTOSELECT={dflt},URI="subtitles.m3u8?ApiKey=SECRET"'
                 )
                 inf += ',SUBTITLES="subs"'
             lines.append(inf)

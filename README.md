@@ -26,7 +26,7 @@ A zero-dependency Python terminal app and local HTTP relay for streaming a singl
 
 - **URL Proxy (`--mode url`, default)** — serves a local LAN URL for a TV web browser, VLC, or other players (`mpv`, `IINA`, `Kodi`). Returns a titled M3U playlist (`#PLAYLIST` / `#EXTINF`) for M3U-capable players so the media title displays properly instead of the relay IP, and serves a built-in HLS web player with a VLC-URL fallback on decode errors.
 - **Direct VLC (`--vlc` / `--mode vlc`)** — launches local VLC straight against loopback (`127.0.0.1`, no URL copying or LAN IP required) with `--meta-title`, `--start-time` resume (or server-side seeking with clock offset for live transcoded streams), live status/position polling via VLC's localhost HTTP interface, terminal remote controls, and automatic shutdown on stop or episode switch.
-- **Google Cast (`--mode cast` / `--cast-device`)** — pure-stdlib CASTV2 TLS client with macOS `/usr/bin/dns-sd` discovery (`--cast-scan`), manual `IP[:port]` fallback, configurable disk pre-buffer delay (default `20 s`), CORS-enabled HLS relay (using `ts` for H.264/AAC stereo and `fmp4` for HEVC, Direct, HDR, E-AC-3, or surround audio), sidecar WebVTT text subtitles, live playback state, and remote controls.
+- **Google Cast (`--mode cast` / `--cast-device`)** — pure-stdlib CASTV2 TLS client with macOS `/usr/bin/dns-sd` discovery (`--cast-scan`), manual `IP[:port]` fallback, configurable disk pre-buffer delay (default `20 s`), CORS-enabled HLS relay (using `ts` for H.264/AAC stereo and `fmp4` for HEVC, Direct, HDR, E-AC-3, or surround audio), sidecar WebVTT text subtitles (both Direct and transcoded video), live playback state, and remote controls.
 - **AirPlay (`--mode airplay` / `--airplay-device`)** — macOS `_airplay._tcp` discovery (`--airplay-scan`) with receiver access-control badges, pure-stdlib AirPlay 1 HTTP control, optional `pyatv` AirPlay 2 support (with automatic HAP transient authentication for open receivers, `~/.pyatv.conf` loading, and `--airplay-pair` / TUI pairing saved in `presets.json`), and instant Safari AirPlay fallback (`o`).
   - *macOS AirPlay Receiver tip:* set **System Settings → General → AirDrop & Handoff → AirPlay Receiver → Allow AirPlay for** to **Anyone on the same network** (no password). macOS's `"Current User"` setting only accepts Apple's private same-Apple-ID authentication; use Safari (`o`) instead for that mode.
 
@@ -40,12 +40,13 @@ A zero-dependency Python terminal app and local HTTP relay for streaming a singl
 - **Outro-timed "Next Episode" pop-up & queue navigation** — reads Jellyfin 10.10+ `/MediaSegments/{itemId}` `Outro` markers (falling back to Credits/Outro chapters, then runtime) and prompts when an episode or playlist item reaches the outro. Supports `n`/`N` (next/previous across seasons and series) and `l` (season/series or playlist browser) strictly for TV episodes and playlists — never standalone movies.
 - **Episode track & settings preservation** — switching episodes keeps all stream settings and smart-matches your selected audio and subtitle tracks (by language, forced flag, codec, and label, even if stream indices shift; keeping subtitles Off if you turned them Off).
 - **Automatic default track selection** — when loading a movie or episode, both the audio track and subtitle track automatically default to Jellyfin's/the file's default track (marked `★` in the TUI and `(default)` in `--tracks`; subtitles stay Off when no default subtitle is marked). Pass `--subtitle-track -1` in headless mode to disable a default subtitle track explicitly.
+- **Smart soft & styled subtitles (`Subtitle mode`: Auto / Soft / Burn-in)** — Direct Play keeps lossless `static=true` MKV with all embedded text, ASS/SSA, and bitmap tracks + font attachments intact; plain-text subtitles (SRT, WebVTT, etc.) are delivered as soft tracks across MKV (`subtitleMethod=Embed`), HLS (`subtitleMethod=Hls` with `DEFAULT=YES`, relay-served `subtitles.m3u8`, MPEG-TS `X-TIMESTAMP-MAP`, and automatic browser/Safari activation), Google Cast (sidecar WebVTT with `?sub=sidecar`), and Direct VLC (`--sub-track` / `--sub-file`). In the default **Auto** mode (`--subtitle-mode auto`), styled ASS/SSA and image (`pgssub`/`dvdsub`) subtitles are burned in via Jellyfin (`subtitleMethod=Encode`) *only when video is already being transcoded* so full libass styling, typesetting, fonts, and bitmap overlays render faithfully without extra transcoding on Direct Video; switch to **Soft** (`--subtitle-mode soft`) to force separate tracks everywhere (downloading native `Stream.ass` sidecars in Direct VLC to preserve libass styling, and cleanly dropping bitmap subs in HLS) or **Burn-in** (`--subtitle-mode burn`) to burn in every subtitle format whenever video is transcoded.
 
 ### Playback, Buffering & System
 
 - **Live settings & track editing with resume** — press `e` (full editor), `a` (audio track), or `t` (subtitles) while streaming to adjust settings or tracks and restart seamlessly at the current playback position.
 - **Disk-backed download-ahead buffer** — caches media temporarily under `~/.jellyfin-relay/cache` (requiring at least 1 GB free; auto-deleted on exit, with dead-PID orphan cleanup on startup) for instant rewinds and pause buffering, with configurable look-ahead (`--buffer-ahead`) and rate limiting (`--download-limit`). Use `--no-buffer` / `--buffer live` to disable caching.
-- **Direct Play & transcoding** — supports `direct`, `h264`, and `hevc` video (`720p`, `1080p`, `1440p`, `4K`), `direct`, `aac`, `ac3`, `eac3`, `opus`, and `mp3` audio, and layouts `2.0`, `2.1`, `2.2`, `5.1`, `5.2`, `7.1`, and `7.2`.
+- **Direct Play & transcoding** — supports `direct`, `h264`, and `hevc` video (`720p`, `1080p`, `1440p`, `4K` — automatically matched to the loaded media's resolution and clamped to receiver limits, while still allowing manual downscaling), `direct`, `aac`, `ac3`, `eac3`, `opus`, and `mp3` audio, and layouts `2.0`, `2.1`, `2.2`, `5.1`, `5.2`, `7.1`, and `7.2`.
   - *Audio limits:* standard codecs carry a single `.1` LFE channel (dual-sub AVRs split `.1` for `.2` layouts); AC-3/E-AC-3 cap at `5.1` (with AC-3 capped at `640 kbps`); MP3 is stereo-only (`320 kbps` max); Opus promotes `2.1`/`2.2` to `5.1` to preserve LFE; AAC/E-AC-3/Opus cap at `1536 kbps`.
   - *Dynamic range:* defaults to `sdr` (tonemaps HDR sources to SDR). Native HDR preservation requires `video_codec: direct` + `dynamic_range: hdr` (local Mac HDR-to-HDR transcoding is currently disabled).
 - **Live telemetry & sleep prevention** — displays buffer progress/ETA, live bitrate sparkline, active player status, and keeps HTTP/1.1 connections alive. Uses `caffeinate -i` on macOS to prevent idle sleep while relaying.
@@ -101,7 +102,7 @@ You can also copy [`presets.example.json`](presets.example.json) to `~/.jellyfin
 - `user_id`, `user_name` — optional saved Jellyfin profile for watch-state sync
 - `default` — preset name applied automatically at startup (or `null`)
 - `airplay_credentials` — map of paired AirPlay 2 device credentials (managed automatically)
-- `presets` — array of preset objects supporting: `name`, `video_codec`, `resolution`, `video_bitrate_mbps`, `dynamic_range`, `audio_codec`, `audio_channels`, `audio_bitrate_kbps`, `port`, `buffer`, `buffer_ahead_mins`, `download_limit_mbps`, `cast_prebuffer_secs`, `allow_lid_close`, and `sync_progress`
+- `presets` — array of preset objects supporting: `name`, `video_codec`, `resolution`, `video_bitrate_mbps`, `dynamic_range`, `audio_codec`, `audio_channels`, `audio_bitrate_kbps`, `port`, `buffer`, `buffer_ahead_mins`, `download_limit_mbps`, `cast_prebuffer_secs`, `allow_lid_close`, `sync_progress`, and `subtitle_mode`
 
 ## Usage
 
@@ -145,7 +146,7 @@ The bottom bar stays minimal on both screens; press **`?`** (or **`F1`**) at any
 | `↑` / `↓` / `j` / `Tab` | Move between rows |
 | `←` / `→` / `h` / `l` | Cycle value on the selected row |
 | `Enter` / `Space` | Open picker or edit field |
-| `u` / `/` | Stream menu (URL, search, queue) / Direct Jellyfin search |
+| `u` / `/` | Stream menu (search, paste URL, queue) / Direct Jellyfin search |
 | `n` / `N` | Next / previous episode or playlist item |
 | `m` | Cycle streaming mode (`URL` / `VLC` / `AirPlay` / `Cast`) |
 | `g` / `r` | Select Google Cast / AirPlay target |
@@ -196,7 +197,7 @@ Unsupported settings in Google Cast and AirPlay modes are automatically adjusted
 | `--cast-prebuffer SECS` | Disk pre-buffer delay before direct Cast or AirPlay (default: `20`; `0` = immediate; `1–300`) |
 | `--preset NAME` | Apply a saved preset (see `--list-presets`) |
 | `--codec CODEC` | `direct`, `h264`, or `hevc` (default: `h264`) |
-| `--resolution RES` | `720p`, `1080p`, `1440p`, or `4K` (default: `4K`; ignored for `--codec direct`) |
+| `--resolution RES` | `720p`, `1080p`, `1440p`, or `4K` (default: auto-matched to source media, fallback `4K`; ignored for `--codec direct`) |
 | `--bitrate MBPS` | Max video bitrate in Mbps, `0.5–120` (default: `5`; ignored for `--codec direct`) |
 | `--dynamic-range RANGE` | `sdr` or `hdr` (default: `sdr`; `hdr` requires `--codec direct`) |
 | `--audio-codec CODEC` | `direct`, `aac`, `ac3`, `eac3`, `opus`, or `mp3` (default: `aac`) |
@@ -213,6 +214,7 @@ Unsupported settings in Google Cast and AirPlay modes are automatically adjusted
 | `--start-at TIME` | Start headless playback at `SS`, `MM:SS`, or `HH:MM:SS` |
 | `--audio-track INDEX` | Audio stream index (see `--tracks`) |
 | `--subtitle-track INDEX` | Subtitle stream index (see `--tracks`; `-1` to keep subtitles off) |
+| `--subtitle-mode MODE` | `auto` (default: soft; burn in ASS/SSA & image subs only when transcoding), `soft` (never burn in), or `burn` (burn in whenever transcoding) |
 | `--server URL` | Jellyfin server URL for this run (overrides saved server) |
 | `--api-key KEY` | Jellyfin API key for this run (overrides saved key) |
 | `--user NAME_OR_ID` | Jellyfin user name or ID for progress/watched sync (overrides saved user) |
