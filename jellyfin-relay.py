@@ -69,7 +69,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.15"
+VERSION = "2.16"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -1298,6 +1298,7 @@ class ItemInfo:
     audio: list
     subtitles: list
     default_audio: Optional[int]
+    default_subtitle: Optional[int] = None
     video: Optional[VideoInfo] = None
     runtime_seconds: Optional[float] = None
     item_type: str = ""
@@ -1987,6 +1988,9 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str,
     if not isinstance(default_audio, int) or all(t.index != default_audio for t in audio):
         default_audio = next((t.index for t in audio if t.is_default),
                              audio[0].index if audio else None)
+    default_subtitle = source.get("DefaultSubtitleStreamIndex")
+    if not isinstance(default_subtitle, int) or all(t.index != default_subtitle for t in subtitles):
+        default_subtitle = next((t.index for t in subtitles if t.is_default), None)
     name = _item_title(item) if item else (source.get("Name") or "Unknown title")
     media_source_id = str(source.get("Id") or item_id).replace("-", "")
     item_type = str((item or {}).get("Type") or "")
@@ -2017,6 +2021,7 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str,
         played_flag = udata.played
     return ItemInfo(
         name, media_source_id, audio, subtitles, default_audio,
+        default_subtitle=default_subtitle,
         video=video_info, runtime_seconds=runtime_seconds,
         item_type=item_type, series_id=series_id, series_name=series_name,
         season_id=season_id, season_num=s_num, episode_num=e_num,
@@ -8744,7 +8749,9 @@ class TUI:
         if idx is None:
             return "Off" + (" (none in this file)" if self.info and not self.info.subtitles else "")
         track = next((t for t in self.info.subtitles if t.index == idx), None) if self.info else None
-        return f"#{track.index} {track.label}" if track else f"Track #{idx}"
+        if not track:
+            return f"Track #{idx}"
+        return f"#{track.index} {track.label}" + (" ★" if track.index == self.info.default_subtitle else "")
 
     def audio_channels_label(self) -> str:
         s = self.settings
@@ -10030,7 +10037,7 @@ class TUI:
                 self.settings.subtitle_index = None
         else:
             self.settings.audio_index = info.default_audio
-            self.settings.subtitle_index = None
+            self.settings.subtitle_index = info.default_subtitle
 
         itype = (info.item_type or "").lower()
         if itype == "episode" and info.series_id:
@@ -10108,7 +10115,7 @@ class TUI:
             self.flash("Select a stream first - tracks are read from the file.", "warn")
             return
         tracks = self.info.subtitles
-        opts = ["Off"] + [f"#{t.index:<3} {t.label}" + ("  (default)" if t.is_default else "")
+        opts = ["Off"] + [f"#{t.index:<3} {t.label}" + ("  ★ default" if t.index == self.info.default_subtitle else "")
                           for t in tracks]
         cur = 0
         if self.settings.subtitle_index is not None:
@@ -10312,7 +10319,7 @@ class TUI:
             return None
         bg = lambda: self.draw_running(server, logs)
         tracks = self.info.subtitles
-        opts = ["Off"] + [f"#{t.index:<3} {t.label}" + ("  (default)" if t.is_default else "")
+        opts = ["Off"] + [f"#{t.index:<3} {t.label}" + ("  ★ default" if t.index == self.info.default_subtitle else "")
                           for t in tracks]
         cur = 0
         if self.settings.subtitle_index is not None:
@@ -10654,6 +10661,8 @@ class TUI:
                 self.info = fetch_item_info(base_url, item_id, api_key, user_id=pref_uid)
                 if self.settings.audio_index is None:
                     self.settings.audio_index = self.info.default_audio
+                if self.settings.subtitle_index is None:
+                    self.settings.subtitle_index = self.info.default_subtitle
             except Exception:
                 pass
 
@@ -11468,7 +11477,7 @@ def print_tracks(parsed, api_key: str) -> None:
     if not info.subtitles:
         print("  (none)")
     for t in info.subtitles:
-        print(f"  {t.index:>3}  {t.label}")
+        print(f"  {t.index:>3}  {t.label}" + ("  (default)" if t.index == info.default_subtitle else ""))
 
 
 def list_presets(store: PresetStore) -> None:
@@ -11556,7 +11565,8 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
                  airplay_device: Optional[AirPlayDevice] = None,
                  cli_user: Optional[str] = None,
                  resume_from_jellyfin: bool = False,
-                 start_at_secs: Optional[float] = None) -> None:
+                 start_at_secs: Optional[float] = None,
+                 subtitle_explicit: bool = False) -> None:
     for warning in store.warnings:
         print(f"Warning (presets.json): {warning}", file=sys.stderr)
     if mode == "vlc" and not find_vlc_binary():
@@ -11572,6 +11582,9 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
         info = fetch_item_info(base_url, item_id, api_key, user_id=uid or "")
     except Exception:
         pass
+    settings = replace(settings)
+    if not subtitle_explicit and settings.subtitle_index is None and info and info.default_subtitle is not None:
+        settings.subtitle_index = info.default_subtitle
     start_pos = 0.0
     if start_at_secs is not None:
         start_pos = max(0.0, float(start_at_secs))
@@ -11744,7 +11757,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--audio-track", type=int, metavar="INDEX",
                    help="audio stream index (see --tracks)")
     p.add_argument("--subtitle-track", type=int, metavar="INDEX",
-                   help="subtitle stream index (see --tracks)")
+                   help="subtitle stream index (see --tracks; -1 for off)")
     p.add_argument("--server", type=_argtype(parse_server_url), metavar="URL",
                    help="Jellyfin server URL for this run (overrides saved server)")
     p.add_argument("--api-key", type=_argtype(parse_api_key), metavar="KEY",
@@ -11866,10 +11879,12 @@ def main() -> None:
                         ("cast_prebuffer_secs", args.cast_prebuffer),
                         ("download_limit_bps", args.download_limit),
                         ("allow_lid_close", args.allow_lid_close),
-                        ("audio_index", args.audio_track),
-                        ("subtitle_index", args.subtitle_track)):
+                        ("audio_index", args.audio_track)):
         if value is not None:
             setattr(settings, attr, value)
+    subtitle_explicit = args.subtitle_track is not None
+    if args.subtitle_track is not None:
+        settings.subtitle_index = None if args.subtitle_track < 0 else args.subtitle_track
     if args.no_buffer:
         settings.buffer_mode = "live"
     if args.no_sync_progress:
@@ -11912,7 +11927,8 @@ def main() -> None:
                          cast_device=cast_dev, airplay_device=airplay_dev,
                          cli_user=args.user,
                          resume_from_jellyfin=args.resume,
-                         start_at_secs=args.start_at)
+                         start_at_secs=args.start_at,
+                         subtitle_explicit=subtitle_explicit)
         return
     cast_dev = None
     airplay_dev = None

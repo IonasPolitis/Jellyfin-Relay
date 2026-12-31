@@ -955,8 +955,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.15'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.15",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.16'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.16",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -4178,6 +4178,146 @@ def main():
             except OSError:
                 pass
             t_r16.join(timeout=1.0)
+
+        # ================================================================
+        # 17) v2.16 Automatic default subtitle track selection
+        # ================================================================
+        DEFSUB_ID = "cc33dd44ee55ff660011223344556677"
+        DEFSUB_FLAG_ID = "dd44ee55ff6600112233445566778899"
+        URL_DEFSUB = f"http://127.0.0.1:18096/Items/{DEFSUB_ID}/Download"
+
+        # 17a) fetch_item_info() resolves DefaultSubtitleStreamIndex, falls back to IsDefault, keeps None otherwise & --tracks marks (default)
+        info_ds = jf_mod.fetch_item_info("http://127.0.0.1:18096", DEFSUB_ID, "SUB17A")
+        info_ds_flag = jf_mod.fetch_item_info("http://127.0.0.1:18096", DEFSUB_FLAG_ID, "SUB17A")
+        info_ds_none = jf_mod.fetch_item_info("http://127.0.0.1:18096", ITEM_ID, "SUB17A")
+        home_17a = make_home()
+        r_tr17 = subprocess.run([sys.executable, APP, "--tracks", URL_DEFSUB, "--api-key", "SUB17A"],
+                                env=env_for(home_17a), capture_output=True, text=True, timeout=10)
+        check(
+            "17a) fetch_item_info() resolves default_subtitle (MediaSource, IsDefault fallback, None) & --tracks labels (default)",
+            info_ds.default_subtitle == 3
+            and info_ds_flag.default_subtitle == 4
+            and info_ds_none.default_subtitle is None
+            and r_tr17.returncode == 0
+            and "3  English - SUBRIP  (default)" in r_tr17.stdout,
+            f"ds={info_ds.default_subtitle}, flag={info_ds_flag.default_subtitle}, "
+            f"none={info_ds_none.default_subtitle}, tr_out={r_tr17.stdout!r}",
+        )
+
+        # 17b) Headless mode auto-selects default subtitle #3, and --subtitle-track -1 overrides it Off
+        clear_log()
+        p_17b1 = start_relay(
+            [URL_DEFSUB, "--api-key", "SUB17B", "--buffer", "live", "--port", "18125"],
+            home_17a, port=18125,
+        )
+        try:
+            fetch(f"http://127.0.0.1:18125/Videos/{DEFSUB_ID}/master.m3u8")
+            lines_17b1 = [l for l in read_log() if f"/Videos/{DEFSUB_ID}/master.m3u8" in l]
+        finally:
+            out_17b1, _ = stop_proc(p_17b1)
+
+        clear_log()
+        p_17b2 = start_relay(
+            [URL_DEFSUB, "--api-key", "SUB17B", "--buffer", "live", "--subtitle-track", "-1", "--port", "18126"],
+            home_17a, port=18126,
+        )
+        try:
+            fetch(f"http://127.0.0.1:18126/Videos/{DEFSUB_ID}/master.m3u8")
+            lines_17b2 = [l for l in read_log() if f"/Videos/{DEFSUB_ID}/master.m3u8" in l]
+        finally:
+            out_17b2, _ = stop_proc(p_17b2)
+
+        check(
+            "17b) Headless auto-selects default subtitle track & --subtitle-track -1 explicitly disables subtitles",
+            any("subtitleStreamIndex=3" in l for l in lines_17b1)
+            and "Subtitle track   : #3" in out_17b1
+            and lines_17b2 and all("subtitleStreamIndex=" not in l for l in lines_17b2)
+            and "Subtitle track   :" not in out_17b2,
+            f"auto={lines_17b1[:1]}/{out_17b1!r}, off={lines_17b2[:1]}/{out_17b2!r}",
+        )
+
+        # 17c) PTY TUI auto-selects default subtitle (#3 ★) on load and marks ★ default in subtitle picker
+        home_17c = make_home()
+        subprocess.run([sys.executable, APP, "--set-api-key", "SUB17C"],
+                       env=env_for(home_17c), capture_output=True, text=True, timeout=10, check=True)
+        m17_fd, s17_fd = pty.openpty()
+        fcntl.ioctl(s17_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        p_17c = subprocess.Popen(
+            [sys.executable, APP, "--port", "18127"],
+            env=env_for(home_17c, {"TERM": "xterm-256color", "LANG": "en_US.UTF-8"}),
+            stdin=s17_fd, stdout=s17_fd, stderr=s17_fd,
+            start_new_session=True, close_fds=True,
+        )
+        active_procs.append(p_17c)
+        os.close(s17_fd)
+        c17_chunks = []
+        c17_lock = threading.Lock()
+
+        def r17():
+            while True:
+                try:
+                    data = os.read(m17_fd, 4096)
+                    if not data:
+                        break
+                    with c17_lock:
+                        c17_chunks.append(data.decode("utf-8", errors="ignore"))
+                except OSError:
+                    break
+
+        t_r17 = threading.Thread(target=r17, daemon=True)
+        t_r17.start()
+
+        def s17() -> str:
+            with c17_lock:
+                return strip_ansi("".join(c17_chunks))
+
+        def w17(subs, timeout=8.0, all_req=False, since=0) -> bool:
+            dl = time.monotonic() + timeout
+            while time.monotonic() < dl:
+                txt = s17()[since:]
+                if (all(x in txt for x in subs) if all_req else any(x in txt for x in subs)):
+                    return True
+                if p_17c.poll() is not None:
+                    return False
+                time.sleep(0.1)
+            return False
+
+        try:
+            w17(["Stream", "Start streaming"], 5.0, all_req=True)
+            os.write(m17_fd, b"u")
+            w17(["Paste Stream URL"], 5.0)
+            time.sleep(0.15)
+            os.write(m17_fd, b"\r")
+            w17(["Jellyfin Stream URL"], 5.0)
+            time.sleep(0.15)
+            os.write(m17_fd, URL_DEFSUB.encode("utf-8"))
+            time.sleep(0.15)
+            os.write(m17_fd, b"\r")
+            ok17_load = w17(['Loaded "Default Sub Movie (2025)"', "#3 English - SUBRIP ★"], 8.0, all_req=True)
+
+            mk_p17 = len(s17())
+            os.write(m17_fd, b"t")
+            ok17_pick = w17(["Subtitles (", "#3", "★ default"], 5.0, all_req=True, since=mk_p17)
+            time.sleep(0.15)
+            os.write(m17_fd, b"\x1b")
+            time.sleep(0.15)
+            os.write(m17_fd, b"q")
+            try:
+                rc_17c = p_17c.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                rc_17c = -999
+            scr_17c = s17()
+            check(
+                "17c) PTY TUI auto-selects Default subtitle track (#3 ★) on load and marks '★ default' in picker",
+                ok17_load and ok17_pick and rc_17c == 0 and "Traceback" not in scr_17c,
+                f"load={ok17_load}, pick={ok17_pick}, rc={rc_17c}",
+            )
+        finally:
+            try:
+                os.close(m17_fd)
+            except OSError:
+                pass
+            t_r17.join(timeout=1.0)
 
     finally:
         for p in active_procs:

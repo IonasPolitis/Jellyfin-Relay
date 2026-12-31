@@ -39,6 +39,7 @@ A zero-dependency Python terminal app and local HTTP relay for streaming a singl
   - Select your target **Jellyfin user** profile under **Settings** (or `--set-user` / `--user`) so watch history updates the right account, and choose **Resume from Jellyfin** whenever an item already has a saved resume point (`--resume` / `--start-at` in headless mode).
 - **Outro-timed "Next Episode" pop-up & queue navigation** — reads Jellyfin 10.10+ `/MediaSegments/{itemId}` `Outro` markers (falling back to Credits/Outro chapters, then runtime) and prompts when an episode or playlist item reaches the outro. Supports `n`/`N` (next/previous across seasons and series) and `l` (season/series or playlist browser) strictly for TV episodes and playlists — never standalone movies.
 - **Episode track & settings preservation** — switching episodes keeps all stream settings and smart-matches your selected audio and subtitle tracks (by language, forced flag, codec, and label, even if stream indices shift; keeping subtitles Off if you turned them Off).
+- **Automatic default track selection** — when loading a movie or episode, both the audio track and subtitle track automatically default to Jellyfin's/the file's default track (marked `★` in the TUI and `(default)` in `--tracks`; subtitles stay Off when no default subtitle is marked). Pass `--subtitle-track -1` in headless mode to disable a default subtitle track explicitly.
 
 ### Playback, Buffering & System
 
@@ -211,7 +212,7 @@ Unsupported settings in Google Cast and AirPlay modes are automatically adjusted
 | `--resume` | Start headless playback from Jellyfin's saved resume timestamp (if any) |
 | `--start-at TIME` | Start headless playback at `SS`, `MM:SS`, or `HH:MM:SS` |
 | `--audio-track INDEX` | Audio stream index (see `--tracks`) |
-| `--subtitle-track INDEX` | Subtitle stream index (see `--tracks`) |
+| `--subtitle-track INDEX` | Subtitle stream index (see `--tracks`; `-1` to keep subtitles off) |
 | `--server URL` | Jellyfin server URL for this run (overrides saved server) |
 | `--api-key KEY` | Jellyfin API key for this run (overrides saved key) |
 | `--user NAME_OR_ID` | Jellyfin user name or ID for progress/watched sync (overrides saved user) |

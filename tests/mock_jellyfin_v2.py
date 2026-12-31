@@ -20,6 +20,8 @@ EPISODE_S1_ID = "dddd4444eeee5555ffff6666aaaa7777"
 EPISODE_ID = "eeee5555ffff6666aaaa7777bbbb8888"
 EPISODE2_ID = "ffff6666aaaa7777bbbb8888cccc9999"
 PLAYLIST_ID = "99998888777766665555444433332222"
+DEFSUB_ID = "cc33dd44ee55ff660011223344556677"
+DEFSUB_FLAG_ID = "dd44ee55ff6600112233445566778899"
 
 SEG_DUR = 2.0
 CODEC_PARAM_RE = re.compile(r"^[a-zA-Z0-9\-._,|]{0,40}$")
@@ -282,6 +284,62 @@ HLG_ITEM = {
     ],
 }
 
+DEFSUB_MEDIA_STREAMS = [
+    MEDIA_STREAMS[0],
+    MEDIA_STREAMS[1],
+    MEDIA_STREAMS[2],
+    {
+        "Type": "Subtitle", "Index": 3, "Codec": "subrip", "Language": "eng",
+        "IsTextSubtitleStream": True, "DisplayTitle": "English - SUBRIP", "IsDefault": True,
+    },
+    MEDIA_STREAMS[4],
+]
+
+DEFSUB_FLAG_MEDIA_STREAMS = [
+    MEDIA_STREAMS[0],
+    MEDIA_STREAMS[1],
+    MEDIA_STREAMS[2],
+    MEDIA_STREAMS[3],
+    {
+        "Type": "Subtitle", "Index": 4, "Codec": "pgssub", "Language": "eng",
+        "IsTextSubtitleStream": False, "DisplayTitle": "English - PGSSUB",
+        "IsForced": True, "IsDefault": True,
+    },
+]
+
+DEFSUB_ITEM = {
+    "Name": "Default Sub Movie",
+    "ProductionYear": 2025,
+    "Type": "Movie",
+    "Id": DEFSUB_ID,
+    "RunTimeTicks": 72_000_000_000,
+    "MediaSources": [
+        {
+            "Id": DEFSUB_ID,
+            "Name": "Default Sub Movie 2160p",
+            "DefaultAudioStreamIndex": 1,
+            "DefaultSubtitleStreamIndex": 3,
+            "MediaStreams": DEFSUB_MEDIA_STREAMS,
+        }
+    ],
+}
+
+DEFSUB_FLAG_ITEM = {
+    "Name": "Flagged Default Sub Movie",
+    "ProductionYear": 2025,
+    "Type": "Movie",
+    "Id": DEFSUB_FLAG_ID,
+    "RunTimeTicks": 72_000_000_000,
+    "MediaSources": [
+        {
+            "Id": DEFSUB_FLAG_ID,
+            "Name": "Flagged Default Sub Movie 2160p",
+            "DefaultAudioStreamIndex": 1,
+            "MediaStreams": DEFSUB_FLAG_MEDIA_STREAMS,
+        }
+    ],
+}
+
 ITEMS_BY_ID = {
     ITEM_ID: ITEM,
     HDR_ID: HDR_ITEM,
@@ -290,6 +348,8 @@ ITEMS_BY_ID = {
     EPISODE_ID: EPISODE,
     EPISODE2_ID: EPISODE2,
     PLAYLIST_ID: PLAYLIST,
+    DEFSUB_ID: DEFSUB_ITEM,
+    DEFSUB_FLAG_ID: DEFSUB_FLAG_ITEM,
 }
 
 CATALOG = [ITEM, HDR_ITEM, HLG_ITEM, SERIES, EPISODE, PLAYLIST]
