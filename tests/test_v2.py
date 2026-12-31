@@ -955,8 +955,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.12'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.12",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.13'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.13",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -3200,6 +3200,541 @@ def main():
             except OSError:
                 pass
             t_r13.join(timeout=1.0)
+
+        # ================================================================
+        # 14) v2.13 MacBook lid-awake watchdog, episode track preservation & Direct VLC mode
+        # ================================================================
+        # 14a) MacBook lid detection, crash-safe LidSleepGuard (normal stop & SIGKILL reversal) & presets
+        lid_det_ok = (
+            jf_mod.detect_macbook_lid_from_outputs("darwin", pmset_batt=" -InternalBattery-0 (id=1) 90%")
+            and jf_mod.detect_macbook_lid_from_outputs("darwin", pmset_batt="Now drawing from 'Battery Power'")
+            and jf_mod.detect_macbook_lid_from_outputs("darwin", ioreg_out='  "AppleClamshellState" = No')
+            and jf_mod.detect_macbook_lid_from_outputs("darwin", hw_model="MacBookPro18,1")
+            and not jf_mod.detect_macbook_lid_from_outputs("darwin", pmset_batt="Now drawing from 'AC Power'",
+                                                           ioreg_out="", hw_model="Mac14,12")
+            and not jf_mod.detect_macbook_lid_from_outputs("linux", pmset_batt="InternalBattery")
+        )
+        home_14a = make_home()
+        pm_state = home_14a / "sleep_state.txt"
+        pm_log = home_14a / "pmset.log"
+        pm_state.write_text("0\n", encoding="utf-8")
+        mock_pmset = home_14a / "mock_pmset.sh"
+        mock_pmset.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{pm_log}"\n'
+            'if [ "$1" = "-g" ]; then\n'
+            f'  val=$(cat "{pm_state}" 2>/dev/null || echo 0)\n'
+            '  echo "System-wide power settings:"\n'
+            '  echo "Currently in use:"\n'
+            '  echo " SleepDisabled        $val"\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "-a" ] && [ "$2" = "disablesleep" ]; then\n'
+            f'  echo "$3" > "{pm_state}"\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 1\n',
+            encoding="utf-8",
+        )
+        mock_pmset.chmod(0o755)
+
+        # Normal start -> disablesleep 1 -> stop -> disablesleep 0
+        g_norm = jf_mod.LidSleepGuard(pmset_bin=str(mock_pmset), use_sudo=False, force_has_lid=True)
+        ok_gn_start, _ = g_norm.start()
+        state_during = pm_state.read_text(encoding="utf-8").strip()
+        ok_gn_stop = g_norm.stop()
+        state_after = pm_state.read_text(encoding="utf-8").strip()
+
+        # Already disabled externally -> active=True, managed=False, stop leaves state at 1
+        pm_state.write_text("1\n", encoding="utf-8")
+        g_ext = jf_mod.LidSleepGuard(pmset_bin=str(mock_pmset), use_sudo=False, force_has_lid=True)
+        ok_ge_start, _ = g_ext.start()
+        ge_managed = g_ext.managed
+        g_ext.stop()
+        state_ext_after = pm_state.read_text(encoding="utf-8").strip()
+        pm_state.write_text("0\n", encoding="utf-8")
+
+        # Desktop Mac (no lid) -> refuses without touching pmset
+        g_desk = jf_mod.LidSleepGuard(pmset_bin=str(mock_pmset), use_sudo=False, force_has_lid=False)
+        ok_gd_start, _ = g_desk.start()
+        state_desk = pm_state.read_text(encoding="utf-8").strip()
+
+        # Crash (SIGKILL) recovery -> watchdog restores disablesleep 0 automatically!
+        crash_script = home_14a / "crash_parent.py"
+        crash_script.write_text(
+            "import importlib.util, sys, time\n"
+            f"spec = importlib.util.spec_from_file_location('jf', {APP!r})\n"
+            "m = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['jf'] = m\n"
+            "spec.loader.exec_module(m)\n"
+            f"g = m.LidSleepGuard(pmset_bin={str(mock_pmset)!r}, use_sudo=False, force_has_lid=True)\n"
+            "ok, msg = g.start()\n"
+            "print('GUARD_UP' if ok else f'GUARD_FAIL:{msg}', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        p_crash = subprocess.Popen(
+            [sys.executable, str(crash_script)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        active_procs.append(p_crash)
+        crash_line = ""
+        try:
+            crash_line = p_crash.stdout.readline().strip()
+            state_before_kill = pm_state.read_text(encoding="utf-8").strip()
+            os.kill(p_crash.pid, signal.SIGKILL)
+            p_crash.wait(timeout=3.0)
+        finally:
+            if p_crash.poll() is None:
+                p_crash.kill()
+        dl_rec = time.monotonic() + 4.0
+        state_after_kill = state_before_kill
+        while time.monotonic() < dl_rec:
+            state_after_kill = pm_state.read_text(encoding="utf-8").strip()
+            if state_after_kill == "0":
+                break
+            time.sleep(0.05)
+
+        # Preset allow_lid_close round-trip
+        pr_lid = jf_mod.Preset.from_dict({"name": "LidPreset", "allow_lid_close": True})
+        s_lid = jf_mod.StreamSettings()
+        pr_lid.apply(s_lid)
+        pr_def = jf_mod.Preset.from_dict({"name": "NoLidPreset"})
+        check(
+            "14a) MacBook lid detection, crash-safe LidSleepGuard (normal + SIGKILL restore + external/desktop) & preset round-trip",
+            lid_det_ok
+            and ok_gn_start and state_during == "1" and ok_gn_stop and g_norm.restored and state_after == "0"
+            and ok_ge_start and not ge_managed and state_ext_after == "1"
+            and not ok_gd_start and state_desk == "0"
+            and crash_line == "GUARD_UP" and state_before_kill == "1" and state_after_kill == "0"
+            and pr_lid.to_dict().get("allow_lid_close") is True
+            and "lid-closed awake" in pr_lid.describe()
+            and s_lid.allow_lid_close is True
+            and "allow_lid_close" not in pr_def.to_dict(),
+            f"det={lid_det_ok}, norm=({ok_gn_start},{state_during},{ok_gn_stop},{state_after}), "
+            f"ext=({ok_ge_start},{ge_managed},{state_ext_after}), desk=({ok_gd_start},{state_desk}), "
+            f"crash=({crash_line!r},{state_before_kill},{state_after_kill})",
+        )
+
+        # 14b) Track matching unit tests + PTY TUI episode switching preserves audio, shifted subtitles & settings
+        ep1_subs = [
+            jf_mod.Track(3, "English - SUBRIP", codec="subrip", is_text=True, language="eng", is_forced=False),
+            jf_mod.Track(4, "English - PGSSUB [Forced]", codec="pgssub", is_text=False, language="eng", is_forced=True),
+        ]
+        ep2_subs = [
+            jf_mod.Track(3, "English - SUBRIP [Forced]", codec="subrip", is_text=True, language="eng", is_forced=True),
+            jf_mod.Track(4, "English - ASS", codec="ass", is_text=True, language="eng", is_forced=False),
+        ]
+        ep2_aud = [
+            jf_mod.Track(1, "English - AAC", is_default=True, codec="aac", language="eng"),
+            jf_mod.Track(5, "Japanese - AAC", codec="aac", language="jpn"),
+        ]
+        m_sub_full = jf_mod.match_track_preference(ep1_subs[0], 0, ep2_subs, fallback_index=None)
+        m_sub_forced = jf_mod.match_track_preference(ep1_subs[1], 1, ep2_subs, fallback_index=None)
+        m_aud_jpn = jf_mod.match_track_preference(
+            jf_mod.Track(2, "Japanese - FLAC - 5.1", codec="flac", language="jpn"),
+            1, ep2_aud, fallback_index=1,
+        )
+        m_sub_miss = jf_mod.match_track_preference(
+            jf_mod.Track(6, "Spanish - SRT", codec="subrip", language="spa"),
+            0, ep2_subs, fallback_index=None,
+        )
+        m_untagged = jf_mod.match_track_preference(
+            jf_mod.Track(7, "Commentary", codec="aac", language=""),
+            1, [jf_mod.Track(2, "Main", language=""), jf_mod.Track(9, "Commentary", language="")],
+            fallback_index=2,
+        )
+
+        # PTY TUI test: select Audio #2 + Sub #3 (non-forced) on EP1, switch 'n' to EP2 -> Audio #2 + Sub #4 ASS + 1080p!
+        home_14b = make_home()
+        subprocess.run([sys.executable, APP, "--set-api-key", "TRACK14B"],
+                       env=env_for(home_14b), capture_output=True, text=True, timeout=10, check=True)
+        m14_fd, s14_fd = pty.openpty()
+        fcntl.ioctl(s14_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        p_14b = subprocess.Popen(
+            [sys.executable, APP, "--resolution", "1080p", "--port", "18114"],
+            env=env_for(home_14b, {"TERM": "xterm-256color", "LANG": "en_US.UTF-8"}),
+            stdin=s14_fd, stdout=s14_fd, stderr=s14_fd,
+            start_new_session=True, close_fds=True,
+        )
+        active_procs.append(p_14b)
+        os.close(s14_fd)
+        c14_chunks = []
+        c14_lock = threading.Lock()
+
+        def r14():
+            while True:
+                try:
+                    data = os.read(m14_fd, 4096)
+                    if not data:
+                        break
+                    with c14_lock:
+                        c14_chunks.append(data.decode("utf-8", errors="ignore"))
+                except OSError:
+                    break
+
+        t_r14 = threading.Thread(target=r14, daemon=True)
+        t_r14.start()
+
+        def s14() -> str:
+            with c14_lock:
+                return strip_ansi("".join(c14_chunks))
+
+        def w14(subs, timeout=8.0, all_req=False, since=0) -> bool:
+            dl = time.monotonic() + timeout
+            while time.monotonic() < dl:
+                txt = s14()[since:]
+                if (all(x in txt for x in subs) if all_req else any(x in txt for x in subs)):
+                    return True
+                if p_14b.poll() is not None:
+                    return False
+                time.sleep(0.1)
+            return False
+
+        try:
+            w14(["Stream", "1080p"], 5.0, all_req=True)
+            os.write(m14_fd, b"u")
+            w14(["Paste Stream URL"], 5.0)
+            time.sleep(0.2)
+            os.write(m14_fd, b"\r")
+            w14(["Jellyfin Stream URL"], 5.0)
+            time.sleep(0.2)
+            os.write(m14_fd, URL_EPISODE.encode("utf-8"))
+            time.sleep(0.2)
+            os.write(m14_fd, b"\r")
+            ok14_ep1 = w14(['Loaded "Test Show - S02E06 Finale"'], 8.0)
+
+            # Pick Audio #2 (Japanese) via 'a' -> j -> Enter
+            os.write(m14_fd, b"a")
+            w14(["Audio track - Test Show"], 5.0)
+            time.sleep(0.15)
+            os.write(m14_fd, b"j")
+            time.sleep(0.15)
+            os.write(m14_fd, b"\r")
+            ok14_aud = w14(["Japanese - FLAC - 5.1"], 5.0)
+
+            # Pick Subtitle #3 (English - SUBRIP, non-forced) via 't' -> j -> Enter
+            os.write(m14_fd, b"t")
+            w14(["Subtitles ("], 5.0)
+            time.sleep(0.15)
+            os.write(m14_fd, b"j")
+            time.sleep(0.15)
+            os.write(m14_fd, b"\r")
+            ok14_sub1 = w14(["English - SUBRIP"], 5.0)
+
+            # Start streaming EP1 -> verify Jellyfin receives audioStreamIndex=2, subtitleStreamIndex=3, maxHeight=1080
+            clear_log()
+            os.write(m14_fd, b"s")
+            w14(["STREAMING", "S02E06 Finale"], 10.0, all_req=True)
+            dl_e1 = time.monotonic() + 8.0
+            ep1_line = ""
+            while time.monotonic() < dl_e1:
+                for l in read_log():
+                    if f"/Videos/{EPISODE_ID}/master.m3u8" in l:
+                        ep1_line = l
+                        break
+                if ep1_line:
+                    break
+                time.sleep(0.05)
+            ok14_s1 = (
+                "audioStreamIndex=2" in ep1_line
+                and "subtitleStreamIndex=3" in ep1_line
+                and "maxHeight=1080" in ep1_line
+            )
+
+            # Press 'n' LIVE -> switches to S02E07 Epilogue -> preserves Audio #2, smart-matches Sub #4 ASS & keeps 1080p!
+            clear_log()
+            os.write(m14_fd, b"n")
+            dl_e2 = time.monotonic() + 10.0
+            ep2_line = ""
+            while time.monotonic() < dl_e2:
+                for l in read_log():
+                    if f"/Videos/{EPISODE2_ID}/master.m3u8" in l:
+                        ep2_line = l
+                        break
+                if ep2_line:
+                    break
+                time.sleep(0.05)
+            ok14_ep2 = (
+                "audioStreamIndex=2" in ep2_line
+                and "subtitleStreamIndex=4" in ep2_line
+                and "maxHeight=1080" in ep2_line
+            )
+
+            # Press 'N' LIVE -> back to S02E06 Finale -> smart-matches Sub #3 English - SUBRIP & keeps Audio #2 + 1080p!
+            clear_log()
+            os.write(m14_fd, b"N")
+            dl_eb = time.monotonic() + 10.0
+            epb_line = ""
+            while time.monotonic() < dl_eb:
+                for l in read_log():
+                    if f"/Videos/{EPISODE_ID}/master.m3u8" in l:
+                        epb_line = l
+                        break
+                if epb_line:
+                    break
+                time.sleep(0.05)
+            ok14_back = (
+                "audioStreamIndex=2" in epb_line
+                and "subtitleStreamIndex=3" in epb_line
+                and "maxHeight=1080" in epb_line
+            )
+
+            # Stop stream, turn subtitles Off on Home screen ('t' -> k -> Enter), press 'n' -> EP2 keeps subtitles Off & Audio #2!
+            os.write(m14_fd, b"q")
+            w14(["Stream stopped"], 6.0)
+            time.sleep(0.2)
+            os.write(m14_fd, b"t")
+            w14(["Subtitles ("], 5.0)
+            time.sleep(0.15)
+            os.write(m14_fd, b"k")
+            time.sleep(0.15)
+            os.write(m14_fd, b"\r")
+            time.sleep(0.25)
+            mk_off = len(s14())
+            os.write(m14_fd, b"n")
+            ok14_off_load = w14(['Loaded "Test Show - S02E07 Epilogue"'], 8.0, since=mk_off)
+            clear_log()
+            os.write(m14_fd, b"s")
+            dl_off = time.monotonic() + 8.0
+            off_line = ""
+            while time.monotonic() < dl_off:
+                for l in read_log():
+                    if f"/Videos/{EPISODE2_ID}/master.m3u8" in l:
+                        off_line = l
+                        break
+                if off_line:
+                    break
+                time.sleep(0.05)
+            ok14_off_kept = (
+                "audioStreamIndex=2" in off_line
+                and "subtitleStreamIndex=" not in off_line
+                and "maxHeight=1080" in off_line
+            )
+            os.write(m14_fd, b"q")
+            w14(["Stream stopped"], 6.0)
+            time.sleep(0.2)
+            os.write(m14_fd, b"q")
+            try:
+                rc_14b = p_14b.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                rc_14b = -999
+            scr_14b = s14()
+            check(
+                "14b) Episode switches preserve audio, smart-match shifted subtitles (full/forced/Off) & keep settings",
+                m_sub_full == 4 and m_sub_forced == 3 and m_aud_jpn == 5
+                and m_sub_miss is None and m_untagged == 9
+                and ok14_ep1 and ok14_aud and ok14_sub1 and ok14_s1 and ok14_ep2 and ok14_back
+                and ok14_off_load and ok14_off_kept
+                and rc_14b == 0 and "Traceback" not in scr_14b and not session_dirs(home_14b),
+                f"unit=({m_sub_full},{m_sub_forced},{m_aud_jpn},{m_sub_miss},{m_untagged}), "
+                f"tui=({ok14_ep1},{ok14_aud},{ok14_sub1},{ok14_s1},{ok14_ep2},{ok14_back},{ok14_off_load},{ok14_off_kept}), "
+                f"lines=({ep1_line!r},{ep2_line!r},{epb_line!r},{off_line!r}), rc={rc_14b}",
+            )
+        finally:
+            try:
+                os.close(m14_fd)
+            except OSError:
+                pass
+            t_r14.join(timeout=1.0)
+
+        # 14c) Direct VLC mode (VlcSession + RelayServer(mode="vlc") with MockVlcHttpServer & stub binary)
+        import base64 as _b64
+
+        class MockVlcHttpServer:
+            def __init__(self, password: str):
+                self.password = password
+                self.expected_auth = "Basic " + _b64.b64encode(f":{password}".encode("utf-8")).decode("ascii")
+                self.lock = threading.Lock()
+                self.commands: list[tuple[str, str]] = []
+                self.state = "playing"
+                self.time_secs = 40.0
+                self.length = 7200.0
+                self.volume = 256
+                self.auth_failures = 0
+                outer = self
+
+                class Handler(BaseHTTPRequestHandler):
+                    def log_message(self, fmt, *args):
+                        pass
+
+                    def do_GET(self):
+                        if self.headers.get("Authorization") != outer.expected_auth:
+                            with outer.lock:
+                                outer.auth_failures += 1
+                            self.send_response(401)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        parts = urllib.parse.urlsplit(self.path)
+                        qs = urllib.parse.parse_qs(parts.query)
+                        cmd = (qs.get("command") or [""])[0]
+                        val = (qs.get("val") or [""])[0]
+                        with outer.lock:
+                            if cmd:
+                                outer.commands.append((cmd, val))
+                            if cmd == "pl_pause":
+                                outer.state = "paused" if outer.state == "playing" else "playing"
+                            elif cmd == "pl_stop":
+                                outer.state = "stopped"
+                            elif cmd == "seek" and val:
+                                outer.time_secs = max(0.0, outer.time_secs + float(val))
+                            elif cmd == "volume" and val:
+                                outer.volume = max(0, outer.volume + int(float(val)))
+                            body = json.dumps({
+                                "state": outer.state,
+                                "time": outer.time_secs,
+                                "length": outer.length,
+                                "volume": outer.volume,
+                            }).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                self.port = int(self.httpd.server_address[1])
+                self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+                self.thread.start()
+
+            def close(self):
+                self.httpd.shutdown()
+                self.httpd.server_close()
+
+        home_14c = make_home()
+        argv_capture = home_14c / "vlc_argv.json"
+        fake_vlc = home_14c / "fake_vlc.py"
+        fake_vlc.write_text(
+            f"#!{sys.executable}\n"
+            "import json, signal, sys, time\n"
+            f"with open({str(argv_capture)!r}, 'w', encoding='utf-8') as f:\n"
+            "    json.dump(sys.argv[1:], f)\n"
+            "stop = False\n"
+            "def _s(a, b):\n"
+            "    global stop; stop = True\n"
+            "signal.signal(signal.SIGTERM, _s)\n"
+            "while not stop:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        fake_vlc.chmod(0o755)
+        mock_vlc = MockVlcHttpServer("VLCTESTPW")
+        try:
+            # Direct Play MKV + Disk buffer in mode="vlc" (with real SDR ItemInfo so is_static_direct() is True)
+            info_v1 = jf_mod.fetch_item_info("http://127.0.0.1:18096", ITEM_ID, "VLCKEY1")
+            s_v1 = jf_mod.StreamSettings(video_codec="direct", audio_codec="direct", port=18115, buffer_mode="disk")
+            src_v1 = jf_mod.JellyfinSource(
+                "http://127.0.0.1:18096", ITEM_ID, s_v1, "VLCKEY1",
+                title="Test Movie (2023)", default_audio=info_v1.default_audio,
+                info=info_v1, mode="vlc", start_position_secs=35.0,
+            )
+            srv_v1 = jf_mod.RelayServer(
+                "vlc", src_v1, lambda _m: None, start_position_secs=35.0, vlc_binary=str(fake_vlc),
+            )
+            v1_eager_hls = srv_v1._eager_hls
+            v1_url = srv_v1.vlc_stream_url()
+            v1_eps = srv_v1.endpoints()
+            srv_v1.start(open_browser=False, open_vlc=False)
+            srv_v1.start_vlc(start_position_secs=35.0, http_port=mock_vlc.port, http_password="VLCTESTPW")
+            dl_v1 = time.monotonic() + 5.0
+            v1_snap = None
+            while time.monotonic() < dl_v1:
+                cand = srv_v1.vlc_snapshot()
+                if cand and cand.connected and cand.state == "PLAYING" and argv_capture.exists():
+                    v1_snap = cand
+                    break
+                time.sleep(0.05)
+            v1_pos, v1_src = srv_v1.estimated_playback_position()
+            srv_v1.vlc_session.toggle_pause()
+            srv_v1.vlc_session.seek_relative(15)
+            srv_v1.vlc_session.adjust_volume(0.10)
+            dl_vc = time.monotonic() + 3.0
+            while time.monotonic() < dl_vc:
+                with mock_vlc.lock:
+                    if len(mock_vlc.commands) >= 3:
+                        break
+                time.sleep(0.05)
+            vlc_proc_ref = srv_v1.vlc_session._proc
+            srv_v1.stop()
+            v1_argv = json.loads(argv_capture.read_text(encoding="utf-8")) if argv_capture.exists() else []
+            v1_proc_dead = (vlc_proc_ref is not None and vlc_proc_ref.poll() is not None)
+            with mock_vlc.lock:
+                v1_cmds = list(mock_vlc.commands)
+                v1_auth_fail = mock_vlc.auth_failures
+
+            # Transcoded buffered HLS in mode="vlc" -> eager HLS + master.m3u8 URL
+            s_v2 = jf_mod.StreamSettings(video_codec="h264", audio_codec="opus", audio_channels="7.2",
+                                         port=18116, buffer_mode="disk")
+            v2_notes = jf_mod.sanitize_settings_for_mode(s_v2, "vlc")
+            src_v2 = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_v2, "VLCKEY2",
+                                           title="Test Movie (2023)", mode="vlc")
+            srv_v2 = jf_mod.RelayServer("vlc", src_v2, lambda _m: None, vlc_binary=str(fake_vlc))
+            v2_eager = srv_v2._eager_hls
+            v2_url = srv_v2.vlc_stream_url()
+            srv_v2.stop()
+
+            # Live transcoded MKV resume -> uses server-side StartTimeTicks + time_offset (no double --start-time)
+            argv_capture.unlink(missing_ok=True)
+            mock_vlc.state = "playing"
+            mock_vlc.time_secs = 5.0
+            s_v3 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", port=18117, buffer_mode="live")
+            src_v3 = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_v3, "VLCKEY3",
+                                           title="Live Resume", mode="vlc", start_position_secs=50.0)
+            srv_v3 = jf_mod.RelayServer("vlc", src_v3, lambda _m: None, start_position_secs=50.0,
+                                        vlc_binary=str(fake_vlc))
+            srv_v3.start(open_browser=False, open_vlc=False)
+            srv_v3.start_vlc(start_position_secs=50.0, http_port=mock_vlc.port, http_password="VLCTESTPW")
+            dl_v3 = time.monotonic() + 5.0
+            while time.monotonic() < dl_v3:
+                cand = srv_v3.vlc_snapshot()
+                if cand and cand.connected and argv_capture.exists():
+                    break
+                time.sleep(0.05)
+            v3_pos, v3_src = srv_v3.estimated_playback_position()
+            v3_argv = json.loads(argv_capture.read_text(encoding="utf-8")) if argv_capture.exists() else []
+            srv_v3.stop()
+        finally:
+            mock_vlc.close()
+
+        check(
+            "14c) Direct VLC mode launches with HTTP control + --meta-title + --start-time, tracks position, controls playback & cleans up",
+            not v1_eager_hls
+            and v1_url == "http://127.0.0.1:18115/media/Test%20Movie%20%282023%29.mkv"
+            and v1_eps[0][0] == "VLC (direct)"
+            and v1_snap is not None and v1_snap.state == "PLAYING"
+            and v1_src == "vlc" and v1_pos is not None and v1_pos >= 40.0
+            and "--extraintf" in v1_argv and "http" in v1_argv
+            and "--meta-title" in v1_argv and "Test Movie (2023)" in v1_argv
+            and "--start-time" in v1_argv and "35.00" in v1_argv
+            and v1_url in v1_argv
+            and any(c == "pl_pause" for c, _ in v1_cmds)
+            and any(c == "seek" and v == "+15" for c, v in v1_cmds)
+            and any(c == "volume" and v == "+26" for c, v in v1_cmds)
+            and any(c == "pl_stop" for c, _ in v1_cmds)
+            and v1_auth_fail == 0 and v1_proc_dead
+            and v2_notes == [] and v2_eager is True and v2_url.endswith(MASTER_PATH)
+            and "--start-time" not in v3_argv and v3_src == "vlc" and v3_pos is not None and v3_pos >= 55.0,
+            f"v1=({v1_eager_hls},{v1_url},{v1_snap},{v1_pos}/{v1_src},{v1_argv},{v1_cmds},{v1_proc_dead}), "
+            f"v2=({v2_notes},{v2_eager},{v2_url}), v3=({v3_argv},{v3_pos}/{v3_src})",
+        )
+
+        # 14d) CLI --help & parser expose --vlc, --mode vlc, and --allow-lid-close / --lid-awake
+        r_hlp14 = subprocess.run([sys.executable, APP, "--help"], env=env_for(home_14a),
+                                 capture_output=True, text=True, timeout=10)
+        parsed_14d = jf_mod.build_parser().parse_args(["--vlc", "--allow-lid-close", URL_NO_KEY])
+        parsed_14d_alias = jf_mod.build_parser().parse_args(["--mode", "vlc", "--lid-awake", URL_NO_KEY])
+        check(
+            "14d) CLI --help and parser expose --vlc, --mode {url,vlc,airplay,cast}, --allow-lid-close & --lid-awake",
+            r_hlp14.returncode == 0
+            and "{url,vlc,airplay,cast}" in r_hlp14.stdout
+            and "--vlc" in r_hlp14.stdout
+            and "--allow-lid-close" in r_hlp14.stdout
+            and "--lid-awake" in r_hlp14.stdout
+            and parsed_14d.vlc is True and parsed_14d.allow_lid_close is True
+            and parsed_14d_alias.mode == "vlc" and parsed_14d_alias.allow_lid_close is True,
+            f"rc={r_hlp14.returncode}, p1={parsed_14d}, p2={parsed_14d_alias}",
+        )
 
     finally:
         for p in active_procs:

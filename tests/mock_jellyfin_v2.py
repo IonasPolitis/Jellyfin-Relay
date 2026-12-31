@@ -68,20 +68,49 @@ MEDIA_STREAMS = [
         "Type": "Audio",
         "Index": 1,
         "Codec": "aac",
+        "Language": "eng",
         "Channels": 2,
         "DisplayTitle": "English - AAC - Stereo - Default",
         "IsDefault": True,
     },
-    {"Type": "Audio", "Index": 2, "Codec": "flac", "Channels": 6, "DisplayTitle": "Japanese - FLAC - 5.1"},
-    {"Type": "Subtitle", "Index": 3, "Codec": "subrip", "IsTextSubtitleStream": True,
+    {"Type": "Audio", "Index": 2, "Codec": "flac", "Language": "jpn", "Channels": 6,
+     "DisplayTitle": "Japanese - FLAC - 5.1"},
+    {"Type": "Subtitle", "Index": 3, "Codec": "subrip", "Language": "eng", "IsTextSubtitleStream": True,
      "DisplayTitle": "English - SUBRIP"},
     {
         "Type": "Subtitle",
         "Index": 4,
         "Codec": "pgssub",
+        "Language": "eng",
         "IsTextSubtitleStream": False,
         "DisplayTitle": "English - PGSSUB",
         "IsForced": True,
+    },
+]
+
+# Episode 2 intentionally shifts subtitle indices & codecs (#3 is Forced SRT, #4 is non-forced ASS)
+# so track preservation must match language + forced flag rather than raw index.
+EPISODE2_MEDIA_STREAMS = [
+    MEDIA_STREAMS[0],
+    MEDIA_STREAMS[1],
+    MEDIA_STREAMS[2],
+    {
+        "Type": "Subtitle",
+        "Index": 3,
+        "Codec": "subrip",
+        "Language": "eng",
+        "IsTextSubtitleStream": True,
+        "DisplayTitle": "English - SUBRIP",
+        "IsForced": True,
+    },
+    {
+        "Type": "Subtitle",
+        "Index": 4,
+        "Codec": "ass",
+        "Language": "eng",
+        "IsTextSubtitleStream": True,
+        "DisplayTitle": "English - ASS",
+        "IsForced": False,
     },
 ]
 
@@ -209,7 +238,7 @@ EPISODE2 = {
             "Id": EPISODE2_ID,
             "Name": "Test Show S02E07",
             "DefaultAudioStreamIndex": 1,
-            "MediaStreams": MEDIA_STREAMS,
+            "MediaStreams": EPISODE2_MEDIA_STREAMS,
         }
     ],
 }

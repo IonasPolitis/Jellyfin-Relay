@@ -5,6 +5,7 @@ run Tailscale: via VLC / the TV's web browser (URL mode), AirPlay, or Google Cas
 
   jellyfin-relay                          full-screen TUI (paste URL or search)
   jellyfin-relay "URL" [options]          headless (no TUI)
+  jellyfin-relay --vlc "URL"              open & play directly in VLC
   jellyfin-relay --mode cast "URL"        cast to a Chromecast / Google TV
   jellyfin-relay --cast-scan              scan LAN for Google Cast devices
   jellyfin-relay --mode airplay "URL"     stream via Safari or direct AirPlay
@@ -27,6 +28,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import atexit
+import base64
 import collections
 import contextlib
 import curses
@@ -66,7 +68,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.12"
+VERSION = "2.13"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -236,6 +238,7 @@ BUFFER_AHEAD_MINS = [0, 5, 15, 30, 60]
 DOWNLOAD_LIMITS_MBPS = [0, 5, 10, 15, 25, 50]
 MODES = {
     "url": "Proxy via URL (VLC / TV web browser)",
+    "vlc": "VLC (open & play directly in VLC)",
     "airplay": "AirPlay (Terminal direct or Safari → TV)",
     "cast": "Google Cast (Chromecast / Google TV)",
 }
@@ -264,8 +267,9 @@ README_TEXT = """jellyfin-relay
 Relay one Jellyfin video from your Tailnet to a TV (VLC, TV web browser, AirPlay or Google Cast).
 
   jellyfin-relay                         full-screen TUI (paste Stream URL or search library)
-  jellyfin-relay "JELLYFIN_STREAM_URL"   headless; add --mode airplay|cast, --cast-device,
-                                         --cast-prebuffer SECS, --preset NAME, --codec direct,
+  jellyfin-relay "JELLYFIN_STREAM_URL"   headless; add --vlc or --mode vlc|airplay|cast,
+                                         --cast-device, --cast-prebuffer SECS, --preset NAME,
+                                         --codec direct, --allow-lid-close (MacBook lid awake),
                                          --audio-codec direct|aac|ac3|eac3|opus|mp3,
                                          --audio-channels 2.0|2.1|2.2|5.1|5.2|7.1|7.2,
                                          --dynamic-range sdr|hdr, --resolution 1080p,
@@ -307,6 +311,7 @@ presets.json format
   buffer: disk | live (default: disk)          buffer_ahead_mins: 0 (full) or 1-600
   cast_prebuffer_secs: 0 (immediate) or 1-300 (default: 20)
   download_limit_mbps: 0 (unlimited) or 0.5-500
+  allow_lid_close: true | false (optional, MacBook only; default: false)
   port (optional): 1024-65535
 """
 
@@ -577,7 +582,7 @@ def mode_constraints(mode: str, cast_device: Optional["CastDevice"] = None) -> d
         "allow_hdr": True,
         "direct_hls_vcodecs": DIRECT_HLS_VIDEO_CODECS,
         "direct_hls_acodecs": DIRECT_HLS_AUDIO_CODECS,
-        "label": "URL",
+        "label": "VLC" if mode == "vlc" else "URL",
     }
 
 
@@ -753,6 +758,7 @@ class StreamSettings:
     buffer_ahead_mins: int = 0             # 0 = full video
     cast_prebuffer_secs: int = DEFAULT_CAST_PREBUFFER_SECS
     download_limit_bps: int = 0            # 0 = unlimited
+    allow_lid_close: bool = False          # MacBook only: pmset disablesleep while streaming
     audio_index: Optional[int] = None      # None = Jellyfin's default audio track
     subtitle_index: Optional[int] = None   # None = no subtitles
 
@@ -806,6 +812,7 @@ class Preset:
     buffer_ahead_mins: int = 0
     download_limit_bps: int = 0
     cast_prebuffer_secs: Optional[int] = None
+    allow_lid_close: bool = False
 
     @classmethod
     def from_dict(cls, d) -> "Preset":
@@ -836,11 +843,12 @@ class Preset:
             dlim = parse_download_limit(raw_dl) if raw_dl not in (None, "") else 0
             raw_cp = d.get("cast_prebuffer_secs")
             cpb = parse_cast_prebuffer(raw_cp) if raw_cp not in (None, "") else None
+            lid_awake = bool(d.get("allow_lid_close", False))
             return cls(name=name, resolution=res, video_codec=vcodec, video_bitrate=vbit,
                        dynamic_range=drange, audio_codec=acodec, audio_channels=achannels,
                        audio_bitrate=abit, port=port, buffer_mode=bmode,
                        buffer_ahead_mins=bahead, download_limit_bps=dlim,
-                       cast_prebuffer_secs=cpb)
+                       cast_prebuffer_secs=cpb, allow_lid_close=lid_awake)
         except ValueError as e:
             raise ValueError(f'"{name}": {e}') from None
 
@@ -854,7 +862,8 @@ class Preset:
                    download_limit_bps=s.download_limit_bps,
                    cast_prebuffer_secs=(s.cast_prebuffer_secs
                                         if s.cast_prebuffer_secs != DEFAULT_CAST_PREBUFFER_SECS
-                                        else None))
+                                        else None),
+                   allow_lid_close=s.allow_lid_close)
 
     def to_dict(self) -> dict:
         d: dict = {"name": self.name, "video_codec": self.video_codec}
@@ -875,6 +884,8 @@ class Preset:
         d["download_limit_mbps"] = int(dl_mbps) if dl_mbps.is_integer() else dl_mbps
         if self.cast_prebuffer_secs is not None:
             d["cast_prebuffer_secs"] = self.cast_prebuffer_secs
+        if self.allow_lid_close:
+            d["allow_lid_close"] = True
         return d
 
     def apply(self, s: StreamSettings) -> None:
@@ -896,6 +907,7 @@ class Preset:
         s.download_limit_bps = self.download_limit_bps
         if self.cast_prebuffer_secs is not None:
             s.cast_prebuffer_secs = self.cast_prebuffer_secs
+        s.allow_lid_close = self.allow_lid_close
 
     def describe(self) -> str:
         if self.video_codec == "direct":
@@ -920,6 +932,8 @@ class Preset:
                 extra += f", cap {fmt_mbps(self.download_limit_bps)}"
         if self.cast_prebuffer_secs is not None:
             extra += f", cast prebuf {self.cast_prebuffer_secs}s"
+        if self.allow_lid_close:
+            extra += ", lid-closed awake"
         return f"{vpart}, {apart}{extra}"
 
 
@@ -1088,6 +1102,82 @@ class Track:
     is_text: bool = False
     channels: Optional[int] = None
     language: str = ""
+    is_forced: bool = False
+
+
+def match_track_preference(
+    prev_track: Optional[Track],
+    prev_ordinal: Optional[int],
+    new_tracks: list[Track],
+    fallback_index: Optional[int] = None,
+    raw_index: Optional[int] = None,
+) -> Optional[int]:
+    """Match a previously selected audio or subtitle track onto a new episode's tracks."""
+    if not new_tracks:
+        return fallback_index
+    if prev_track is None:
+        if raw_index is not None and any(t.index == raw_index for t in new_tracks):
+            return raw_index
+        return fallback_index
+
+    lang = (prev_track.language or "").strip().lower()
+    codec = (prev_track.codec or "").strip().lower()
+    label = (prev_track.label or "").strip().lower()
+
+    def _lang(t: Track) -> str:
+        return (t.language or "").strip().lower()
+
+    def _codec(t: Track) -> str:
+        return (t.codec or "").strip().lower()
+
+    def _label(t: Track) -> str:
+        return (t.label or "").strip().lower()
+
+    # 1. Exact signature match (language, codec, forced, external, label).
+    exact = [
+        t for t in new_tracks
+        if _lang(t) == lang
+        and _codec(t) == codec
+        and t.is_forced == prev_track.is_forced
+        and t.is_external == prev_track.is_external
+        and _label(t) == label
+    ]
+    if exact:
+        return exact[0].index
+
+    # 2-4. Language-guided matching (handles shifted stream indices and codec changes).
+    if lang:
+        by_lang = [t for t in new_tracks if _lang(t) == lang]
+        if by_lang:
+            if codec:
+                tier2 = [t for t in by_lang
+                         if t.is_forced == prev_track.is_forced and _codec(t) == codec]
+                if tier2:
+                    return tier2[0].index
+            tier3 = [t for t in by_lang if t.is_forced == prev_track.is_forced]
+            if tier3:
+                return tier3[0].index
+            return by_lang[0].index
+
+    # 5. Exact label match (works when tracks have no ISO language code).
+    if label:
+        by_label = [t for t in new_tracks if _label(t) == label]
+        if by_label:
+            return by_label[0].index
+
+    # 6. Positional fallback only when the previous track had no language tag.
+    if not lang:
+        same_idx_forced = [t for t in new_tracks
+                           if t.index == prev_track.index and t.is_forced == prev_track.is_forced]
+        if same_idx_forced:
+            return same_idx_forced[0].index
+        same_idx = [t for t in new_tracks if t.index == prev_track.index]
+        if same_idx:
+            return same_idx[0].index
+        if prev_ordinal is not None and 0 <= prev_ordinal < len(new_tracks):
+            return new_tracks[prev_ordinal].index
+
+    return fallback_index
 
 
 @dataclass
@@ -1576,6 +1666,7 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str,
             is_external=bool(s.get("IsExternal")),
             channels=int(s["Channels"]) if isinstance(s.get("Channels"), int) else None,
             language=str(s.get("Language") or "").strip().lower(),
+            is_forced=bool(s.get("IsForced")),
         )
         for s in streams if s.get("Type") == "Audio" and "Index" in s
     ]
@@ -1589,6 +1680,7 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str,
             is_text=bool(s.get("IsTextSubtitleStream"))
             or str(s.get("Codec") or "").lower() in TEXT_SUBTITLE_CODECS,
             language=str(s.get("Language") or "").strip().lower(),
+            is_forced=bool(s.get("IsForced")),
         )
         for s in streams if s.get("Type") == "Subtitle" and "Index" in s
     ]
@@ -4727,6 +4819,18 @@ def find_vlc_app() -> Optional[Path]:
     return None
 
 
+def find_vlc_binary() -> Optional[str]:
+    app = find_vlc_app()
+    if app is not None:
+        exe = app / "Contents" / "MacOS" / "VLC"
+        if exe.is_file() and os.access(exe, os.X_OK):
+            return str(exe)
+    which = shutil.which("vlc")
+    if which and os.path.isfile(which) and os.access(which, os.X_OK):
+        return which
+    return None
+
+
 def open_in_vlc(url: str) -> bool:
     app = find_vlc_app()
     if not app:
@@ -4737,6 +4841,228 @@ def open_in_vlc(url: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def _find_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@dataclass
+class VlcSnapshot:
+    state: str = "Starting"       # Starting | PLAYING | PAUSED | Stopped | Error
+    connected: bool = False
+    current_time: Optional[float] = None
+    duration: Optional[float] = None
+    volume: Optional[float] = None
+    title: str = ""
+    error: str = ""
+
+
+class VlcSession:
+    """Launch and control a local VLC instance directly via its localhost HTTP interface."""
+
+    def __init__(self, log, vlc_binary: Optional[str] = None,
+                 http_port: Optional[int] = None, http_password: Optional[str] = None):
+        self.log = log
+        self._vlc_binary = vlc_binary
+        self.http_port = int(http_port) if http_port else _find_loopback_port()
+        self.http_password = http_password if http_password is not None else secrets.token_urlsafe(16)
+        self._auth_header = "Basic " + base64.b64encode(
+            f":{self.http_password}".encode("utf-8")
+        ).decode("ascii")
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._proc: Optional[subprocess.Popen] = None
+        self._thread: Optional[threading.Thread] = None
+        self.connected: bool = False
+        self.state: str = "Starting"
+        self.current_time: Optional[float] = None
+        self.last_update: float = 0.0
+        self.duration: Optional[float] = None
+        self.volume_level: Optional[float] = None
+        self.title: str = ""
+        self.error: str = ""
+        self._time_offset: float = 0.0
+
+    def _estimated_position(self) -> Optional[float]:
+        if self.current_time is None:
+            return None
+        if self.state == "PLAYING" and self.last_update > 0:
+            pos = self.current_time + max(0.0, time.monotonic() - self.last_update)
+            if self.duration and self.duration > 0:
+                return min(pos, self.duration)
+            return pos
+        return self.current_time
+
+    def _http_request(self, path: str, timeout: float = 2.0) -> Optional[dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=timeout)
+        try:
+            conn.request("GET", path, headers={"Authorization": self._auth_header})
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                return None
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else None
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def _apply_status(self, data: dict) -> None:
+        raw_state = str(data.get("state") or "").strip().lower()
+        mapped = {
+            "playing": "PLAYING",
+            "paused": "PAUSED",
+            "stopped": "Stopped",
+        }.get(raw_state)
+        raw_time = data.get("time")
+        raw_len = data.get("length")
+        raw_vol = data.get("volume")
+        with self._lock:
+            self.connected = True
+            self.error = ""
+            if mapped:
+                self.state = mapped
+            if isinstance(raw_time, (int, float)) and raw_time >= 0:
+                self.current_time = float(raw_time) + self._time_offset
+                self.last_update = time.monotonic()
+            if isinstance(raw_len, (int, float)) and raw_len > 0:
+                self.duration = float(raw_len) + self._time_offset
+            if isinstance(raw_vol, (int, float)) and raw_vol >= 0:
+                self.volume_level = float(raw_vol) / 256.0
+
+    def start_playback(self, stream_url: str, title: str,
+                       start_position_secs: float = 0.0,
+                       time_offset_secs: float = 0.0,
+                       duration_secs: Optional[float] = None) -> None:
+        binary = self._vlc_binary or find_vlc_binary()
+        with self._lock:
+            self.title = title or "Jellyfin Relay"
+            self.duration = duration_secs if (duration_secs and duration_secs > 0) else None
+            self._time_offset = max(0.0, float(time_offset_secs or 0.0))
+            if start_position_secs > 0:
+                self.current_time = float(start_position_secs) + self._time_offset
+                self.last_update = time.monotonic()
+            elif self._time_offset > 0:
+                self.current_time = self._time_offset
+                self.last_update = time.monotonic()
+        if not binary:
+            msg = "VLC not found — install VLC in /Applications/VLC.app (or put vlc on PATH)."
+            with self._lock:
+                self.state = "Error"
+                self.error = msg
+            self.log(f"WARNING {msg}")
+            return
+        cmd = [
+            binary,
+            "--extraintf", "http",
+            "--http-host", "127.0.0.1",
+            "--http-port", str(self.http_port),
+            "--http-password", self.http_password,
+            "--meta-title", title or "Jellyfin Relay",
+        ]
+        if start_position_secs >= 1.0:
+            cmd.extend(["--start-time", f"{start_position_secs:.2f}"])
+        cmd.append(stream_url)
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as e:
+            msg = f"Failed to launch VLC: {e}"
+            with self._lock:
+                self.state = "Error"
+                self.error = msg
+            self.log(f"WARNING {msg}")
+            return
+        self.log(f"Opened {title or 'stream'} directly in VLC")
+        self._thread = threading.Thread(target=self._run, name="vlc-poll", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            proc = self._proc
+            if proc is not None and proc.poll() is not None:
+                with self._lock:
+                    was_running = self.state != "Stopped"
+                    self.connected = False
+                    if self.state != "Error":
+                        self.state = "Stopped"
+                if was_running and not self._stop_event.is_set():
+                    self.log("VLC closed")
+                return
+            try:
+                data = self._http_request("/requests/status.json", timeout=2.0)
+                if data is not None:
+                    self._apply_status(data)
+            except Exception:
+                pass
+            self._stop_event.wait(0.8)
+
+    def _send_command(self, query: str) -> None:
+        def _worker():
+            try:
+                data = self._http_request(f"/requests/status.json?{query}", timeout=2.0)
+                if data is not None:
+                    self._apply_status(data)
+            except Exception:
+                pass
+        threading.Thread(target=_worker, name="vlc-cmd", daemon=True).start()
+
+    def toggle_pause(self) -> None:
+        self._send_command("command=pl_pause")
+
+    def seek_relative(self, delta_secs: float) -> None:
+        secs = int(round(delta_secs))
+        if secs == 0:
+            return
+        val = f"%2B{secs}" if secs > 0 else str(secs)
+        self._send_command(f"command=seek&val={val}")
+
+    def adjust_volume(self, delta: float) -> None:
+        step = int(round(delta * 256))
+        if step == 0:
+            return
+        val = f"%2B{step}" if step > 0 else str(step)
+        self._send_command(f"command=volume&val={val}")
+
+    def snapshot(self) -> VlcSnapshot:
+        with self._lock:
+            return VlcSnapshot(
+                state=self.state,
+                connected=self.connected,
+                current_time=self._estimated_position(),
+                duration=self.duration,
+                volume=self.volume_level,
+                title=self.title,
+                error=self.error,
+            )
+
+    def stop_and_close(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            was_connected = self.connected
+        if was_connected:
+            with contextlib.suppress(Exception):
+                self._http_request("/requests/status.json?command=pl_stop", timeout=1.0)
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            if proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
 
 
 def find_free_port(start_port: int) -> Optional[int]:
@@ -4761,6 +5087,301 @@ def start_caffeinate() -> Optional[subprocess.Popen]:
         )
     except Exception:
         return None
+
+
+_IS_MACBOOK_LID_CACHE: Optional[bool] = None
+
+
+def detect_macbook_lid_from_outputs(
+    platform: str,
+    pmset_batt: str = "",
+    ioreg_out: str = "",
+    hw_model: str = "",
+) -> bool:
+    """Pure detector: True only on macOS MacBooks with an internal battery or lid sensor."""
+    if platform != "darwin":
+        return False
+    if "InternalBattery" in pmset_batt or "Battery Power" in pmset_batt:
+        return True
+    if "AppleClamshellState" in ioreg_out:
+        return True
+    if hw_model.strip().startswith("MacBook"):
+        return True
+    return False
+
+
+def is_macbook_with_lid(force_refresh: bool = False) -> bool:
+    global _IS_MACBOOK_LID_CACHE
+    if _IS_MACBOOK_LID_CACHE is not None and not force_refresh:
+        return _IS_MACBOOK_LID_CACHE
+    if sys.platform != "darwin":
+        _IS_MACBOOK_LID_CACHE = False
+        return False
+    pmset_batt = ""
+    ioreg_out = ""
+    hw_model = ""
+    with contextlib.suppress(Exception):
+        pmset_batt = subprocess.run(
+            ["/usr/bin/pmset", "-g", "batt"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout or ""
+    if detect_macbook_lid_from_outputs(sys.platform, pmset_batt=pmset_batt):
+        _IS_MACBOOK_LID_CACHE = True
+        return True
+    with contextlib.suppress(Exception):
+        ioreg_out = subprocess.run(
+            ["/usr/sbin/ioreg", "-r", "-k", "AppleClamshellState", "-d", "4"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout or ""
+    if detect_macbook_lid_from_outputs(sys.platform, pmset_batt=pmset_batt, ioreg_out=ioreg_out):
+        _IS_MACBOOK_LID_CACHE = True
+        return True
+    with contextlib.suppress(Exception):
+        hw_model = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "hw.model"],
+            capture_output=True, text=True, timeout=2,
+        ).stdout or ""
+    _IS_MACBOOK_LID_CACHE = detect_macbook_lid_from_outputs(
+        sys.platform, pmset_batt=pmset_batt, ioreg_out=ioreg_out, hw_model=hw_model,
+    )
+    return _IS_MACBOOK_LID_CACHE
+
+
+def read_sleep_disabled_state(pmset_bin: str = "/usr/bin/pmset") -> Optional[bool]:
+    try:
+        out = subprocess.run([pmset_bin, "-g"], capture_output=True, text=True, timeout=2).stdout or ""
+    except Exception:
+        return None
+    m = re.search(r"\bSleepDisabled\s+([01])\b", out)
+    return (m.group(1) == "1") if m else None
+
+
+_LID_WATCHDOG_CODE = r"""
+import contextlib, os, select, signal, subprocess, sys
+parent_pid = int(sys.argv[1])
+pmset_bin = sys.argv[2]
+stop = False
+
+def _sig(signum, frame):
+    global stop
+    stop = True
+
+with contextlib.suppress(OSError):
+    os.setsid()
+for _s in (signal.SIGTERM, signal.SIGHUP):
+    with contextlib.suppress(Exception):
+        signal.signal(_s, _sig)
+with contextlib.suppress(Exception):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+r = subprocess.run([pmset_bin, "-a", "disablesleep", "1"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+if r.returncode != 0:
+    sys.stderr.write((r.stderr or f"pmset exited {r.returncode}").strip() + "\n")
+    sys.stderr.flush()
+    sys.exit(r.returncode or 1)
+try:
+    sys.stdout.write("READY\n")
+    sys.stdout.flush()
+    fd = sys.stdin.fileno()
+    while not stop:
+        try:
+            os.kill(parent_pid, 0)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            pass
+        try:
+            ready, _, _ = select.select([fd], [], [], 0.5)
+        except (InterruptedError, OSError):
+            if stop:
+                break
+            continue
+        if ready:
+            try:
+                chunk = os.read(fd, 64)
+            except OSError:
+                break
+            if not chunk or b"STOP" in chunk:
+                break
+finally:
+    subprocess.run([pmset_bin, "-a", "disablesleep", "0"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+"""
+
+
+class LidSleepGuard:
+    """Crash-safe MacBook lid-closed sleep inhibitor backed by a root pmset watchdog."""
+
+    def __init__(self, log=None, pmset_bin: str = "/usr/bin/pmset",
+                 sudo_bin: str = "/usr/bin/sudo", python_bin: Optional[str] = None,
+                 use_sudo: bool = True, force_has_lid: Optional[bool] = None):
+        self.log = log or (lambda _m: None)
+        self.pmset_bin = pmset_bin
+        self.sudo_bin = sudo_bin
+        self.python_bin = python_bin or sys.executable
+        self.use_sudo = use_sudo
+        self._force_has_lid = force_has_lid
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self.active: bool = False
+        self.managed: bool = False
+        self.restored: bool = False
+        self._atexit_registered: bool = False
+
+    def _has_lid(self) -> bool:
+        if self._force_has_lid is not None:
+            return bool(self._force_has_lid)
+        return is_macbook_with_lid()
+
+    def start(self, suspend_ui=None, resume_ui=None) -> tuple[bool, str]:
+        with self._lock:
+            if self.active:
+                return True, "Lid-closed sleep prevention is already active."
+        if not self._has_lid():
+            return False, "This Mac does not have a built-in lid (MacBook only)."
+        if not os.path.isfile(self.pmset_bin):
+            return False, f"{self.pmset_bin} not found."
+
+        already = read_sleep_disabled_state(self.pmset_bin)
+        if already is True:
+            with self._lock:
+                self.active = True
+                self.managed = False
+            msg = "MacBook sleep was already disabled externally (will not alter on stop)."
+            self.log(msg)
+            return True, msg
+
+        need_sudo = self.use_sudo and os.geteuid() != 0
+        if need_sudo:
+            try:
+                cached = subprocess.run(
+                    [self.sudo_bin, "-n", "true"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=3,
+                ).returncode == 0
+            except Exception:
+                cached = False
+            if not cached:
+                if suspend_ui:
+                    suspend_ui()
+                try:
+                    sys.stdout.write(
+                        "\nJellyfin Relay needs administrator permission once to keep this MacBook\n"
+                        "awake while the lid is closed (pmset -a disablesleep 1).\n"
+                        "Normal lid sleep will be restored automatically when streaming stops.\n\n"
+                    )
+                    sys.stdout.flush()
+                    try:
+                        r = subprocess.run([self.sudo_bin, "-v"])
+                    except KeyboardInterrupt:
+                        return False, "Administrator authentication cancelled — lid-closed awake off."
+                    if r.returncode != 0:
+                        return False, "Administrator authentication failed — lid-closed awake off."
+                finally:
+                    if resume_ui:
+                        resume_ui()
+
+        cmd = (
+            [self.sudo_bin, "-n", self.python_bin, "-u", "-c",
+             _LID_WATCHDOG_CODE, str(os.getpid()), self.pmset_bin]
+            if need_sudo
+            else [self.python_bin, "-u", "-c",
+                  _LID_WATCHDOG_CODE, str(os.getpid()), self.pmset_bin]
+        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                close_fds=True,
+            )
+        except Exception as e:
+            return False, f"Couldn't launch lid-sleep watchdog: {e}"
+
+        ready_ok = False
+        deadline = time.monotonic() + 5.0
+        buf = b""
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            rem = max(0.05, deadline - time.monotonic())
+            try:
+                rlist, _, _ = select.select([proc.stdout], [], [], rem)
+            except (InterruptedError, OSError, ValueError):
+                break
+            if rlist:
+                chunk = os.read(proc.stdout.fileno(), 256)
+                if not chunk:
+                    break
+                buf += chunk
+                if b"READY" in buf:
+                    ready_ok = True
+                    break
+
+        if not ready_ok:
+            err = ""
+            with contextlib.suppress(Exception):
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                if proc.stderr:
+                    err = proc.stderr.read().decode("utf-8", errors="replace").strip()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                with contextlib.suppress(Exception):
+                    if stream:
+                        stream.close()
+            msg = f"Couldn't disable lid sleep ({err or 'watchdog did not start'})."
+            self.log(f"WARNING {msg}")
+            return False, msg
+
+        with self._lock:
+            self._proc = proc
+            self.active = True
+            self.managed = True
+            self.restored = False
+            if not self._atexit_registered:
+                atexit.register(self.stop)
+                self._atexit_registered = True
+        msg = "MacBook lid-closed sleep disabled (auto-restores when streaming stops)."
+        self.log(msg)
+        return True, msg
+
+    def stop(self) -> bool:
+        with self._lock:
+            proc = self._proc
+            was_managed = self.managed
+            self._proc = None
+            self.active = False
+            self.managed = False
+            reg = self._atexit_registered
+            self._atexit_registered = False
+        if reg:
+            with contextlib.suppress(Exception):
+                atexit.unregister(self.stop)
+        if not was_managed or proc is None:
+            return False
+        if proc.stdin:
+            with contextlib.suppress(Exception):
+                proc.stdin.write(b"STOP\n")
+                proc.stdin.flush()
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=3.0)
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=2.0)
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(Exception):
+                if stream:
+                    stream.close()
+        with self._lock:
+            self.restored = True
+        self.log("MacBook lid-closed sleep restored")
+        return True
 
 
 # ==========================================================================
@@ -6826,7 +7447,8 @@ class RelayServer:
                  airplay_credential: str = "",
                  airplay_credentials: Optional[Mapping[str, str]] = None,
                  start_position_secs: float = 0.0,
-                 queue_meta: Optional[dict] = None):
+                 queue_meta: Optional[dict] = None,
+                 vlc_binary: Optional[str] = None):
         self.mode, self.src, self.log = mode, src, log
         self.start_position_secs = max(0.0, float(start_position_secs or 0.0))
         self.src.start_position_secs = self.start_position_secs
@@ -6839,6 +7461,8 @@ class RelayServer:
             dict(airplay_credentials) if airplay_credentials else {}
         )
         self.airplay_session: Optional[AirPlaySession] = None
+        self._vlc_binary: Optional[str] = vlc_binary
+        self.vlc_session: Optional[VlcSession] = None
         self.player_ctrl = PlayerControlState(
             title=src.title or "Jellyfin Stream",
             src_url=f"{src.prefix}master.m3u8",
@@ -6878,7 +7502,7 @@ class RelayServer:
                     )
                     if src.is_static_direct():
                         self.file_buffer = DiskFileBuffer(src, self.session_dir / "file", log)
-                    self._eager_hls = not (src.is_static_direct() and mode == "url")
+                    self._eager_hls = not (src.is_static_direct() and mode in ("url", "vlc"))
             else:
                 self.local_hdr = LocalHdrTranscoder(src, log) if src.uses_local_hdr else None
             self.httpd = _RelayHTTPServer(
@@ -7016,11 +7640,59 @@ class RelayServer:
         session = self.airplay_session
         return session.snapshot() if session is not None else None
 
+    def vlc_stream_url(self) -> str:
+        loop = f"http://127.0.0.1:{self.src.s.port}"
+        if self.file_buffer is not None:
+            return f"{loop}/media/{safe_media_filename(self.src.title, '.mkv')}"
+        if self.hls_buffer is not None or (self.local_hdr is not None and self.src.s.buffer_mode == "disk"):
+            return f"{loop}{self.src.prefix}master.m3u8"
+        return f"{loop}/media/{safe_media_filename(self.src.title, '.mkv')}"
+
+    def start_vlc(self, start_position_secs: Optional[float] = None,
+                  http_port: Optional[int] = None, http_password: Optional[str] = None) -> None:
+        self.stop_vlc()
+        start_pos = (self.start_position_secs if start_position_secs is None
+                     else max(0.0, float(start_position_secs)))
+        # Live transcoded MKV already seeks server-side via StartTimeTicks; offset VLC's clock instead.
+        server_seeked = (self.src.s.buffer_mode != "disk" and not self.src.is_static_direct())
+        vlc_start = 0.0 if server_seeked else start_pos
+        vlc_offset = start_pos if server_seeked else 0.0
+        session = VlcSession(
+            self.log,
+            vlc_binary=self._vlc_binary,
+            http_port=http_port,
+            http_password=http_password,
+        )
+        self.vlc_session = session
+        session.start_playback(
+            stream_url=self.vlc_stream_url(),
+            title=self.src.title or "Jellyfin Relay",
+            start_position_secs=vlc_start,
+            time_offset_secs=vlc_offset,
+            duration_secs=self.src.info.runtime_seconds if self.src.info else None,
+        )
+
+    def stop_vlc(self) -> None:
+        session = self.vlc_session
+        self.vlc_session = None
+        if session is not None:
+            session.stop_and_close()
+
+    def vlc_snapshot(self) -> Optional[VlcSnapshot]:
+        session = self.vlc_session
+        return session.snapshot() if session is not None else None
+
     def endpoints(self):
         b = self.base
         buffered_hls_vlc = (self.src.s.buffer_mode == "disk"
                             and (self.hls_buffer is not None or self.local_hdr is not None)
                             and not self.src.is_static_direct())
+        if self.mode == "vlc" or self.vlc_session is not None:
+            vlc_val = (f"{b}   (buffered HLS - seekable)" if buffered_hls_vlc
+                       else f"{b}   (or {b}/stream.mkv)")
+            return [("VLC (direct)", self.vlc_stream_url()),
+                    ("TV web browser", b),
+                    ("LAN / VLC URL", vlc_val)]
         if self.mode == "cast" or self.cast_session is not None:
             dev_label = self.cast_device.display_label() if self.cast_device else "No device selected"
             vlc_val = (f"{b}   (buffered HLS - seekable)" if buffered_hls_vlc
@@ -7068,6 +7740,9 @@ class RelayServer:
         ap_snap = self.airplay_snapshot()
         if ap_snap is not None and ap_snap.current_time is not None:
             return ap_snap.current_time, "airplay"
+        vlc_snap = self.vlc_snapshot()
+        if vlc_snap is not None and vlc_snap.current_time is not None:
+            return vlc_snap.current_time, "vlc"
         bpos = self.player_ctrl.browser_position()
         if bpos is not None:
             return bpos, "browser"
@@ -7083,7 +7758,7 @@ class RelayServer:
             return self.start_position_secs, "start"
         return None, ""
 
-    def start(self, open_browser: bool = True) -> None:
+    def start(self, open_browser: bool = True, open_vlc: bool = True) -> None:
         self.started_at = time.monotonic()
         self.stats.reset_clock()
         self._caffeinate = start_caffeinate()
@@ -7095,7 +7770,10 @@ class RelayServer:
                 self.local_hdr.ensure_hls_started()
             except Exception as e:
                 self.log(f"WARNING couldn't start Mac HDR transcoder: {e}")
-        if self.mode == "airplay":
+        if self.mode == "vlc":
+            if open_vlc:
+                self.start_vlc(start_position_secs=self.start_position_secs)
+        elif self.mode == "airplay":
             if self.airplay_device is not None:
                 self.start_airplay(self.airplay_device, self.airplay_credential,
                                    credentials_by_key=self.airplay_credentials,
@@ -7106,6 +7784,7 @@ class RelayServer:
             self.start_cast(self.cast_device, start_position_secs=self.start_position_secs)
 
     def stop(self) -> None:
+        self.stop_vlc()
         self.stop_cast()
         self.stop_airplay()
         if self._caffeinate is not None:
@@ -7227,7 +7906,8 @@ def cli_uninstall(yes: bool, keep_presets: bool) -> None:
 MIN_W, MIN_H = 64, 22
 LABEL_W = 18
 CHOICE_KEYS = {"mode", "castbuf", "codec", "resolution", "vbitrate", "drange",
-               "acodec", "achannels", "abitrate", "buffer", "bahead", "dlcap", "audio", "subs"}
+               "acodec", "achannels", "abitrate", "buffer", "bahead", "dlcap", "lidawake",
+               "audio", "subs"}
 STATIC_KEYS = {"header", "title"}
 
 
@@ -7293,6 +7973,7 @@ class TUI:
         self.episode_context: Optional[dict] = None
         self.parsed = None
         self.info: Optional[ItemInfo] = None
+        self._active_lid_guard: Optional[LidSleepGuard] = None
         self.sel = 1                      # the "Mode" row
         self.top = 0
         if self.effective_api_key():
@@ -7462,6 +8143,11 @@ class TUI:
         _, note = resolve_audio_channels(s.audio_codec, s.audio_channels)
         return f"{label}  ({note})" if note else label
 
+    def lid_awake_label(self) -> str:
+        if self.settings.allow_lid_close:
+            return "On  (MacBook stays awake with lid shut; sudo · auto-restores)"
+        return "Off  (normal sleep when lid closes)"
+
     def _is_locked_by_direct(self, key: str) -> bool:
         if key in ("resolution", "vbitrate") and self.settings.video_codec == "direct":
             return True
@@ -7523,6 +8209,10 @@ class TUI:
             ("buffer", "Buffer", BUFFER_MODES[s.buffer_mode]),
             ("bahead", "Buffer ahead", bahead_val),
             ("dlcap", "Download cap", dlcap_val),
+        ] + (
+            [("lidawake", "Lid-closed awake", self.lid_awake_label())]
+            if is_macbook_with_lid() else []
+        ) + [
             ("header", "Tracks", ""),
             ("audio", "Audio track", self.audio_label()),
             ("subs", "Subtitles", self.sub_label()),
@@ -7614,8 +8304,9 @@ class TUI:
         put(scr, h - 2, 1, ell(self.status, w - 2), self.a(self.status_kind))
         ep_hint = "  n/N ep" if self.episode_context else ""
         cast_hint = "  g cast" if self.mode == "cast" else ("  r airplay" if self.mode == "airplay" else "")
+        lid_hint = "  w lid" if is_macbook_with_lid() else ""
         put(scr, h - 1, 1, ell(f"↑↓ move  ←→ change  Enter select  u stream  / search{ep_hint}{cast_hint}  "
-                               "d HDR/SDR  b buffer  a audio  t subs  p presets  k key  s start  q quit", w - 2),
+                               f"d HDR/SDR  b buffer{lid_hint}  a audio  t subs  p presets  k key  s start  q quit", w - 2),
             self.a("dim"))
         scr.noutrefresh()
 
@@ -7795,6 +8486,8 @@ class TUI:
                 self.cycle("drange", 1)
             elif ch in ("b", "B"):
                 self.cycle("buffer", 1)
+            elif ch in ("w", "W") and is_macbook_with_lid():
+                self.cycle("lidawake", 1)
             elif ch in ("a", "A"):
                 action = "audio"
             elif ch in ("t", "T"):
@@ -7907,6 +8600,8 @@ class TUI:
         elif key == "dlcap":
             s.download_limit_bps = cycle_value([int(m * 1_000_000) for m in DOWNLOAD_LIMITS_MBPS],
                                                s.download_limit_bps, step)
+        elif key == "lidawake":
+            s.allow_lid_close = not s.allow_lid_close
         elif key == "audio":
             if self.info and self.info.audio:
                 s.audio_index = cycle_value([t.index for t in self.info.audio], s.audio_index, step)
@@ -8055,6 +8750,14 @@ class TUI:
                 "Mbps, 0 = unlimited", parse_download_limit)
             if value is not None:
                 s.download_limit_bps = value
+        elif key == "lidawake":
+            opts = [
+                "Off - allow normal MacBook sleep when lid closes",
+                "On  - keep MacBook awake with lid closed while streaming (sudo; auto-restores)",
+            ]
+            i = self.pick("Lid-closed awake (MacBook)", opts, 1 if s.allow_lid_close else 0)
+            if i is not None:
+                s.allow_lid_close = (i == 1)
         elif key == "audio":
             self.pick_audio()
         elif key == "subs":
@@ -8495,7 +9198,7 @@ class TUI:
         self.url_api_key = ""
         self.stream_origin = "search"
         self.search_summary = ep.display_title()
-        self.load_tracks(preserve_queue=True, quiet_busy=quiet_busy)
+        self.load_tracks(preserve_queue=True, preserve_tracks=True, quiet_busy=quiet_busy)
 
     def step_episode(self, delta: int) -> None:
         ctx = self.episode_context
@@ -8519,10 +9222,28 @@ class TUI:
         if idx is not None:
             self._select_episode_from_context(idx)
 
-    def load_tracks(self, preserve_queue: bool = False, quiet_busy: bool = False):
+    def load_tracks(self, preserve_queue: bool = False, preserve_tracks: bool = False,
+                    quiet_busy: bool = False):
+        prev_info = self.info if preserve_tracks else None
+        prev_audio_idx = self.settings.audio_index if preserve_tracks else None
+        prev_sub_idx = self.settings.subtitle_index if preserve_tracks else None
+        prev_audio_track, prev_audio_ord = None, None
+        prev_sub_track, prev_sub_ord = None, None
+        if prev_info is not None:
+            if prev_audio_idx is not None:
+                for ord_i, t in enumerate(prev_info.audio):
+                    if t.index == prev_audio_idx:
+                        prev_audio_track, prev_audio_ord = t, ord_i
+                        break
+            if prev_sub_idx is not None:
+                for ord_i, t in enumerate(prev_info.subtitles):
+                    if t.index == prev_sub_idx:
+                        prev_sub_track, prev_sub_ord = t, ord_i
+                        break
         self.info = None
-        self.settings.audio_index = None
-        self.settings.subtitle_index = None
+        if not preserve_tracks:
+            self.settings.audio_index = None
+            self.settings.subtitle_index = None
         api_key = self.effective_api_key()
         if not api_key:
             self.flash("Set your Jellyfin API key (press k) to load title & tracks and stream.", "warn")
@@ -8540,16 +9261,37 @@ class TUI:
                 self.url_api_key = ""
                 self.stream_origin = "search"
                 self.search_summary = picked.display_title()
-                self.load_tracks(preserve_queue=True, quiet_busy=quiet_busy)
+                self.load_tracks(preserve_queue=True, preserve_tracks=preserve_tracks,
+                                 quiet_busy=quiet_busy)
             else:
                 self.flash(f'Cancelled playlist "{pl.name}".', "warn")
             return
         except Exception as e:
+            if preserve_tracks:
+                self.settings.audio_index = None
+                self.settings.subtitle_index = None
             self.flash(f"Couldn't read tracks ({e}) - check your API key (press k) or Tailscale.",
                        "warn")
             return
         self.info = info
-        self.settings.audio_index = info.default_audio
+        if preserve_tracks:
+            if prev_audio_idx is not None:
+                self.settings.audio_index = match_track_preference(
+                    prev_audio_track, prev_audio_ord, info.audio,
+                    fallback_index=info.default_audio, raw_index=prev_audio_idx,
+                )
+            else:
+                self.settings.audio_index = info.default_audio
+            if prev_sub_idx is not None:
+                self.settings.subtitle_index = match_track_preference(
+                    prev_sub_track, prev_sub_ord, info.subtitles,
+                    fallback_index=None, raw_index=prev_sub_idx,
+                )
+            else:
+                self.settings.subtitle_index = None
+        else:
+            self.settings.audio_index = info.default_audio
+            self.settings.subtitle_index = None
 
         itype = (info.item_type or "").lower()
         if itype == "episode" and info.series_id:
@@ -8844,6 +9586,38 @@ class TUI:
         pos, _ = server.estimated_playback_position()
         return ("restart", max(0.0, pos or 0.0))
 
+    def _suspend_curses_for_sudo(self) -> None:
+        with contextlib.suppress(curses.error):
+            curses.def_prog_mode()
+        with contextlib.suppress(curses.error):
+            curses.endwin()
+
+    def _resume_curses_after_sudo(self) -> None:
+        with contextlib.suppress(curses.error):
+            curses.reset_prog_mode()
+        with contextlib.suppress(curses.error):
+            curses.curs_set(0)
+        with contextlib.suppress(curses.error):
+            self.scr.keypad(True)
+            self.scr.clearok(True)
+            self.scr.refresh()
+
+    def _set_live_lid_awake(self, enable: bool, server) -> None:
+        guard = self._active_lid_guard
+        if guard is None or not is_macbook_with_lid():
+            return
+        if enable:
+            ok, msg = guard.start(
+                suspend_ui=self._suspend_curses_for_sudo,
+                resume_ui=self._resume_curses_after_sudo,
+            )
+            self.settings.allow_lid_close = bool(ok)
+            if not ok:
+                server.log(f"WARNING {msg}")
+        else:
+            guard.stop()
+            self.settings.allow_lid_close = False
+
     def _edit_live_settings(self, server, logs):
         bg = lambda: self.draw_running(server, logs)
         pos, pos_src = server.estimated_playback_position()
@@ -8851,6 +9625,7 @@ class TUI:
         resume_secs = orig_resume
         draft = replace(self.settings)
         mc = self._mode_constraints()
+        has_lid = is_macbook_with_lid()
         sel_cur = 0
 
         def _fmt_audio_lbl():
@@ -8872,35 +9647,50 @@ class TUI:
             v_direct = draft.video_codec == "direct"
             a_direct = draft.audio_codec == "direct"
             w, h = RESOLUTIONS[draft.resolution]
-            opts = [
-                f"▶  Apply & resume at {fmt_duration(resume_secs)}",
-                f"Resume at          {fmt_duration(resume_secs)}{src_tag}",
-                f"Video codec        {CODECS[draft.video_codec]}",
-                f"Resolution         {'Original (Direct)' if v_direct else f'up to {draft.resolution} ({w}x{h})'}",
-                f"Video bitrate      {'Original (Direct)' if v_direct else fmt_mbps(draft.video_bitrate)}",
-                f"Dynamic range      {draft.dynamic_range.upper()}{'' if v_direct or ALLOW_LOCAL_HDR_TRANSCODE else ' (locked: Direct only)'}",
-                f"Audio codec        {AUDIO_CODECS[draft.audio_codec]}",
-                f"Audio channels     {'Original (Direct)' if a_direct else AUDIO_CHANNELS[draft.audio_channels]}",
-                f"Audio bitrate      {'Original (Direct)' if a_direct else fmt_kbps(effective_audio_bitrate(draft.audio_codec, draft.audio_bitrate))}",
-                f"Buffer             {BUFFER_MODES[draft.buffer_mode]}",
-                f"Audio track        {_fmt_audio_lbl()}",
-                f"Subtitles          {_fmt_sub_lbl()}",
-                "Load preset…",
-                "Cancel",
+            entries = [
+                ("apply", f"▶  Apply & resume at {fmt_duration(resume_secs)}"),
+                ("resume", f"Resume at          {fmt_duration(resume_secs)}{src_tag}"),
+                ("codec", f"Video codec        {CODECS[draft.video_codec]}"),
+                ("resolution", f"Resolution         {'Original (Direct)' if v_direct else f'up to {draft.resolution} ({w}x{h})'}"),
+                ("vbitrate", f"Video bitrate      {'Original (Direct)' if v_direct else fmt_mbps(draft.video_bitrate)}"),
+                ("drange", f"Dynamic range      {draft.dynamic_range.upper()}{'' if v_direct or ALLOW_LOCAL_HDR_TRANSCODE else ' (locked: Direct only)'}"),
+                ("acodec", f"Audio codec        {AUDIO_CODECS[draft.audio_codec]}"),
+                ("achannels", f"Audio channels     {'Original (Direct)' if a_direct else AUDIO_CHANNELS[draft.audio_channels]}"),
+                ("abitrate", f"Audio bitrate      {'Original (Direct)' if a_direct else fmt_kbps(effective_audio_bitrate(draft.audio_codec, draft.audio_bitrate))}"),
+                ("buffer", f"Buffer             {BUFFER_MODES[draft.buffer_mode]}"),
             ]
-            i = self.pick("Edit stream settings & tracks", opts, sel_cur, bg_draw=bg)
-            if i is None or i == 13:
+            if has_lid:
+                entries.append(("lidawake", f"Lid-closed awake   {'On (MacBook stays awake)' if draft.allow_lid_close else 'Off'}"))
+            entries.extend([
+                ("audio", f"Audio track        {_fmt_audio_lbl()}"),
+                ("subs", f"Subtitles          {_fmt_sub_lbl()}"),
+                ("preset", "Load preset…"),
+                ("cancel", "Cancel"),
+            ])
+            i = self.pick("Edit stream settings & tracks", [lbl for _, lbl in entries], sel_cur, bg_draw=bg)
+            if i is None:
                 return None
             sel_cur = i
-            if i == 0:
+            ekey = entries[i][0]
+            if ekey == "cancel":
+                return None
+            if ekey == "apply":
                 sanitize_settings_for_mode(
                     draft, self.mode, self.cast_device if self.mode == "cast" else None
                 )
-                if draft == self.settings and abs(resume_secs - orig_resume) < 0.5:
+                lid_changed = (draft.allow_lid_close != self.settings.allow_lid_close)
+                other_changed = (
+                    replace(draft, allow_lid_close=self.settings.allow_lid_close) != self.settings
+                    or abs(resume_secs - orig_resume) >= 0.5
+                )
+                if lid_changed:
+                    self._set_live_lid_awake(draft.allow_lid_close, server)
+                    draft.allow_lid_close = self.settings.allow_lid_close
+                if not other_changed:
                     return None
                 self.settings = draft
                 return ("restart", resume_secs)
-            if i == 1:
+            if ekey == "resume":
                 text = self.prompt_text(
                     "Resume timestamp", fmt_duration(resume_secs),
                     "Enter SS, MM:SS, or HH:MM:SS (e.g. 12:30 or 1:05:10)",
@@ -8908,7 +9698,7 @@ class TUI:
                 )
                 if text is not None:
                     resume_secs = parse_timestamp(text)
-            elif i == 2:
+            elif ekey == "codec":
                 keys = mc["video_codecs"]
                 cur = keys.index(draft.video_codec) if draft.video_codec in keys else 0
                 j = self.pick(f"Video codec ({mc['label']})", [CODECS[k] for k in keys], cur, bg_draw=bg)
@@ -8916,7 +9706,7 @@ class TUI:
                     draft.video_codec = keys[j]
                     if not ALLOW_LOCAL_HDR_TRANSCODE and draft.video_codec != "direct":
                         draft.dynamic_range = "sdr"
-            elif i == 3 and not v_direct:
+            elif ekey == "resolution" and not v_direct:
                 keys = mc["resolutions"]
                 cur = keys.index(draft.resolution) if draft.resolution in keys else len(keys) - 1
                 j = self.pick(f"Resolution ({mc['label']})",
@@ -8924,7 +9714,7 @@ class TUI:
                               cur, bg_draw=bg)
                 if j is not None:
                     draft.resolution = keys[j]
-            elif i == 4 and not v_direct:
+            elif ekey == "vbitrate" and not v_direct:
                 vals = [int(m * 1_000_000) for m in VIDEO_BITRATES_MBPS]
                 cur = vals.index(draft.video_bitrate) if draft.video_bitrate in vals else len(vals)
                 j = self.pick("Video bitrate", [fmt_mbps(v) for v in vals] + ["Custom…"], cur, bg_draw=bg)
@@ -8936,7 +9726,7 @@ class TUI:
                                                "Mbps, 0.5-120", _validator(parse_video_bitrate), bg_draw=bg)
                         if txt is not None:
                             draft.video_bitrate = parse_video_bitrate(txt)
-            elif i == 5:
+            elif ekey == "drange":
                 if not mc["allow_hdr"]:
                     server.log(f"{mc['label']} does not support HDR")
                 elif not ALLOW_LOCAL_HDR_TRANSCODE and draft.video_codec != "direct":
@@ -8947,20 +9737,20 @@ class TUI:
                                   keys.index(draft.dynamic_range), bg_draw=bg)
                     if j is not None:
                         draft.dynamic_range = keys[j]
-            elif i == 6:
+            elif ekey == "acodec":
                 keys = mc["audio_codecs"]
                 cur = keys.index(draft.audio_codec) if draft.audio_codec in keys else 0
                 j = self.pick(f"Audio codec ({mc['label']})", [AUDIO_CODECS[k] for k in keys], cur, bg_draw=bg)
                 if j is not None:
                     draft.audio_codec = keys[j]
-            elif i == 7 and not a_direct:
+            elif ekey == "achannels" and not a_direct:
                 keys = mc["audio_channels"]
                 cur = keys.index(draft.audio_channels) if draft.audio_channels in keys else 0
                 j = self.pick(f"Audio channels ({mc['label']})",
                               [AUDIO_CHANNELS[k] for k in keys], cur, bg_draw=bg)
                 if j is not None:
                     draft.audio_channels = keys[j]
-            elif i == 8 and not a_direct:
+            elif ekey == "abitrate" and not a_direct:
                 vals = [k * 1000 for k in AUDIO_BITRATES_KBPS]
                 cur = vals.index(draft.audio_bitrate) if draft.audio_bitrate in vals else len(vals)
                 j = self.pick("Audio bitrate", [fmt_kbps(v) for v in vals] + ["Custom…"], cur, bg_draw=bg)
@@ -8972,19 +9762,21 @@ class TUI:
                                                "kbps, 64-1536", _validator(parse_audio_bitrate), bg_draw=bg)
                         if txt is not None:
                             draft.audio_bitrate = parse_audio_bitrate(txt)
-            elif i == 9:
+            elif ekey == "buffer":
                 keys = list(BUFFER_MODES)
                 j = self.pick("Buffer", [BUFFER_MODES[k] for k in keys],
                               keys.index(draft.buffer_mode), bg_draw=bg)
                 if j is not None:
                     draft.buffer_mode = keys[j]
-            elif i == 10 and self.info and self.info.audio:
+            elif ekey == "lidawake":
+                draft.allow_lid_close = not draft.allow_lid_close
+            elif ekey == "audio" and self.info and self.info.audio:
                 tracks = self.info.audio
                 cur = next((k for k, t in enumerate(tracks) if t.index == draft.audio_index), 0)
                 j = self.pick("Audio track", [f"#{t.index:<3} {t.label}" for t in tracks], cur, bg_draw=bg)
                 if j is not None:
                     draft.audio_index = tracks[j].index
-            elif i == 11 and self.info:
+            elif ekey == "subs" and self.info:
                 tracks = self.info.subtitles
                 cur = 0
                 if draft.subtitle_index is not None:
@@ -8993,7 +9785,7 @@ class TUI:
                               cur, bg_draw=bg)
                 if j is not None:
                     draft.subtitle_index = None if j == 0 else tracks[j - 1].index
-            elif i == 12 and self.store.presets:
+            elif ekey == "preset" and self.store.presets:
                 width = max(len(p.name) for p in self.store.presets)
                 p_opts = [f"{p.name.ljust(width)}   {p.describe()}" for p in self.store.presets]
                 j = self.pick("Load preset", p_opts, 0, bg_draw=bg)
@@ -9029,6 +9821,13 @@ class TUI:
         if not self.parsed:
             self.flash("Choose a Stream first (press u to paste a URL or / to search).", "err")
             return
+        if self.mode == "vlc" and not find_vlc_binary():
+            self.alert(
+                "VLC not found",
+                "Install VLC in /Applications/VLC.app (or ensure 'vlc' is on your PATH),\n"
+                "or switch Mode to Proxy via URL.",
+            )
+            return
         if self.mode == "cast" and self.cast_device is None:
             dev = self.pick_cast_device()
             if not isinstance(dev, CastDevice):
@@ -9058,101 +9857,121 @@ class TUI:
         def log(message):
             logs.append(f"{time.strftime('%H:%M:%S')}  {message}")
 
-        while True:
-            base_url, item_id = self.parsed
-            target_cast = self.cast_device if self.mode == "cast" else None
-            target_ap = self.airplay_device if self.mode == "airplay" else None
-            ap_cred = (self.store.find_airplay_credential([target_ap.device_id, target_ap.host])
-                       if target_ap else "")
-            ap_creds = self.store.airplay_credentials_copy() if target_ap else {}
-            settings = replace(self.settings)
-            src = JellyfinSource(
-                base_url, item_id, settings, api_key,
-                media_source_id=self.info.media_source_id if self.info else None,
-                title=(self.info.name if self.info else self.search_summary) or None,
-                default_audio=self.info.default_audio if self.info else None,
-                info=self.info,
-                mode=self.mode,
-                cast_device=target_cast,
-                start_position_secs=start_pos,
+        lid_guard = LidSleepGuard(log=log)
+        self._active_lid_guard = lid_guard
+        if self.settings.allow_lid_close and is_macbook_with_lid():
+            ok_lid, msg_lid = lid_guard.start(
+                suspend_ui=self._suspend_curses_for_sudo,
+                resume_ui=self._resume_curses_after_sudo,
             )
-            queue_meta = self._build_queue_meta()
-            self.busy("Starting the relay…" if start_pos <= 0
-                      else f"Restarting stream at {fmt_duration(start_pos)}…")
-            try:
-                server = RelayServer(
-                    self.mode, src, log, cast_device=target_cast,
-                    airplay_device=target_ap, airplay_credential=ap_cred,
-                    airplay_credentials=ap_creds,
-                    start_position_secs=start_pos,
-                    queue_meta=queue_meta,
-                )
-            except OSError as e:
-                alt = find_free_port(settings.port) if e.errno == errno.EADDRINUSE else None
-                if alt and self.confirm(
-                    "Port in use",
-                    f"Port {settings.port} is already in use.\n\nSwitch to port {alt} and start streaming?",
-                ):
-                    self.settings.port = alt
-                    settings.port = alt
-                    src.s.port = alt
-                    self.busy(f"Starting the relay on port {alt}…")
-                    try:
-                        server = RelayServer(
-                            self.mode, src, log, cast_device=target_cast,
-                            airplay_device=target_ap, airplay_credential=ap_cred,
-                            airplay_credentials=ap_creds,
-                            start_position_secs=start_pos,
-                            queue_meta=queue_meta,
-                        )
-                    except (OSError, RuntimeError) as e2:
-                        self.alert("Can't start", str(e2))
-                        return
-                else:
-                    self.alert("Can't start", f"Port {settings.port} is unavailable ({e.strerror or e}).\n"
-                                              "Is another relay already running? Pick a different port.")
-                    return
-            except RuntimeError as e:
-                self.alert("Can't start", str(e))
-                return
-            if not src.is_reachable():
-                log(f"WARNING can't reach {base_url} - is Tailscale connected?")
-            server.start(open_browser=open_browser)
-            if start_pos > 0:
-                log(f"Relay resumed on port {settings.port} at {fmt_duration(start_pos)}")
-            else:
-                log(f"Relay started on port {settings.port}")
-            try:
-                action = self.running_screen(server, logs)
-            finally:
-                stop_msg = (
-                    "Applying new settings and resuming…"
-                    if (isinstance(action if 'action' in locals() else None, tuple)
-                        and action[0] == "restart")
-                    else ("Switching stream…"
-                          if (isinstance(action if 'action' in locals() else None, tuple)
-                              and action[0] == "switch_item")
-                          else "Stopping the stream and Jellyfin transcodes…")
-                )
-                self.busy(stop_msg)
-                server.stop()
-            if isinstance(action, tuple) and action[0] == "restart":
-                start_pos = max(0.0, float(action[1] or 0.0))
-                open_browser = False
-                continue
-            if isinstance(action, tuple) and action[0] == "switch_item":
-                target_idx = int(action[1])
-                self._select_episode_from_context(target_idx, quiet_busy=True)
-                start_pos = 0.0
-                open_browser = False
-                continue
-            break
+            if not ok_lid:
+                log(f"WARNING {msg_lid}")
+                self.settings.allow_lid_close = False
 
+        try:
+            while True:
+                base_url, item_id = self.parsed
+                target_cast = self.cast_device if self.mode == "cast" else None
+                target_ap = self.airplay_device if self.mode == "airplay" else None
+                ap_cred = (self.store.find_airplay_credential([target_ap.device_id, target_ap.host])
+                           if target_ap else "")
+                ap_creds = self.store.airplay_credentials_copy() if target_ap else {}
+                settings = replace(self.settings)
+                src = JellyfinSource(
+                    base_url, item_id, settings, api_key,
+                    media_source_id=self.info.media_source_id if self.info else None,
+                    title=(self.info.name if self.info else self.search_summary) or None,
+                    default_audio=self.info.default_audio if self.info else None,
+                    info=self.info,
+                    mode=self.mode,
+                    cast_device=target_cast,
+                    start_position_secs=start_pos,
+                )
+                queue_meta = self._build_queue_meta()
+                self.busy("Starting the relay…" if start_pos <= 0
+                          else f"Restarting stream at {fmt_duration(start_pos)}…")
+                try:
+                    server = RelayServer(
+                        self.mode, src, log, cast_device=target_cast,
+                        airplay_device=target_ap, airplay_credential=ap_cred,
+                        airplay_credentials=ap_creds,
+                        start_position_secs=start_pos,
+                        queue_meta=queue_meta,
+                    )
+                except OSError as e:
+                    alt = find_free_port(settings.port) if e.errno == errno.EADDRINUSE else None
+                    if alt and self.confirm(
+                        "Port in use",
+                        f"Port {settings.port} is already in use.\n\nSwitch to port {alt} and start streaming?",
+                    ):
+                        self.settings.port = alt
+                        settings.port = alt
+                        src.s.port = alt
+                        self.busy(f"Starting the relay on port {alt}…")
+                        try:
+                            server = RelayServer(
+                                self.mode, src, log, cast_device=target_cast,
+                                airplay_device=target_ap, airplay_credential=ap_cred,
+                                airplay_credentials=ap_creds,
+                                start_position_secs=start_pos,
+                                queue_meta=queue_meta,
+                            )
+                        except (OSError, RuntimeError) as e2:
+                            self.alert("Can't start", str(e2))
+                            return
+                    else:
+                        self.alert("Can't start", f"Port {settings.port} is unavailable ({e.strerror or e}).\n"
+                                                  "Is another relay already running? Pick a different port.")
+                        return
+                except RuntimeError as e:
+                    self.alert("Can't start", str(e))
+                    return
+                if not src.is_reachable():
+                    log(f"WARNING can't reach {base_url} - is Tailscale connected?")
+                server.start(open_browser=open_browser)
+                if start_pos > 0:
+                    log(f"Relay resumed on port {settings.port} at {fmt_duration(start_pos)}")
+                else:
+                    log(f"Relay started on port {settings.port}")
+                action = None
+                try:
+                    action = self.running_screen(server, logs)
+                finally:
+                    stop_msg = (
+                        "Applying new settings and resuming…"
+                        if (isinstance(action, tuple) and action[0] == "restart")
+                        else ("Switching stream…"
+                              if (isinstance(action, tuple) and action[0] == "switch_item")
+                              else "Stopping the stream and Jellyfin transcodes…")
+                    )
+                    self.busy(stop_msg)
+                    server.stop()
+                if isinstance(action, tuple) and action[0] == "restart":
+                    start_pos = max(0.0, float(action[1] or 0.0))
+                    open_browser = False
+                    continue
+                if isinstance(action, tuple) and action[0] == "switch_item":
+                    target_idx = int(action[1])
+                    self._select_episode_from_context(target_idx, quiet_busy=True)
+                    start_pos = 0.0
+                    open_browser = False
+                    continue
+                break
+        finally:
+            self._active_lid_guard = None
+            lid_guard.stop()
+
+        lid_note = " · MacBook lid sleep restored" if lid_guard.restored else ""
         if self.settings.buffer_mode == "disk":
-            self.flash("Stream stopped - session cache deleted. Change settings and press s to stream again.",
-                       "info")
+            self.flash(
+                f"Stream stopped - session cache deleted{lid_note}. Change settings and press s to stream again.",
+                "info",
+            )
         else:
-            self.flash("Stream stopped. Change settings and press s to stream again.", "info")
+            self.flash(
+                f"Stream stopped{lid_note}. Change settings and press s to stream again.",
+                "info",
+            )
 
     def running_screen(self, server, logs):
         self.scr.timeout(500)
@@ -9172,8 +9991,10 @@ class TUI:
 
                 cast_snap_now = server.cast_snapshot()
                 ap_snap_now = server.airplay_snapshot()
+                vlc_snap_now = server.vlc_snapshot()
                 if ((cast_snap_now and cast_snap_now.state == "PLAYING")
-                        or (ap_snap_now and ap_snap_now.state == "PLAYING")):
+                        or (ap_snap_now and ap_snap_now.state == "PLAYING")
+                        or (vlc_snap_now and vlc_snap_now.state == "PLAYING")):
                     saw_active_playback = True
 
                 if (not outro_dismissed and self.episode_context
@@ -9184,12 +10005,13 @@ class TUI:
                     reached_outro = (
                         outro_secs is not None
                         and pos is not None
-                        and pos_src in ("cast", "airplay", "browser", "hls", "file")
+                        and pos_src in ("cast", "airplay", "vlc", "browser", "hls", "file")
                         and pos >= outro_secs
                     )
                     finished = saw_active_playback and (
                         (cast_snap_now is not None and cast_snap_now.state == "IDLE (FINISHED)")
                         or (ap_snap_now is not None and ap_snap_now.state == "Stopped")
+                        or (vlc_snap_now is not None and vlc_snap_now.state == "Stopped")
                     )
                     if reached_outro or finished:
                         self.scr.timeout(-1)
@@ -9222,6 +10044,12 @@ class TUI:
                         self.scr.timeout(500)
                     if res:
                         return res
+                elif ch in ("w", "W") and is_macbook_with_lid() and self._active_lid_guard is not None:
+                    self.scr.timeout(-1)
+                    try:
+                        self._set_live_lid_awake(not self._active_lid_guard.active, server)
+                    finally:
+                        self.scr.timeout(500)
                 elif ch in ("a", "A"):
                     self.scr.timeout(-1)
                     try:
@@ -9267,7 +10095,10 @@ class TUI:
                     else:
                         server.log("WARNING couldn't copy URL to clipboard")
                 elif ch in ("v", "V"):
-                    if open_in_vlc(server.local_base):
+                    if server.mode == "vlc" or server.vlc_session is not None:
+                        pos_v, _ = server.estimated_playback_position()
+                        server.start_vlc(start_position_secs=max(0.0, pos_v or 0.0))
+                    elif open_in_vlc(server.local_base):
                         server.log(f"Opened {server.local_base} in VLC")
                     else:
                         server.log("WARNING VLC.app not found in /Applications")
@@ -9344,6 +10175,17 @@ class TUI:
                         server.airplay_session.adjust_volume(0.10)
                     elif ch in ("-", "_"):
                         server.airplay_session.adjust_volume(-0.10)
+                elif server.vlc_session is not None:
+                    if ch in (" ", "p", "P"):
+                        server.vlc_session.toggle_pause()
+                    elif ch == curses.KEY_LEFT:
+                        server.vlc_session.seek_relative(-15)
+                    elif ch == curses.KEY_RIGHT:
+                        server.vlc_session.seek_relative(15)
+                    elif ch in ("+", "="):
+                        server.vlc_session.adjust_volume(0.10)
+                    elif ch in ("-", "_"):
+                        server.vlc_session.adjust_volume(-0.10)
         finally:
             self.scr.timeout(-1)
 
@@ -9351,7 +10193,9 @@ class TUI:
         scr = self.scr
         scr.erase()
         h, w = scr.getmaxyx()
-        self._header("● STREAMING")
+        lid_guard = self._active_lid_guard
+        hdr_right = "● STREAMING · LID AWAKE" if (lid_guard and lid_guard.active) else "● STREAMING"
+        self._header(hdr_right)
         s = server.src.s
         y = 2
         sub_suffix = ""
@@ -9369,6 +10213,12 @@ class TUI:
             ("Audio", f"{self.audio_label()}  ·  {s.audio_summary()}"),
             ("Subtitles", self.sub_label() + sub_suffix),
         ]
+        if lid_guard and lid_guard.active:
+            info_rows.append((
+                "Lid sleep",
+                "Disabled — safe to close MacBook lid (auto-restores on stop)"
+                if lid_guard.managed else "Already disabled externally",
+            ))
         if self.episode_context and self.episode_context.get("episodes"):
             q_kind = "Playlist" if self.episode_context.get("kind") == "playlist" else "Episode"
             q_idx = self.episode_context["index"] + 1
@@ -9382,10 +10232,11 @@ class TUI:
             info_rows.append(("Up Next", "  ·  ".join(q_parts)))
         for label, value in info_rows:
             put(scr, y, 2, label, self.a("dim"))
-            put(scr, y, 2 + LABEL_W, ell(value, w - 4 - LABEL_W))
+            val_attr = self.a("ok") if label == "Lid sleep" else 0
+            put(scr, y, 2 + LABEL_W, ell(value, w - 4 - LABEL_W), val_attr)
             y += 1
         y += 1
-        put(scr, y, 2, "OPEN ON YOUR TV", self.a("title"))
+        put(scr, y, 2, "PLAYBACK" if server.mode == "vlc" else "OPEN ON YOUR TV", self.a("title"))
         y += 1
         for label, url in server.endpoints():
             put(scr, y, 4, label, self.a("dim"))
@@ -9395,14 +10246,15 @@ class TUI:
             put(scr, y, 4, ell("Safari opened the player - click the AirPlay icon (or 'AirPlay to "
                                "TV') and pick your TV.", w - 6), self.a("warn"))
             y += 1
-        if not server.lan_ip:
+        if not server.lan_ip and server.mode != "vlc":
             put(scr, y, 4, ell("Couldn't detect this Mac's Wi-Fi IP - find it with: "
                                "ipconfig getifaddr en0", w - 6), self.a("warn"))
             y += 1
 
-        # Google Cast status
+        # Google Cast / AirPlay / Direct VLC status
         cast_snap = server.cast_snapshot()
         ap_snap = server.airplay_snapshot()
+        vlc_snap = server.vlc_snapshot()
         if cast_snap is not None:
             if h >= 28:
                 y += 1
@@ -9459,11 +10311,37 @@ class TUI:
             if ap_snap.error:
                 put(scr, y, 4, ell(ap_snap.error, w - 6), self.a("err"))
                 y += 1
+        elif vlc_snap is not None:
+            if h >= 28:
+                y += 1
+            put(scr, y, 2, "VLC PLAYER", self.a("title"))
+            try:
+                scr.hline(y, 13, curses.ACS_HLINE, max(0, w - 15))
+            except curses.error:
+                pass
+            y += 1
+            v_parts = ["VLC", vlc_snap.state]
+            if vlc_snap.current_time is not None and vlc_snap.duration:
+                v_parts.append(f"{fmt_duration(vlc_snap.current_time)} / {fmt_duration(vlc_snap.duration)}")
+            elif vlc_snap.current_time is not None:
+                v_parts.append(fmt_duration(vlc_snap.current_time))
+            if vlc_snap.volume is not None:
+                v_parts.append(f"Vol {int(round(vlc_snap.volume * 100))}%")
+            v_attr = (self.a("ok") if vlc_snap.state == "PLAYING"
+                      else self.a("err") if vlc_snap.state == "Error"
+                      else self.a("warn") if vlc_snap.state in ("PAUSED", "Stopped", "Starting")
+                      else curses.A_NORMAL)
+            put(scr, y, 4, ell("  ·  ".join(v_parts), w - 6), v_attr)
+            y += 1
+            if vlc_snap.error:
+                put(scr, y, 4, ell(vlc_snap.error, w - 6), self.a("err"))
+                y += 1
 
         # Disk buffer telemetry
         snap = server.buffer_snapshot()
         if snap is not None:
-            if h >= (31 if (cast_snap is not None or ap_snap is not None) else 27):
+            has_player_panel = (cast_snap is not None or ap_snap is not None or vlc_snap is not None)
+            if h >= (31 if has_player_panel else 27):
                 y += 1
             put(scr, y, 2, "DISK BUFFER", self.a("title"))
             try:
@@ -9556,12 +10434,17 @@ class TUI:
         q_hint = ""
         if self.episode_context and self.episode_context.get("episodes"):
             q_hint = "  n/N/l list" if self.episode_context.get("kind") == "playlist" else "  n/N/l ep"
+        lid_hint = ""
+        if is_macbook_with_lid():
+            lid_hint = "  w lid:ON" if (lid_guard and lid_guard.active) else "  w lid"
         if cast_snap is not None:
-            footer = f"Space play/pause  ←→ ±15s  +- vol  m mute  e edit  a audio  t subs{q_hint}  g Cast  q stop"
+            footer = f"Space play/pause  ←→ ±15s  +- vol  m mute  e edit  a audio  t subs{q_hint}{lid_hint}  g Cast  q stop"
         elif ap_snap is not None:
-            footer = f"Space play/pause  ←→ ±15s  +- vol  e edit  a audio  t subs{q_hint}  r AirPlay  o Safari  q stop"
+            footer = f"Space play/pause  ←→ ±15s  +- vol  e edit  a audio  t subs{q_hint}{lid_hint}  r AirPlay  o Safari  q stop"
+        elif vlc_snap is not None:
+            footer = f"Space play/pause  ←→ ±15s  +- vol  e edit  a audio  t subs{q_hint}{lid_hint}  v reopen VLC  q stop"
         else:
-            footer = f"e edit  a audio  t subs{q_hint}  c copy  v VLC  o Safari  g Cast  r AirPlay  q stop"
+            footer = f"e edit  a audio  t subs{q_hint}{lid_hint}  c copy  v VLC  o Safari  g Cast  r AirPlay  q stop"
         put(scr, h - 1, 1, ell(footer, w - 2), self.a("dim"))
         scr.noutrefresh()
         curses.doupdate()
@@ -9821,6 +10704,9 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
                  airplay_device: Optional[AirPlayDevice] = None) -> None:
     for warning in store.warnings:
         print(f"Warning (presets.json): {warning}", file=sys.stderr)
+    if mode == "vlc" and not find_vlc_binary():
+        sys.exit("Error: VLC not found in /Applications/VLC.app (or on PATH). "
+                 "Install VLC or use --mode url.")
     base_url, item_id = parsed
     info = None
     try:
@@ -9842,6 +10728,16 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     def log(message):
         sys.stderr.write(f"  {time.strftime('%H:%M:%S')}  {message}\n")
 
+    lid_guard = LidSleepGuard(log=log)
+    if settings.allow_lid_close:
+        if not is_macbook_with_lid():
+            print("Note: --allow-lid-close ignored (this Mac does not have a built-in lid).",
+                  file=sys.stderr)
+        else:
+            ok_lid, msg_lid = lid_guard.start()
+            if not ok_lid:
+                print(f"Warning: {msg_lid}", file=sys.stderr)
+
     ap_cred = (store.find_airplay_credential([airplay_device.device_id, airplay_device.host])
                if airplay_device else "")
     ap_creds = store.airplay_credentials_copy() if airplay_device else {}
@@ -9850,9 +10746,11 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
                              airplay_device=airplay_device, airplay_credential=ap_cred,
                              airplay_credentials=ap_creds)
     except OSError as e:
+        lid_guard.stop()
         sys.exit(f"Error: can't listen on port {settings.port} ({e.strerror or e}). "
                  "Is another relay already running? Try --port.")
     except RuntimeError as e:
+        lid_guard.stop()
         sys.exit(f"Error: {e}")
     print(f"\nRelaying (Video: {server.video_summary} · Audio: {settings.audio_summary()}) "
           f"on port {settings.port}")
@@ -9861,6 +10759,8 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     if src.video:
         print(f"  Source video     : {src.video.describe()}")
     print(f"  Buffer           : {settings.buffer_summary()}")
+    if lid_guard.active:
+        print("  Lid-closed sleep : Disabled (auto-restores on stop)")
     if mode == "cast" or (mode == "airplay" and airplay_device is not None):
         cp_label = ("— (Live proxy)" if settings.buffer_mode != "disk"
                     else fmt_cast_prebuffer(settings.cast_prebuffer_secs))
@@ -9890,7 +10790,9 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
     print()
     for label, url in server.endpoints():
         print(f"  {label:<17}: {url}")
-    if mode == "airplay":
+    if mode == "vlc":
+        print("\n  Opening stream directly in VLC...")
+    elif mode == "airplay":
         if airplay_device is not None:
             print(f"\n  Sending HLS stream via AirPlay to {airplay_device.display_label()}...")
         else:
@@ -9907,6 +10809,8 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
         print("\nStopping transcodes on Jellyfin...")
     finally:
         server.stop()
+        if lid_guard.stop():
+            print("MacBook lid-closed sleep restored.")
         if settings.buffer_mode == "disk":
             print("Session cache deleted.")
         print("Stopped.")
@@ -9915,11 +10819,13 @@ def run_headless(mode: str, parsed, settings: StreamSettings, store: PresetStore
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=APP_NAME,
-        description="Relay a Jellyfin video to a TV via URL (VLC / web browser), AirPlay, or Google Cast.",
+        description="Relay a Jellyfin video via URL, direct VLC playback, AirPlay, or Google Cast.",
         epilog="Run without arguments for the full-screen TUI.")
     p.add_argument("url", nargs="?", help="Jellyfin stream URL - runs headless (no TUI)")
-    p.add_argument("--mode", choices=("url", "airplay", "cast"), default=None,
-                   help="streaming mode (default: url, or cast/airplay when device flag is set)")
+    p.add_argument("--mode", choices=("url", "vlc", "airplay", "cast"), default=None,
+                   help="streaming mode (default: url, or vlc/cast/airplay when target flag is set)")
+    p.add_argument("--vlc", action="store_true",
+                   help="open and play the stream directly in VLC (implies --mode vlc)")
     p.add_argument("--cast-device", metavar="NAME_OR_IP",
                    help="Google Cast device name or IP[:port] (implies --mode cast)")
     p.add_argument("--airplay-device", metavar="NAME_OR_IP",
@@ -9950,6 +10856,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="0 = full video (default)")
     p.add_argument("--download-limit", type=_argtype(parse_download_limit), metavar="MBPS",
                    help="0 = unlimited (default)")
+    p.add_argument("--allow-lid-close", "--lid-awake", dest="allow_lid_close",
+                   action="store_true", default=None,
+                   help="keep a MacBook awake with the lid closed while streaming (prompts once for sudo; auto-restores)")
     p.add_argument("--audio-track", type=int, metavar="INDEX",
                    help="audio stream index (see --tracks)")
     p.add_argument("--subtitle-track", type=int, metavar="INDEX",
@@ -10049,6 +10958,7 @@ def main() -> None:
                         ("buffer_ahead_mins", args.buffer_ahead),
                         ("cast_prebuffer_secs", args.cast_prebuffer),
                         ("download_limit_bps", args.download_limit),
+                        ("allow_lid_close", args.allow_lid_close),
                         ("audio_index", args.audio_track),
                         ("subtitle_index", args.subtitle_track)):
         if value is not None:
@@ -10061,7 +10971,9 @@ def main() -> None:
                   "(use --codec direct to preserve HDR).", file=sys.stderr)
         settings.dynamic_range = "sdr"
 
-    mode = args.mode or ("cast" if args.cast_device else ("airplay" if args.airplay_device else "url"))
+    mode = args.mode or (
+        "vlc" if args.vlc else ("cast" if args.cast_device else ("airplay" if args.airplay_device else "url"))
+    )
 
     if args.tracks or args.url:
         if not args.url:
