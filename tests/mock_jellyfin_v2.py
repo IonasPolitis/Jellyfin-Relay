@@ -111,6 +111,7 @@ EPISODE2_MEDIA_STREAMS = [
         "Index": 4,
         "Codec": "ass",
         "Language": "eng",
+        "Title": "Full Subtitles (CR)",
         "IsTextSubtitleStream": True,
         "DisplayTitle": "English - ASS",
         "IsForced": False,
@@ -242,6 +243,14 @@ EPISODE2 = {
             "Name": "Test Show S02E07",
             "DefaultAudioStreamIndex": 1,
             "MediaStreams": EPISODE2_MEDIA_STREAMS,
+            "MediaAttachments": [
+                {
+                    "Index": 5,
+                    "FileName": "AnimeFont.ttf",
+                    "MimeType": "application/x-truetype-font",
+                    "DeliveryUrl": f"/Videos/{EPISODE2_ID}/{EPISODE2_ID}/Attachments/5",
+                }
+            ],
         }
     ],
 }
@@ -574,11 +583,19 @@ class MockJellyfinV2(BaseHTTPRequestHandler):
             chosen = dict(ITEMS_BY_ID.get(iid, ITEM))
             chosen["UserData"] = _get_user_data(uid, iid)
             self._send_json(200, chosen, send_body)
+        elif "/Attachments/" in path:
+            self._send(200, b"\x00\x01\x00\x00DUMMYTTF" * 8, "application/x-truetype-font", send_body)
         elif path.endswith(".vtt"):
             vtt = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nSample HDR Subtitle\n"
             if os.environ.get("MOCK_VTT_BOM") == "1":
                 vtt = b"\xef\xbb\xbf" + vtt
             self._send(200, vtt, "text/vtt", send_body)
+        elif path.endswith(".srt"):
+            srt = (
+                "1\n00:00:00,500 --> 00:00:01,500\nEarly SRT Subtitle\n\n"
+                "2\n00:00:03,000 --> 00:00:05,000\nSample SRT Subtitle\n"
+            ).encode("utf-8")
+            self._send(200, srt, "text/plain; charset=utf-8", send_body)
         elif path.endswith(".ass"):
             ass = (
                 "[Script Info]\n"
@@ -588,7 +605,8 @@ class MockJellyfinV2(BaseHTTPRequestHandler):
                 "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
                 "[Events]\n"
                 "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-                "Dialogue: 0,0:00:00.00,0:00:01.50,Default,,0,0,0,,Sample ASS Subtitle\n"
+                "Dialogue: 0,0:00:00.50,0:00:01.50,Default,,0,0,0,,Early ASS Subtitle\n"
+                "Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,Sample ASS Subtitle\n"
             ).encode("utf-8")
             self._send(200, ass, "text/x-ssa", send_body)
         elif path.endswith("/subtitles.m3u8"):

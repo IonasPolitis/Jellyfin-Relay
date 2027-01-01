@@ -955,8 +955,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.17'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.17",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.17.1'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.17.1",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -1214,9 +1214,14 @@ def main():
         # ================================================================
         # 8) Disk-Backed Download-Ahead Buffer (v2.4)
         # ================================================================
-        # 8a) Eager prefetch + completion release + VLC titled M3U -> HLS master.m3u8
+        # 8a) Lazy HLS prefetch in URL mode (MKV-first VLC M3U -> /media/<Title>.mkv) + completion release
         clear_log()
         p8a = start_relay([URL_NO_KEY, "--port", "18080"], home_key)
+        st_vlc_8a, _, body_vlc_8a = fetch("http://127.0.0.1:18080/", ua="VLC/3.0.24")
+        txt_vlc_8a = body_vlc_8a.decode("utf-8", errors="replace")
+        target_vlc_8a = parse_m3u_target(body_vlc_8a)
+        # Trigger lazy DiskHlsBuffer as a TV browser / HLS client would.
+        fetch(f"http://127.0.0.1:18080{MASTER_PATH}")
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             if count_log("/hls1/main/39.ts") >= 1 and count_log("DELETE /Videos/ActiveEncodings") >= 2:
@@ -1232,16 +1237,13 @@ def main():
             for m in [re.search(r"PORT=(\d+)", l)]
             if m
         }
-        st_vlc_8a, _, body_vlc_8a = fetch("http://127.0.0.1:18080/", ua="VLC/3.0.24")
-        txt_vlc_8a = body_vlc_8a.decode("utf-8", errors="replace")
-        target_vlc_8a = parse_m3u_target(body_vlc_8a)
         check(
-            "8a) Eager HLS prefetch caches 40 segments with no client, releases Jellyfin, VLC / -> titled M3U to master.m3u8",
+            "8a) URL mode VLC / -> MKV M3U; browser HLS prefetch caches 40 segments and releases Jellyfin",
             len(cached_8a) == 40 and dels_8a >= 2
             and st_vlc_8a == 200
             and "#PLAYLIST:Test Movie (2023)" in txt_vlc_8a
             and "#EXTINF:7200,Test Movie (2023)" in txt_vlc_8a
-            and target_vlc_8a.endswith(MASTER_PATH),
+            and target_vlc_8a.endswith("/media/Test%20Movie%20%282023%29.mkv"),
             f"cached={len(cached_8a)}, dels={dels_8a}, st_vlc={st_vlc_8a}, target={target_vlc_8a!r}",
         )
 
@@ -1340,9 +1342,9 @@ def main():
         # 8e) Buffer-ahead cap (1 min = 30 segments of 2s)
         clear_log()
         p8e = start_relay([URL_NO_KEY, "--port", "18080", "--buffer-ahead", "1"], home_key)
+        fetch(f"http://127.0.0.1:18080{MASTER_PATH}")
         time.sleep(3.0)
         fetched_before = count_log("/hls1/main/")
-        fetch(f"http://127.0.0.1:18080{MASTER_PATH}")
         fetch(f"http://127.0.0.1:18080/Videos/{ITEM_ID}/cached-hls/seg_00020.ts")
         deadline = time.monotonic() + 4.0
         while time.monotonic() < deadline and count_log("/hls1/main/") < 40:
@@ -1687,12 +1689,12 @@ def main():
             lines_5e = read_log()
             sdirs_5e = session_dirs(home_tui)
             check(
-                "5e) Streams searched episode with DISK BUFFER, LIVE BITRATE, VLC titled M3U (en-dash), and AirPlay title",
+                "5e) Streams searched episode with DISK BUFFER, LIVE BITRATE, VLC MKV M3U (en-dash), lazy HLS on /player, and AirPlay title",
                 ok5e_ui and ok5e_port
                 and st_v == 200
                 and "#PLAYLIST:Test Show \u2013 S02E06 Finale" in txt_v
                 and "#EXTINF:3000,Test Show \u2013 S02E06 Finale" in txt_v
-                and target_v.endswith(f"/Videos/{EPISODE_ID}/master.m3u8")
+                and target_v.endswith("/media/Test%20Show%20-%20S02E06%20Finale.mkv")
                 and st_pl == 200 and "<title>Test Show - S02E06 Finale</title>" in html_pl
                 and any(f"/Videos/{EPISODE_ID}/hls1/main/" in l for l in lines_5e)
                 and bool(sdirs_5e)
@@ -3430,20 +3432,24 @@ def main():
             os.write(m14_fd, b"\r")
             ok14_sub1 = w14(["English - SUBRIP"], 5.0)
 
-            # Start streaming EP1 -> verify Jellyfin receives audioStreamIndex=2, subtitleStreamIndex=3, maxHeight=1080
+            # Start streaming EP1 -> trigger lazy HLS in URL mode & verify audioStreamIndex=2, subtitleStreamIndex=3, maxHeight=1080
+            def _fetch_master_log(iid: str, timeout: float = 10.0) -> str:
+                dl = time.monotonic() + timeout
+                while time.monotonic() < dl:
+                    try:
+                        fetch(f"http://127.0.0.1:18114/Videos/{iid}/master.m3u8", timeout=2.0)
+                    except Exception:
+                        pass
+                    for ln in read_log():
+                        if f"/Videos/{iid}/master.m3u8" in ln:
+                            return ln
+                    time.sleep(0.1)
+                return ""
+
             clear_log()
             os.write(m14_fd, b"s")
             w14(["STREAMING", "S02E06 Finale"], 10.0, all_req=True)
-            dl_e1 = time.monotonic() + 8.0
-            ep1_line = ""
-            while time.monotonic() < dl_e1:
-                for l in read_log():
-                    if f"/Videos/{EPISODE_ID}/master.m3u8" in l:
-                        ep1_line = l
-                        break
-                if ep1_line:
-                    break
-                time.sleep(0.05)
+            ep1_line = _fetch_master_log(EPISODE_ID)
             ok14_s1 = (
                 "audioStreamIndex=2" in ep1_line
                 and "subtitleStreamIndex=3" in ep1_line
@@ -3451,18 +3457,11 @@ def main():
             )
 
             # Press 'n' LIVE -> switches to S02E07 Epilogue -> preserves Audio #2, smart-matches Sub #4 ASS & keeps 1080p!
+            mk_e2 = len(s14())
             clear_log()
             os.write(m14_fd, b"n")
-            dl_e2 = time.monotonic() + 10.0
-            ep2_line = ""
-            while time.monotonic() < dl_e2:
-                for l in read_log():
-                    if f"/Videos/{EPISODE2_ID}/master.m3u8" in l:
-                        ep2_line = l
-                        break
-                if ep2_line:
-                    break
-                time.sleep(0.05)
+            w14(["S02E07 Epilogue"], 10.0, since=mk_e2)
+            ep2_line = _fetch_master_log(EPISODE2_ID)
             ok14_ep2 = (
                 "audioStreamIndex=2" in ep2_line
                 and "subtitleStreamIndex=4" in ep2_line
@@ -3470,18 +3469,11 @@ def main():
             )
 
             # Press 'N' LIVE -> back to S02E06 Finale -> smart-matches Sub #3 English - SUBRIP & keeps Audio #2 + 1080p!
+            mk_eb = len(s14())
             clear_log()
             os.write(m14_fd, b"N")
-            dl_eb = time.monotonic() + 10.0
-            epb_line = ""
-            while time.monotonic() < dl_eb:
-                for l in read_log():
-                    if f"/Videos/{EPISODE_ID}/master.m3u8" in l:
-                        epb_line = l
-                        break
-                if epb_line:
-                    break
-                time.sleep(0.05)
+            w14(["S02E06 Finale"], 10.0, since=mk_eb)
+            epb_line = _fetch_master_log(EPISODE_ID)
             ok14_back = (
                 "audioStreamIndex=2" in epb_line
                 and "subtitleStreamIndex=3" in epb_line
@@ -3502,18 +3494,11 @@ def main():
             mk_off = len(s14())
             os.write(m14_fd, b"n")
             ok14_off_load = w14(['Loaded "Test Show - S02E07 Epilogue"'], 8.0, since=mk_off)
+            mk_offs = len(s14())
             clear_log()
             os.write(m14_fd, b"s")
-            dl_off = time.monotonic() + 8.0
-            off_line = ""
-            while time.monotonic() < dl_off:
-                for l in read_log():
-                    if f"/Videos/{EPISODE2_ID}/master.m3u8" in l:
-                        off_line = l
-                        break
-                if off_line:
-                    break
-                time.sleep(0.05)
+            w14(["STREAMING", "S02E07 Epilogue"], 10.0, all_req=True, since=mk_offs)
+            off_line = _fetch_master_log(EPISODE2_ID)
             ok14_off_kept = (
                 "audioStreamIndex=2" in off_line
                 and "subtitleStreamIndex=" not in off_line
@@ -3556,10 +3541,12 @@ def main():
                 self.lock = threading.Lock()
                 self.commands: list[tuple[str, str]] = []
                 self.state = "playing"
+                self.fullscreen = False
                 self.time_secs = 40.0
                 self.length = 7200.0
                 self.volume = 256
                 self.auth_failures = 0
+                self.categories: Optional[dict] = None
                 outer = self
 
                 class Handler(BaseHTTPRequestHandler):
@@ -3583,18 +3570,28 @@ def main():
                                 outer.commands.append((cmd, val))
                             if cmd == "pl_pause":
                                 outer.state = "paused" if outer.state == "playing" else "playing"
+                            elif cmd == "pl_forcepause":
+                                outer.state = "paused"
+                            elif cmd == "pl_forceresume":
+                                outer.state = "playing"
                             elif cmd == "pl_stop":
                                 outer.state = "stopped"
+                            elif cmd == "fullscreen":
+                                outer.fullscreen = not outer.fullscreen
                             elif cmd == "seek" and val:
                                 outer.time_secs = max(0.0, outer.time_secs + float(val))
                             elif cmd == "volume" and val:
                                 outer.volume = max(0, outer.volume + int(float(val)))
-                            body = json.dumps({
+                            payload = {
                                 "state": outer.state,
+                                "fullscreen": outer.fullscreen,
                                 "time": outer.time_secs,
                                 "length": outer.length,
                                 "volume": outer.volume,
-                            }).encode("utf-8")
+                            }
+                            if outer.categories is not None:
+                                payload["information"] = {"category": outer.categories}
+                            body = json.dumps(payload).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(body)))
@@ -3678,7 +3675,9 @@ def main():
             src_v2 = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_v2, "VLCKEY2",
                                            title="Test Movie (2023)", mode="vlc")
             srv_v2 = jf_mod.RelayServer("vlc", src_v2, lambda _m: None, vlc_binary=str(fake_vlc))
+            v2_has_mkv = srv_v2.mkv_buffer is not None
             v2_eager = srv_v2._eager_hls
+            v2_eager_mkv = srv_v2._eager_mkv
             v2_url = srv_v2.vlc_stream_url()
             srv_v2.stop()
 
@@ -3721,10 +3720,11 @@ def main():
             and any(c == "volume" and v == "+26" for c, v in v1_cmds)
             and any(c == "pl_stop" for c, _ in v1_cmds)
             and v1_auth_fail == 0 and v1_proc_dead
-            and v2_notes == [] and v2_eager is True and v2_url.endswith(MASTER_PATH)
+            and v2_notes == [] and v2_has_mkv is True and v2_eager is False and v2_eager_mkv is True
+            and v2_url.endswith("/media/Test%20Movie%20%282023%29.mkv")
             and "--start-time" not in v3_argv and v3_src == "vlc" and v3_pos is not None and v3_pos >= 55.0,
             f"v1=({v1_eager_hls},{v1_url},{v1_snap},{v1_pos}/{v1_src},{v1_argv},{v1_cmds},{v1_proc_dead}), "
-            f"v2=({v2_notes},{v2_eager},{v2_url}), v3=({v3_argv},{v3_pos}/{v3_src})",
+            f"v2=({v2_notes},{v2_has_mkv},{v2_eager},{v2_eager_mkv},{v2_url}), v3=({v3_argv},{v3_pos}/{v3_src})",
         )
 
         # 14d) CLI --help & parser expose --vlc, --mode vlc, and --allow-lid-close / --lid-awake
@@ -4339,7 +4339,7 @@ def main():
         # 18a) Pure unit tests for HLS master normalization, WebVTT cleanup/TS-map, shifting & playlist
         sub_eng_forced = jf_mod.Track(
             index=3, label="English - SUBRIP", codec="subrip",
-            is_text=True, language="eng", is_forced=True,
+            is_text=True, language="eng", is_forced=True, title="Signs & Songs",
         )
         sub_pgs = jf_mod.Track(
             index=4, label="English - PGSSUB", codec="pgssub",
@@ -4361,25 +4361,67 @@ def main():
         vtt_bom = b"\xef\xbb\xbfWEBVTT\n\n00:00:05.000 --> 00:00:08.500\nHello\n\n00:00:15.000 --> 00:00:18.000\nWorld\n"
         vtt_clean = jf_mod.clean_webvtt_bytes(vtt_bom, add_ts_map=False)
         vtt_ts = jf_mod.clean_webvtt_bytes(vtt_bom, add_ts_map=True)
+        vtt_ts_126k = jf_mod.clean_webvtt_bytes(vtt_bom, add_ts_map=True, mpegts_pts=126000)
         vtt_ts_idem = jf_mod.clean_webvtt_bytes(vtt_ts, add_ts_map=True)
         vtt_shifted = jf_mod.shift_webvtt_bytes(vtt_bom, 10.0)
         sub_pl_ts = jf_mod.render_hls_subtitle_playlist(7200.4, "subtitles-hls.vtt").decode("utf-8")
+
+        tl_prepend = jf_mod._track_label({
+            "Title": "Signs & Songs", "DisplayTitle": "English - ASS",
+            "Language": "eng", "Codec": "ass",
+        })
+        tl_nodup = jf_mod._track_label({
+            "Title": "English", "DisplayTitle": "English - ASS",
+            "Language": "eng", "Codec": "ass",
+        })
+        ass_raw = (
+            b"\xef\xbb\xbf[Script Info]\nTitle: Default Aegisub file\nScriptType: v4.00+\n\n"
+            b"[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            b"Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Dropped\n"
+            b"Dialogue: 0,0:00:03.50,0:00:06.25,Default,,0,0,0,,{\\b1}Kept{\\b0}\n"
+        )
+        ass_prep = jf_mod.prepare_ass_bytes(ass_raw, title="Full Subtitles (CR)", offset_secs=2.5).decode("utf-8")
+        ts_pts_ok = False
+        ts_none_ok = (jf_mod.detect_mpegts_start_pts(b"NOT_MPEGTS_DATA" * 40) is None)
+        if shutil.which("ffmpeg"):
+            with tempfile.TemporaryDirectory() as td_ts:
+                tdp = Path(td_ts)
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=160x90:d=2:r=24",
+                    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=2",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                    "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+                    "-hls_segment_filename", str(tdp / "seg_%03d.ts"), str(tdp / "index.m3u8"),
+                ], check=True)
+                det_pts = jf_mod.detect_mpegts_start_pts((tdp / "seg_000.ts").read_bytes())
+                ts_pts_ok = (det_pts == 126000)
+        else:
+            ts_pts_ok = True
         check(
-            "18a) Soft-subtitle helpers rewrite DEFAULT=NO, inject missing TYPE=SUBTITLES, strip sidecar/bitmap & clean/shift VTT",
+            "18a) Soft-subtitle helpers rewrite DEFAULT=NO/NAME, track labels, MPEG-TS PTS/X-TIMESTAMP-MAP, ASS prep/shift & VTT cleanup",
             "DEFAULT=YES" in m_norm and "AUTOSELECT=YES" in m_norm and 'URI="subtitles.m3u8"' in m_norm
+            and 'NAME="Signs & Songs"' in m_norm and 'LANGUAGE="eng"' in m_norm and "FORCED=YES" in m_norm
             and 'SUBTITLES="s1"' in m_norm
-            and 'TYPE=SUBTITLES,GROUP-ID="subs"' in m_inj and 'LANGUAGE="eng"' in m_inj
-            and "FORCED=YES" in m_inj and 'SUBTITLES="subs"' in m_inj
+            and 'TYPE=SUBTITLES,GROUP-ID="subs"' in m_inj and 'NAME="Signs & Songs"' in m_inj
+            and 'LANGUAGE="eng"' in m_inj and "FORCED=YES" in m_inj and 'SUBTITLES="subs"' in m_inj
             and "TYPE=SUBTITLES" not in m_strip and "SUBTITLES=" not in m_strip
             and "TYPE=SUBTITLES" not in m_drop_bmp and "SUBTITLES=" not in m_drop_bmp
             and not vtt_clean.startswith(b"\xef\xbb\xbf") and b"X-TIMESTAMP-MAP" not in vtt_clean
             and b"X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0" in vtt_ts
+            and b"X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:126000" in vtt_ts_126k
             and vtt_ts_idem.count(b"X-TIMESTAMP-MAP") == 1
             and b"Hello" not in vtt_shifted
             and b"00:00:05.000 --> 00:00:08.000" in vtt_shifted and b"World" in vtt_shifted
             and "#EXT-X-TARGETDURATION:7200" in sub_pl_ts and "subtitles-hls.vtt" in sub_pl_ts
-            and "#EXT-X-ENDLIST" in sub_pl_ts,
-            f"m_norm={m_norm!r}, m_inj={m_inj!r}, m_strip={m_strip!r}, vtt_ts={vtt_ts!r}, shifted={vtt_shifted!r}",
+            and "#EXT-X-ENDLIST" in sub_pl_ts
+            and tl_prepend == "Signs & Songs - English - ASS"
+            and tl_nodup == "English - ASS"
+            and "Title: Full Subtitles (CR)" in ass_prep
+            and "Dropped" not in ass_prep
+            and "Dialogue: 0,0:00:01.00,0:00:03.75,Default,,0,0,0,,{\\b1}Kept{\\b0}" in ass_prep
+            and ts_pts_ok and ts_none_ok,
+            f"m_norm={m_norm!r}, tl=({tl_prepend!r},{tl_nodup!r}), ass={ass_prep!r}, ts=({ts_pts_ok},{ts_none_ok})",
         )
 
         # 18b) Transcoded H.264 + text subtitle #3: never Encode, injects missing master subs, TS X-TIMESTAMP-MAP, ?sub=sidecar & player flag
@@ -4585,24 +4627,62 @@ def main():
             srv_18e3 = jf_mod.RelayServer("vlc", src_18e3, lambda _m: None, vlc_binary=str(fake_vlc_18e))
             av3, _, cl3 = run_vlc_case(srv_18e3)
 
-            # Transcoded disk HLS + text sub #3 -> --sub-file <vtt> + ?sub=sidecar (no --sub-track -1)
+            # Transcoded disk + SRT text sub #3 in Direct VLC -> Jellyfin MKV embed directly (local remux disabled)
             s_18e4 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac",
                                            subtitle_index=3, port=18134, buffer_mode="disk")
             src_18e4 = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_18e4, "V18E4",
                                              title="Sub HLS", default_audio=info_18c.default_audio,
                                              info=info_18c, mode="vlc")
             srv_18e4 = jf_mod.RelayServer("vlc", src_18e4, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+            has_srt_remux_4 = srv_18e4.ass_remux is not None
+            has_mkv_buf_4 = srv_18e4.mkv_buffer is not None
             av4, sf4_ok, cl4 = run_vlc_case(srv_18e4)
 
-            # 18g) Direct VLC ASS sidecar (Direct Video + transcoded audio HLS) vs burned-in ASS (Transcoded Video + auto)
+            orig_find_ff = jf_mod.find_ffmpeg
+            try:
+                jf_mod.find_ffmpeg = lambda: None
+                s_18e4_fb = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac",
+                                                  subtitle_index=3, port=18146, buffer_mode="disk")
+                src_18e4_fb = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_18e4_fb, "V18E4FB",
+                                                    title="Sub HLS NoFF", default_audio=info_18c.default_audio,
+                                                    info=info_18c, mode="vlc")
+                srv_18e4_fb = jf_mod.RelayServer("vlc", src_18e4_fb, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+                fb_has_mkv = srv_18e4_fb.mkv_buffer is not None
+                cfg_18e4_fb = srv_18e4_fb.vlc_subtitle_config()
+                srv_18e4_fb.stop()
+            finally:
+                jf_mod.find_ffmpeg = orig_find_ff
+
+            # External SRT sub on Direct MKV -> downloads named --sub-file (temp dir cleaned on stop)
+            ext_sub_18e5 = jf_mod.Track(
+                index=9, label="Director Notes", title="Director Notes",
+                codec="subrip", is_external=True, is_text=True, language="eng",
+            )
+            info_18e5 = jf_mod.ItemInfo(
+                info_18c.name, info_18c.media_source_id, info_18c.audio,
+                list(info_18c.subtitles) + [ext_sub_18e5], info_18c.default_audio,
+                video=info_18c.video, runtime_seconds=info_18c.runtime_seconds,
+            )
+            s_18e5 = jf_mod.StreamSettings(video_codec="direct", audio_codec="direct",
+                                           subtitle_index=9, port=18135, buffer_mode="disk")
+            src_18e5 = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_18e5, "V18E5",
+                                             title="Sub Ext", default_audio=info_18e5.default_audio,
+                                             info=info_18e5, mode="vlc")
+            srv_18e5 = jf_mod.RelayServer("vlc", src_18e5, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+            av5_ext, sf5_ext_ok, cl5_ext = run_vlc_case(srv_18e5)
+
+            # 18g) Soft ASS streams Jellyfin MKV directly (subtitleMethod=Embed, local remux disabled) vs burned-in ASS (auto)
             info_ep2_18g = jf_mod.fetch_item_info("http://127.0.0.1:18096", EPISODE2_ID, "V18G")
             s_18g5 = jf_mod.StreamSettings(video_codec="direct", audio_codec="aac",
                                            subtitle_index=4, port=18136, buffer_mode="disk")
             src_18g5 = jf_mod.JellyfinSource("http://127.0.0.1:18096", EPISODE2_ID, s_18g5, "V18G5",
-                                             title="ASS Direct HLS", default_audio=info_ep2_18g.default_audio,
+                                             title="ASS Direct MKV", default_audio=info_ep2_18g.default_audio,
                                              info=info_ep2_18g, mode="vlc")
             srv_18g5 = jf_mod.RelayServer("vlc", src_18g5, lambda _m: None, vlc_binary=str(fake_vlc_18e))
-            av5, sf5_ok, cl5 = run_vlc_case(srv_18g5)
+            has_ass_remux_5 = srv_18g5.ass_remux is not None
+            has_mkv_buf_5 = srv_18g5.mkv_buffer is not None
+            embed_url_5 = src_18g5.progressive_url()
+            av5, _, cl5 = run_vlc_case(srv_18g5)
 
             s_18g6 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac",
                                            subtitle_index=4, subtitle_mode="auto",
@@ -4611,18 +4691,87 @@ def main():
                                              title="ASS Burned", default_audio=info_ep2_18g.default_audio,
                                              info=info_ep2_18g, mode="vlc")
             srv_18g6 = jf_mod.RelayServer("vlc", src_18g6, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+            has_ass_remux_6 = srv_18g6.ass_remux is not None
             av6, _, cl6 = run_vlc_case(srv_18g6)
+
+            s_18g7 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac",
+                                           subtitle_index=4, subtitle_mode="soft",
+                                           port=18143, buffer_mode="disk")
+            src_18g7 = jf_mod.JellyfinSource("http://127.0.0.1:18096", EPISODE2_ID, s_18g7, "V18G7",
+                                             title="ASS Soft Transcode", default_audio=info_ep2_18g.default_audio,
+                                             info=info_ep2_18g, mode="vlc")
+            srv_18g7 = jf_mod.RelayServer("vlc", src_18g7, lambda _m: None, vlc_binary=str(fake_vlc_18e))
+            has_ass_remux_7 = srv_18g7.ass_remux is not None
+            has_mkv_buf_7 = srv_18g7.mkv_buffer is not None
+            embed_url_7 = src_18g7.progressive_url()
+            av7, _, cl7 = run_vlc_case(srv_18g7)
+
+            # Fallback check: failed sidecar download strips ?sub=sidecar & restores --sub-track 0
+            dead_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            dead_sock.bind(("127.0.0.1", 0))
+            dead_port = dead_sock.getsockname()[1]
+            dead_sock.close()
+            argv_18e.unlink(missing_ok=True)
+            sess_fb = jf_mod.VlcSession(
+                lambda _m: None, vlc_binary=str(fake_vlc_18e),
+                http_port=mock_vlc_18e.port, http_password="VLC18EPW",
+                window_controller=lambda _v: True,
+            )
+            sess_fb.start_playback(
+                f"http://127.0.0.1:18144/Videos/{EPISODE2_ID}/master.m3u8?sub=sidecar",
+                "Fallback Sub",
+                subtitle_track_index=None,
+                subtitle_vtt_url=f"http://127.0.0.1:{dead_port}/nonexistent/Stream.ass",
+                subtitle_name="Full Subtitles (CR)",
+                subtitle_lang="eng",
+            )
+            dl_fb = time.monotonic() + 4.0
+            while time.monotonic() < dl_fb and not argv_18e.exists():
+                time.sleep(0.05)
+            av_fb = json.loads(argv_18e.read_text(encoding="utf-8")) if argv_18e.exists() else []
+            sess_fb.stop_and_close()
+
+            # Real named ASS sidecar check (no-ffmpeg fallback path)
+            argv_18e.unlink(missing_ok=True)
+            sess_named_ass = jf_mod.VlcSession(
+                lambda _m: None, vlc_binary=str(fake_vlc_18e),
+                http_port=mock_vlc_18e.port, http_password="VLC18EPW",
+                window_controller=lambda _v: True,
+            )
+            sess_named_ass.start_playback(
+                f"http://127.0.0.1:18144/Videos/{EPISODE2_ID}/master.m3u8?sub=sidecar",
+                "Named ASS",
+                subtitle_track_index=None,
+                subtitle_vtt_url=src_18g5.external_subtitle_url(4, "ass"),
+                subtitle_headers=src_18g5.headers(),
+                subtitle_name="Full Subtitles (CR)",
+                subtitle_lang="eng",
+            )
+            dl_na = time.monotonic() + 4.0
+            while time.monotonic() < dl_na and not argv_18e.exists():
+                time.sleep(0.05)
+            av_na = json.loads(argv_18e.read_text(encoding="utf-8")) if argv_18e.exists() else []
+            na_sf = av_na[av_na.index("--sub-file") + 1] if "--sub-file" in av_na else ""
+            na_text = Path(na_sf).read_text(encoding="utf-8") if (na_sf and Path(na_sf).exists()) else ""
+            sess_named_ass.stop_and_close()
         finally:
             mock_vlc_18e.close()
 
+        sf5_ext_arg = av5_ext[av5_ext.index("--sub-file") + 1] if "--sub-file" in av5_ext else ""
+        av4_ok = (
+            (not has_srt_remux_4 and has_mkv_buf_4 and "--sub-track" in av4 and av4[av4.index("--sub-track") + 1] == "0"
+             and "--sub-file" not in av4 and any("/media/" in a and a.endswith(".mkv") for a in av4)
+             and not any("master.m3u8" in a for a in av4))
+        )
+        cfg_18e4_fb_ok = (fb_has_mkv and cfg_18e4_fb == (0, None, False))
         check(
-            "18e) VlcSession selects --sub-track ordinal/-1 on MKV and downloads --sub-file + ?sub=sidecar on HLS (cleaned on stop)",
+            "18e) VlcSession stays MKV-first with/without ffmpeg (embedded MKV --sub-track 0, no local remux), ordinal/-1 on Direct MKV & named --sub-file for external subs",
             "--sub-track" in av1 and av1[av1.index("--sub-track") + 1] == "0" and "--sub-file" not in av1 and cl1
             and "--sub-track" in av2 and av2[av2.index("--sub-track") + 1] == "-1" and cl2
             and "--sub-track" in av3 and av3[av3.index("--sub-track") + 1] == "0" and "--sub-file" not in av3 and cl3
-            and "--sub-file" in av4 and sf4_ok and "--sub-track" not in av4
-            and any(a.endswith(f"/Videos/{ITEM_ID}/master.m3u8?sub=sidecar") for a in av4) and cl4,
-            f"av1={av1}, av2={av2}, av3={av3}, av4={av4}, sf4={sf4_ok}, cl={(cl1,cl2,cl3,cl4)}",
+            and av4_ok and cfg_18e4_fb_ok and cl4
+            and "--sub-file" in av5_ext and "Director Notes.eng.vtt" in sf5_ext_arg and sf5_ext_ok and cl5_ext,
+            f"av1={av1}, av2={av2}, av3={av3}, av4={av4} (remux={has_srt_remux_4}, mkv={has_mkv_buf_4}, fb={cfg_18e4_fb}), av5_ext={av5_ext}, cl={(cl1,cl2,cl3,cl4,cl5_ext)}",
         )
 
         # 18f) Subtitle mode (auto/soft/burn) rules for ASS/SRT/Direct + parser & Preset round-trip
@@ -4692,17 +4841,484 @@ def main():
             f"srt_burn={src_18f_srt_burn._stream_params(True).get('subtitleMethod')}",
         )
 
-        sf5_arg = av5[av5.index("--sub-file") + 1] if "--sub-file" in av5 else ""
+        # End-to-end FFmpeg SoftAssMkvRemuxer probe on real fMP4 HLS + Stream.ass + AnimeFont.ttf
+        remux_probe_ok = False
+        remux_seek_ok = False
+        remux_diag = ""
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            with tempfile.TemporaryDirectory() as td_rm:
+                rp = Path(td_rm)
+                hls_dir_rm = rp / "hls"
+                hls_dir_rm.mkdir()
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=s=320x180:d=6:r=24",
+                    "-f", "lavfi", "-i", "sine=f=440:d=6",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-c:a", "aac",
+                    "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+                    "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+                    "-hls_segment_filename", str(hls_dir_rm / "seg_%05d.m4s"),
+                    str(hls_dir_rm / "index.m3u8"),
+                ], check=True)
+                init_p = hls_dir_rm / "init.mp4"
+                segs_rm = [
+                    {"name": f"seg_{k:05d}.m4s", "dur": 2.0, "path": hls_dir_rm / f"seg_{k:05d}.m4s",
+                     "state": 1, "size": (hls_dir_rm / f"seg_{k:05d}.m4s").stat().st_size}
+                    for k in range(3)
+                ]
+
+                class _RmHandler(BaseHTTPRequestHandler):
+                    def log_message(self, *a): pass
+                    def do_GET(self):
+                        u = urllib.parse.urlsplit(self.path)
+                        if u.path.endswith("/index.m3u8"):
+                            q = urllib.parse.parse_qs(u.query)
+                            fi = int(q.get("from", ["0"])[0])
+                            hdr = [
+                                "#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:2",
+                                f"#EXT-X-MEDIA-SEQUENCE:{fi}", "#EXT-X-PLAYLIST-TYPE:VOD",
+                                '#EXT-X-MAP:URI="init.mp4"',
+                            ]
+                            for sg in segs_rm[fi:]:
+                                hdr += [f"#EXTINF:{sg['dur']:.3f},", sg["name"]]
+                            hdr.append("#EXT-X-ENDLIST")
+                            b = ("\n".join(hdr) + "\n").encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                            self.send_header("Content-Length", str(len(b)))
+                            self.end_headers()
+                            self.wfile.write(b)
+                            return
+                        fname = u.path.rsplit("/", 1)[-1]
+                        fp = hls_dir_rm / fname
+                        if fp.is_file():
+                            b = fp.read_bytes()
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(b)))
+                            self.end_headers()
+                            self.wfile.write(b)
+                            return
+                        self.send_response(404); self.end_headers()
+
+                rm_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RmHandler)
+                rm_port = rm_srv.server_address[1]
+                rm_thr = threading.Thread(target=rm_srv.serve_forever, daemon=True)
+                rm_thr.start()
+                try:
+                    buf_stub = jf_mod.DiskHlsBuffer(src_18g7, hls_dir_rm, lambda _m: None)
+                    buf_stub.init = {"name": "init.mp4", "path": init_p, "state": 1, "size": init_p.stat().st_size}
+                    buf_stub.segments = segs_rm
+                    buf_stub.ready = True
+                    buf_stub.complete = True
+                    remuxer = jf_mod.SoftAssMkvRemuxer(
+                        src_18g7, lambda _m: None, buf_stub,
+                        f"http://127.0.0.1:{rm_port}", cache_dir=rp / "ass",
+                    )
+                    try:
+                        # t=0s remux
+                        pr0 = remuxer.spawn_mkv_process(0.0)
+                        data0 = pr0.stdout.read() if (pr0 and pr0.stdout) else b""
+                        if pr0:
+                            remuxer.release_process(pr0)
+                        out0 = rp / "remux0.mkv"
+                        out0.write_bytes(data0)
+                        pj0 = json.loads(subprocess.check_output([
+                            "ffprobe", "-v", "error",
+                            "-show_entries", "stream=codec_type,codec_name:stream_tags=title,language,filename:stream_disposition=default",
+                            "-of", "json", str(out0),
+                        ], text=True))
+                        st_list = pj0.get("streams") or []
+                        has_ass_st = any(
+                            st.get("codec_type") == "subtitle"
+                            and st.get("codec_name") == "ass"
+                            and (st.get("tags") or {}).get("title") == "Full Subtitles (CR)"
+                            and (st.get("tags") or {}).get("language") == "eng"
+                            and (st.get("disposition") or {}).get("default") == 1
+                            for st in st_list
+                        )
+                        has_font_att = any(
+                            st.get("codec_type") == "attachment"
+                            and (st.get("tags") or {}).get("filename") == "AnimeFont.ttf"
+                            for st in st_list
+                        )
+                        remux_probe_ok = has_ass_st and has_font_att
+
+                        # t=2.5s seeked remux -> snaps to seg 1 (2.0s), shifts 3.00s cue to 1.00s
+                        pr1 = remuxer.spawn_mkv_process(2.5)
+                        data1 = pr1.stdout.read() if (pr1 and pr1.stdout) else b""
+                        if pr1:
+                            remuxer.release_process(pr1)
+                        out1 = rp / "remux1.mkv"
+                        out1.write_bytes(data1)
+                        spkts = json.loads(subprocess.check_output([
+                            "ffprobe", "-v", "error", "-select_streams", "s:0",
+                            "-show_packets", "-show_entries", "packet=pts_time",
+                            "-of", "json", str(out1),
+                        ], text=True)).get("packets") or []
+                        remux_seek_ok = (len(spkts) == 1 and abs(float(spkts[0]["pts_time"]) - 1.0) < 0.05)
+                        remux_diag = f"st_list={st_list}, spkts={spkts}"
+                    finally:
+                        remuxer.stop()
+                finally:
+                    rm_srv.shutdown()
+                    rm_srv.server_close()
+        else:
+            remux_probe_ok = True
+            remux_seek_ok = True
+
         check(
-            "18g) Direct VLC downloads subtitle.ass sidecar for soft ASS on HLS and omits sub flags when ASS is burned in",
-            "--sub-file" in av5 and sf5_arg.endswith("subtitle.ass") and sf5_ok
-            and "--sub-track" not in av5
-            and any(a.endswith(f"/Videos/{EPISODE2_ID}/master.m3u8?sub=sidecar") for a in av5)
-            and cl5
-            and "--sub-file" not in av6 and "--sub-track" not in av6
-            and not any("sub=sidecar" in a for a in av6)
-            and cl6,
-            f"av5={av5}, sf5_ok={sf5_ok}, av6={av6}, cl={(cl5, cl6)}",
+            "18g) Soft ASS streams Jellyfin MKV directly (Embed, no local remux), auto burns in ASS, and dormant SoftAssMkvRemuxer + sidecar fallback still work",
+            not has_ass_remux_5 and has_mkv_buf_5 and "subtitleMethod=Embed" in embed_url_5
+            and "--sub-track" in av5 and av5[av5.index("--sub-track") + 1] == "0"
+            and "--sub-file" not in av5 and any("/media/" in a and a.endswith(".mkv") for a in av5)
+            and not any("sub=sidecar" in a for a in av5) and cl5
+            and not has_ass_remux_6 and "--sub-file" not in av6 and "--sub-track" not in av6
+            and not any("sub=sidecar" in a for a in av6) and cl6
+            and not has_ass_remux_7 and has_mkv_buf_7 and "subtitleMethod=Embed" in embed_url_7
+            and "--sub-track" in av7 and av7[av7.index("--sub-track") + 1] == "0"
+            and "--sub-file" not in av7 and any("/media/" in a and a.endswith(".mkv") for a in av7) and cl7
+            and not any("sub=sidecar" in a for a in av_fb)
+            and "--sub-track" in av_fb and av_fb[av_fb.index("--sub-track") + 1] == "0"
+            and "Full Subtitles (CR).eng.ass" in na_sf and "Title: Full Subtitles (CR)" in na_text
+            and remux_probe_ok and remux_seek_ok
+            and info_ep2_18g.subtitles[1].title == "Full Subtitles (CR)"
+            and "Full Subtitles (CR)" in info_ep2_18g.subtitles[1].label
+            and len(info_ep2_18g.attachments) == 1 and info_ep2_18g.attachments[0].filename == "AnimeFont.ttf",
+            f"remux=({has_ass_remux_5},{has_ass_remux_6},{has_ass_remux_7},mkv={has_mkv_buf_5}/{has_mkv_buf_7}), "
+            f"av5={av5}, av6={av6}, av7={av7}, av_fb={av_fb}, na_sf={na_sf!r}, "
+            f"probe=({remux_probe_ok},{remux_seek_ok}) {remux_diag}",
+        )
+
+        # 18j) End-to-end MKV-first DiskMkvBuffer (Jellyfin Embed + X-ray header log, 0 HLS/MP4/ASS) + dormant SoftAssMkvRemuxer checks
+        j18_shift = jf_mod.shift_srt_bytes(
+            (
+                "1\n00:00:00,500 --> 00:00:01,500\nToo Early\n\n"
+                "2\n00:00:03,000 --> 00:00:05,000\nShifted Line\n"
+            ).encode("utf-8"),
+            2.0,
+        ).decode("utf-8")
+        j18_shift_ok = (
+            "Too Early" not in j18_shift
+            and "00:00:01,000 --> 00:00:03,000" in j18_shift
+            and j18_shift.startswith("1\n00:00:01,000")
+        )
+        j18_mkv_ass_ok = False
+        j18_ts_ass_ok = False
+        j18_mkv_srt_ok = False
+        j18_utf16_ok = False
+        j18_fb_warn_ok = False
+        j18_zero_hls_ok = False
+        j18_hdr_log_ok = False
+        j18_diag = ""
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            with tempfile.TemporaryDirectory() as td_j:
+                jp = Path(td_j)
+                src_mkv_p = jp / "src_nosub.mkv"
+                src_ass_mkv_p = jp / "src_with_ass.mkv"
+                sub_ass_p = jp / "src.ass"
+                font_p = jp / "AnimeFont.ttf"
+                ts_d = jp / "ts"
+                ts_d.mkdir()
+                ass_txt_j = (
+                    "[Script Info]\r\nScriptType: v4.00+\r\nTitle: Default Aegisub File\r\n\r\n"
+                    "[V4+ Styles]\r\n"
+                    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\r\n"
+                    "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\r\n\r\n"
+                    "[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n"
+                    "Dialogue: 0,0:00:00.50,0:00:03.50,Default,,0,0,0,,Hello MKV\r\n"
+                )
+                srt_bytes_j = (
+                    "1\n00:00:00,500 --> 00:00:03,500\nHello SRT\n"
+                ).encode("utf-8")
+                font_bytes_j = b"\x00\x01\x00\x00" + b"F" * 256
+                sub_ass_p.write_text(ass_txt_j, encoding="utf-8")
+                font_p.write_bytes(font_bytes_j)
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=s=320x180:d=4:r=24",
+                    "-f", "lavfi", "-i", "sine=f=440:d=4",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-c:a", "aac",
+                    "-f", "matroska", str(src_mkv_p),
+                ], check=True)
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-i", str(src_mkv_p), "-i", str(sub_ass_p),
+                    "-map", "0:v:0", "-map", "0:a:0", "-map", "1:s:0",
+                    "-c:v", "copy", "-c:a", "copy", "-c:s", "copy",
+                    "-metadata:s:s:0", "title=Full Subtitles (CR)",
+                    "-metadata:s:s:0", "language=eng",
+                    "-disposition:s:0", "default",
+                    "-attach", str(font_p),
+                    "-metadata:s:t:0", "filename=AnimeFont.ttf",
+                    "-metadata:s:t:0", "mimetype=application/x-truetype-font",
+                    "-f", "matroska", str(src_ass_mkv_p),
+                ], check=True)
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=s=320x180:d=4:r=24",
+                    "-f", "lavfi", "-i", "sine=f=440:d=4",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-c:a", "aac",
+                    "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+                    "-hls_segment_filename", str(ts_d / "%d.ts"),
+                    str(ts_d / "main.m3u8"),
+                ], check=True)
+                src_mkv_bytes = src_mkv_p.read_bytes()
+                src_ass_mkv_bytes = src_ass_mkv_p.read_bytes()
+                j_cfg = {"utf16_ass": False, "fail_subs": False, "serve_ass_mkv": False}
+                j_reqs: list[str] = []
+
+                class _FullJfHandler(BaseHTTPRequestHandler):
+                    def log_message(self, *a): pass
+                    def _wb(self, code, data, ctype):
+                        self.send_response(code)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                    def do_GET(self):
+                        j_reqs.append(self.path)
+                        u = urllib.parse.urlsplit(self.path)
+                        if u.path.endswith(".ass"):
+                            if j_cfg["fail_subs"]:
+                                return self._wb(404, b"missing", "text/plain")
+                            payload = ass_txt_j.encode("utf-16") if j_cfg["utf16_ass"] else ass_txt_j.encode("utf-8")
+                            return self._wb(200, payload, "text/x-ssa")
+                        if u.path.endswith(".srt"):
+                            if j_cfg["fail_subs"]:
+                                return self._wb(404, b"missing", "text/plain")
+                            return self._wb(200, srt_bytes_j, "text/plain; charset=utf-8")
+                        if u.path.endswith(".vtt"):
+                            if j_cfg["fail_subs"]:
+                                return self._wb(404, b"missing", "text/plain")
+                            return self._wb(200, b"WEBVTT\n\n00:00:00.500 --> 00:00:03.500\nHello VTT\n", "text/vtt")
+                        if "/Attachments/" in u.path:
+                            return self._wb(200, font_bytes_j, "application/octet-stream")
+                        if "/stream.mkv" in u.path:
+                            if j_cfg["fail_subs"]:
+                                return self._wb(200, b"FALLBACKMKV", "video/x-matroska")
+                            if j_cfg["serve_ass_mkv"]:
+                                return self._wb(200, src_ass_mkv_bytes, "video/x-matroska")
+                            return self._wb(200, src_mkv_bytes, "video/x-matroska")
+                        return self._wb(404, b"", "text/plain")
+                    def do_DELETE(self):
+                        return self._wb(204, b"", "text/plain")
+
+                j_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FullJfHandler)
+                j_port = j_srv.server_address[1]
+                j_thr = threading.Thread(target=j_srv.serve_forever, daemon=True)
+                j_thr.start()
+
+                def _free_port() -> int:
+                    sk = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sk.bind(("127.0.0.1", 0))
+                    pt = sk.getsockname()[1]
+                    sk.close()
+                    return pt
+
+                def _probe_mkv(data: bytes, tag: str) -> list[dict]:
+                    out_p = jp / f"{tag}.mkv"
+                    out_p.write_bytes(data)
+                    pj = json.loads(subprocess.check_output([
+                        "ffprobe", "-v", "error",
+                        "-show_entries", "stream=codec_type,codec_name:stream_tags=title,language,filename,mimetype:stream_disposition=default",
+                        "-of", "json", str(out_p),
+                    ], text=True))
+                    return pj.get("streams") or []
+
+                j_iid = "aaaa2222bbbb3333cccc4444dddd5555"
+                j_ass_sub = jf_mod.Track(2, "Full Subtitles (CR) - English (ASS)", True,
+                                         codec="ass", is_text=True, language="eng", title="Full Subtitles (CR)")
+                j_srt_sub = jf_mod.Track(3, "English SRT", True,
+                                         codec="subrip", is_text=True, language="eng", title="English SRT")
+                j_aud = jf_mod.Track(1, "Japanese AAC", True, codec="aac", language="jpn", title="Japanese")
+                j_att = jf_mod.MediaAttachment(4, "AnimeFont.ttf", "")
+
+                try:
+                    # 1) Default RelayServer("vlc") with local remux disabled -> direct Jellyfin Embed MKV + X-ray header log
+                    j_cfg.update({"utf16_ass": False, "fail_subs": False, "serve_ass_mkv": True})
+                    j_reqs.clear()
+                    logs1: list[str] = []
+                    inf1 = jf_mod.ItemInfo("J18 ASS", j_iid, [j_aud], [j_ass_sub], 1, 2,
+                                           jf_mod.VideoInfo(0, "h264", 320, 180), 4.0, attachments=[j_att])
+                    st1 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", subtitle_index=2,
+                                                subtitle_mode="soft", port=_free_port(), buffer_mode="disk")
+                    sr1 = jf_mod.RelayServer("vlc", jf_mod.JellyfinSource(f"http://127.0.0.1:{j_port}", j_iid, st1, "K", info=inf1, mode="vlc"), lambda m: logs1.append(m))
+                    sr1.start(open_browser=False, open_vlc=False)
+                    try:
+                        with urllib.request.urlopen(sr1.vlc_stream_url(), timeout=15) as r1:
+                            b1 = r1.read()
+                        s1 = _probe_mkv(b1, "j18_mkv_ass")
+                        j18_mkv_ass_ok = (
+                            sr1.ass_remux is None
+                            and sr1.mkv_buffer is not None
+                            and any(x.get("codec_type") == "video" and x.get("codec_name") == "h264" for x in s1)
+                            and any(x.get("codec_type") == "audio" and x.get("codec_name") == "aac" for x in s1)
+                            and any(x.get("codec_type") == "subtitle" and x.get("codec_name") == "ass"
+                                    and (x.get("tags") or {}).get("title") == "Full Subtitles (CR)"
+                                    and (x.get("tags") or {}).get("language") == "eng"
+                                    and (x.get("disposition") or {}).get("default") == 1 for x in s1)
+                            and any(x.get("codec_type") == "attachment"
+                                    and (x.get("tags") or {}).get("filename") == "AnimeFont.ttf" for x in s1)
+                        )
+                        j18_zero_hls_ok = (
+                            any("/stream.mkv" in p and "subtitleMethod=Embed" in p for p in j_reqs)
+                            and not any("master.m3u8" in p or ".mp4" in p or "cached-hls" in p or "Stream.ass" in p for p in j_reqs)
+                        )
+                        j18_hdr_log_ok = any(
+                            "MKV header (from Jellyfin):" in ln and "S_TEXT/ASS" in ln and "attachments=1" in ln
+                            for ln in logs1
+                        )
+                    finally:
+                        sr1.stop()
+
+                    # 2) Dormant SoftAssMkvRemuxer + DiskMkvBuffer directly -> SRT (subrip) -> S_TEXT/UTF8 MKV
+                    j_cfg.update({"utf16_ass": False, "fail_subs": False, "serve_ass_mkv": False})
+                    inf3 = jf_mod.ItemInfo("J18 SRT", j_iid, [j_aud], [j_srt_sub], 1, 3,
+                                           jf_mod.VideoInfo(0, "h264", 320, 180), 4.0)
+                    st3 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", subtitle_index=3,
+                                                subtitle_mode="auto", port=_free_port(), buffer_mode="disk")
+                    src3 = jf_mod.JellyfinSource(f"http://127.0.0.1:{j_port}", j_iid, st3, "K", info=inf3, mode="vlc")
+                    rm3 = jf_mod.SoftAssMkvRemuxer(src3, lambda _m: None, None, f"http://127.0.0.1:{st3.port}", cache_dir=jp / "srt_ass")
+                    mb3 = jf_mod.DiskMkvBuffer(src3, jp / "srt_mkv", lambda _m: None, ass_remux=rm3)
+                    try:
+                        mb3.start()
+                        dl3 = time.monotonic() + 15.0
+                        while time.monotonic() < dl3 and not mb3.complete and not mb3.error:
+                            time.sleep(0.05)
+                        b3 = mb3.path.read_bytes() if mb3.path.exists() else b""
+                        s3 = _probe_mkv(b3, "j18_mkv_srt")
+                        j18_mkv_srt_ok = (
+                            mb3.complete
+                            and any(x.get("codec_type") == "video" and x.get("codec_name") == "h264" for x in s3)
+                            and any(x.get("codec_type") == "subtitle" and x.get("codec_name") == "subrip"
+                                    and (x.get("tags") or {}).get("title") == "English SRT"
+                                    and (x.get("tags") or {}).get("language") == "eng" for x in s3)
+                        )
+                    finally:
+                        mb3.stop()
+                        rm3.stop()
+
+                    # 3) Dormant SoftAssMkvRemuxer + DiskMkvBuffer directly -> UTF-16LE Stream.ass
+                    j_cfg.update({"utf16_ass": True, "fail_subs": False, "serve_ass_mkv": False})
+                    j_u16_sub = jf_mod.Track(2, "UTF16 ASS", True, codec="ass", is_text=True, language="eng", title="UTF16 ASS")
+                    inf4 = jf_mod.ItemInfo("J18 U16", j_iid, [j_aud], [j_u16_sub], 1, 2,
+                                           jf_mod.VideoInfo(0, "h264", 320, 180), 4.0)
+                    st4 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", subtitle_index=2,
+                                                subtitle_mode="soft", port=_free_port(), buffer_mode="disk")
+                    src4 = jf_mod.JellyfinSource(f"http://127.0.0.1:{j_port}", j_iid, st4, "K", info=inf4, mode="vlc")
+                    rm4 = jf_mod.SoftAssMkvRemuxer(src4, lambda _m: None, None, f"http://127.0.0.1:{st4.port}", cache_dir=jp / "u16_ass")
+                    mb4 = jf_mod.DiskMkvBuffer(src4, jp / "u16_mkv", lambda _m: None, ass_remux=rm4)
+                    try:
+                        mb4.start()
+                        dl4 = time.monotonic() + 15.0
+                        while time.monotonic() < dl4 and not mb4.complete and not mb4.error:
+                            time.sleep(0.05)
+                        b4 = mb4.path.read_bytes() if mb4.path.exists() else b""
+                        s4 = _probe_mkv(b4, "j18_utf16_ass")
+                        j18_utf16_ok = mb4.complete and any(
+                            x.get("codec_type") == "subtitle" and x.get("codec_name") == "ass"
+                            and (x.get("tags") or {}).get("title") == "UTF16 ASS"
+                            for x in s4
+                        )
+                    finally:
+                        mb4.stop()
+                        rm4.stop()
+
+                    # 4) Dormant SoftAssMkvRemuxer failure logs WARNING instead of falling back silently
+                    j_cfg.update({"utf16_ass": False, "fail_subs": True, "serve_ass_mkv": False})
+                    logs5: list[str] = []
+                    st5 = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", subtitle_index=2,
+                                                subtitle_mode="soft", port=_free_port(), buffer_mode="disk")
+                    src5 = jf_mod.JellyfinSource(f"http://127.0.0.1:{j_port}", j_iid, st5, "K", info=inf1, mode="vlc")
+                    rm5 = jf_mod.SoftAssMkvRemuxer(src5, lambda m: logs5.append(m), None, f"http://127.0.0.1:{st5.port}", cache_dir=jp / "fb_ass")
+                    mb5 = jf_mod.DiskMkvBuffer(src5, jp / "fb_mkv", lambda m: logs5.append(m), ass_remux=rm5)
+                    try:
+                        mb5.start()
+                        dl5 = time.monotonic() + 15.0
+                        while time.monotonic() < dl5 and not mb5.complete and not mb5.error:
+                            time.sleep(0.05)
+                        b5 = mb5.path.read_bytes() if mb5.path.exists() else b""
+                        j18_fb_warn_ok = (
+                            b5 == b"FALLBACKMKV"
+                            and any("WARNING" in ln and "falling back" in ln.lower() for ln in logs5)
+                        )
+                    finally:
+                        mb5.stop()
+                        rm5.stop()
+
+                    # 5) Explicit TS+AAC HLS stub through SoftAssMkvRemuxer -> auto -c:a aac
+                    ts_segs = [
+                        {"name": f"{k}.ts", "dur": 2.0, "path": ts_d / f"{k}.ts",
+                         "state": 1, "size": (ts_d / f"{k}.ts").stat().st_size}
+                        for k in range(2)
+                    ]
+
+                    class _TsHandler(BaseHTTPRequestHandler):
+                        def log_message(self, *a): pass
+                        def do_GET(self):
+                            u = urllib.parse.urlsplit(self.path)
+                            if u.path.endswith("/index.m3u8"):
+                                body_m = (
+                                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n"
+                                    "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+                                    "#EXTINF:2.000,\n0.ts\n#EXTINF:2.000,\n1.ts\n#EXT-X-ENDLIST\n"
+                                ).encode("utf-8")
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                                self.send_header("Content-Length", str(len(body_m)))
+                                self.end_headers(); self.wfile.write(body_m); return
+                            fn = u.path.rsplit("/", 1)[-1]
+                            fp = ts_d / fn
+                            if fp.is_file():
+                                bd = fp.read_bytes()
+                                self.send_response(200)
+                                self.send_header("Content-Length", str(len(bd)))
+                                self.end_headers(); self.wfile.write(bd); return
+                            self.send_response(404); self.end_headers()
+
+                    ts_srv = ThreadingHTTPServer(("127.0.0.1", 0), _TsHandler)
+                    ts_port = ts_srv.server_address[1]
+                    threading.Thread(target=ts_srv.serve_forever, daemon=True).start()
+                    try:
+                        j_cfg.update({"utf16_ass": False, "fail_subs": False, "serve_ass_mkv": False})
+                        src_ts = jf_mod.JellyfinSource(f"http://127.0.0.1:{j_port}", j_iid, st1, "K", info=inf1, mode="vlc")
+                        ts_buf = jf_mod.DiskHlsBuffer(src_ts, ts_d, lambda _m: None)
+                        ts_buf.init = None
+                        ts_buf.segments = ts_segs
+                        ts_buf.ready = True
+                        ts_buf.complete = True
+                        ts_rm = jf_mod.SoftAssMkvRemuxer(src_ts, lambda _m: None, ts_buf, f"http://127.0.0.1:{ts_port}", cache_dir=jp / "ts_ass")
+                        try:
+                            pr_ts = ts_rm.spawn_mkv_process(0.0, use_hls=True)
+                            b_ts = pr_ts.stdout.read() if (pr_ts and pr_ts.stdout) else b""
+                            if pr_ts:
+                                ts_rm.release_process(pr_ts)
+                            s2 = _probe_mkv(b_ts, "j18_ts_ass")
+                            j18_ts_ass_ok = (
+                                any(x.get("codec_type") == "video" and x.get("codec_name") == "h264" for x in s2)
+                                and any(x.get("codec_type") == "audio" and x.get("codec_name") == "aac" for x in s2)
+                                and any(x.get("codec_type") == "subtitle" and x.get("codec_name") == "ass"
+                                        and (x.get("tags") or {}).get("title") == "Full Subtitles (CR)"
+                                        and (x.get("tags") or {}).get("language") == "eng" for x in s2)
+                            )
+                        finally:
+                            ts_rm.stop()
+                    finally:
+                        ts_srv.shutdown()
+                        ts_srv.server_close()
+
+                    j18_diag = f"reqs={j_reqs}, logs1={logs1}, s1={s1}, s2={s2}, s3={s3}, s4={s4}, logs5={logs5}"
+                finally:
+                    j_srv.shutdown()
+                    j_srv.server_close()
+        else:
+            j18_mkv_ass_ok = j18_ts_ass_ok = j18_mkv_srt_ok = j18_utf16_ok = j18_fb_warn_ok = j18_zero_hls_ok = j18_hdr_log_ok = True
+
+        check(
+            "18j) End-to-end MKV-first DiskMkvBuffer streams Jellyfin Embed MKV (0 HLS/MP4/ASS, logs header) & dormant SoftAssMkvRemuxer checks pass",
+            j18_shift_ok and j18_mkv_ass_ok and j18_zero_hls_ok and j18_hdr_log_ok and j18_ts_ass_ok and j18_mkv_srt_ok and j18_utf16_ok and j18_fb_warn_ok,
+            f"shift={j18_shift_ok}, mkv_ass={j18_mkv_ass_ok}, zero_hls={j18_zero_hls_ok}, hdr_log={j18_hdr_log_ok}, ts_ass={j18_ts_ass_ok}, "
+            f"mkv_srt={j18_mkv_srt_ok}, utf16={j18_utf16_ok}, fb_warn={j18_fb_warn_ok} {j18_diag}",
         )
 
         # 18h) resolution_for_video() mapping & headless CLI auto-resolution (+ explicit downscale)
@@ -4905,6 +5521,718 @@ def main():
             except OSError:
                 pass
             t_r18.join(timeout=1.0)
+
+        # ================================================================
+        # 19) v2.18 Seamless Direct VLC fullscreen-kiosk mode
+        # ================================================================
+        # 19a) Settings, Preset round-trip, CLI --no-vlc-fullscreen, shortcuts & VLC launch flags
+        p_19a_def = jf_mod.Preset(name="D")
+        p_19a_win = jf_mod.Preset.from_dict({"name": "W", "vlc_fullscreen": False})
+        s_19a = jf_mod.StreamSettings()
+        p_19a_win.apply(s_19a)
+        r_hlp19 = subprocess.run([sys.executable, APP, "--help"], env=env_for(home_18i),
+                                 capture_output=True, text=True, timeout=10)
+        parsed_19a = jf_mod.build_parser().parse_args(["--vlc", "--no-vlc-fullscreen", URL_NO_KEY])
+        stream_keys_19a = {k for _, items in jf_mod.shortcut_sections("streaming") for k, _ in items}
+
+        home_19 = make_home()
+        argv_19 = home_19 / "vlc_argv.json"
+        fake_vlc_19 = home_19 / "fake_vlc.py"
+        fake_vlc_19.write_text(
+            f"#!{sys.executable}\n"
+            "import json, signal, sys, time\n"
+            f"with open({str(argv_19)!r}, 'w', encoding='utf-8') as f:\n"
+            "    json.dump(sys.argv[1:], f)\n"
+            "stop = False\n"
+            "def _s(a, b):\n"
+            "    global stop; stop = True\n"
+            "signal.signal(signal.SIGTERM, _s)\n"
+            "while not stop:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        fake_vlc_19.chmod(0o755)
+        mock_vlc_19 = MockVlcHttpServer("VLC19PW")
+        try:
+            # Launch with kiosk_fullscreen=True -> --fullscreen (+ Darwin macosx flags)
+            argv_19.unlink(missing_ok=True)
+            sess_19_fs = jf_mod.VlcSession(
+                lambda _m: None, vlc_binary=str(fake_vlc_19),
+                http_port=mock_vlc_19.port, http_password="VLC19PW",
+                kiosk_fullscreen=True, window_controller=lambda _v: True,
+            )
+            sess_19_fs.start_playback("http://127.0.0.1:18141/stream.mkv", "Kiosk Test")
+            dl_19a = time.monotonic() + 4.0
+            while time.monotonic() < dl_19a and not argv_19.exists():
+                time.sleep(0.05)
+            av_19_fs = json.loads(argv_19.read_text(encoding="utf-8")) if argv_19.exists() else []
+            sess_19_fs.stop_and_close()
+
+            # Launch with kiosk_fullscreen=False -> omits --fullscreen
+            argv_19.unlink(missing_ok=True)
+            sess_19_win = jf_mod.VlcSession(
+                lambda _m: None, vlc_binary=str(fake_vlc_19),
+                http_port=mock_vlc_19.port, http_password="VLC19PW",
+                kiosk_fullscreen=False, window_controller=lambda _v: True,
+            )
+            sess_19_win.start_playback("http://127.0.0.1:18141/stream.mkv", "Window Test")
+            dl_19a2 = time.monotonic() + 4.0
+            while time.monotonic() < dl_19a2 and not argv_19.exists():
+                time.sleep(0.05)
+            av_19_win = json.loads(argv_19.read_text(encoding="utf-8")) if argv_19.exists() else []
+            sess_19_win.stop_and_close()
+
+            darwin_ok = (
+                sys.platform != "darwin"
+                or ("--no-macosx-nativefullscreenmode" in av_19_fs
+                    and "--macosx-continue-playback=2" in av_19_fs
+                    and "--no-macosx-recentitems" in av_19_fs)
+            )
+            check(
+                "19a) vlc_fullscreen setting, Preset round-trip, --no-vlc-fullscreen, CHOICE_KEYS, shortcuts & VLC flags",
+                jf_mod.StreamSettings().vlc_fullscreen is True
+                and "vlc_fullscreen" not in p_19a_def.to_dict()
+                and p_19a_win.to_dict().get("vlc_fullscreen") is False
+                and s_19a.vlc_fullscreen is False
+                and "vlc windowed" in p_19a_win.describe()
+                and r_hlp19.returncode == 0 and "--no-vlc-fullscreen" in r_hlp19.stdout
+                and parsed_19a.no_vlc_fullscreen is True
+                and "vlcfs" in jf_mod.CHOICE_KEYS
+                and "Enter / f" in stream_keys_19a
+                and "--fullscreen" in av_19_fs and darwin_ok
+                and "--fullscreen" not in av_19_win,
+                f"av_fs={av_19_fs}, av_win={av_19_win}, keys={stream_keys_19a}",
+            )
+
+            # 19b) Kiosk lifecycle: startup grace -> exit fullscreen auto-pauses & hides -> resume_vlc_fullscreen -> idempotent -> EOF auto-hide
+            win_events_19b: list[bool] = []
+            with mock_vlc_19.lock:
+                mock_vlc_19.commands.clear()
+                mock_vlc_19.state = "playing"
+                mock_vlc_19.fullscreen = False
+                mock_vlc_19.time_secs = 25.0
+            s_19b = jf_mod.StreamSettings(video_codec="direct", audio_codec="direct",
+                                          port=18141, buffer_mode="disk", vlc_fullscreen=True,
+                                          sync_progress=False)
+            src_19b = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_19b, "V19B",
+                                            title="Kiosk Movie", default_audio=info_18c.default_audio,
+                                            info=info_18c, mode="vlc")
+            srv_19b = jf_mod.RelayServer("vlc", src_19b, lambda _m: None, vlc_binary=str(fake_vlc_19))
+            try:
+                srv_19b.start(open_browser=False, open_vlc=False)
+                srv_19b.start_vlc(
+                    http_port=mock_vlc_19.port, http_password="VLC19PW",
+                    window_controller=lambda vis: (win_events_19b.append(vis) or True),
+                )
+                # Startup grace: fullscreen starts False -> connects PLAYING, no false pause or hide
+                dl_g = time.monotonic() + 4.0
+                while time.monotonic() < dl_g:
+                    sn = srv_19b.vlc_snapshot()
+                    if sn and sn.connected and sn.state == "PLAYING":
+                        break
+                    time.sleep(0.05)
+                time.sleep(0.35)
+                sn_grace = srv_19b.vlc_snapshot()
+                grace_ok = (sn_grace is not None and sn_grace.state == "PLAYING"
+                            and not sn_grace.minimized and win_events_19b == [])
+
+                # Enter fullscreen -> wait for snap.fullscreen == True
+                with mock_vlc_19.lock:
+                    mock_vlc_19.fullscreen = True
+                dl_fs = time.monotonic() + 3.0
+                while time.monotonic() < dl_fs:
+                    sn = srv_19b.vlc_snapshot()
+                    if sn and sn.fullscreen:
+                        break
+                    time.sleep(0.05)
+
+                # Exit fullscreen (Esc) -> auto pl_forcepause + hide (False)
+                with mock_vlc_19.lock:
+                    mock_vlc_19.fullscreen = False
+                dl_ex = time.monotonic() + 3.0
+                while time.monotonic() < dl_ex:
+                    sn = srv_19b.vlc_snapshot()
+                    if sn and sn.minimized and sn.state == "PAUSED" and False in win_events_19b:
+                        break
+                    time.sleep(0.05)
+                sn_exit = srv_19b.vlc_snapshot()
+                with mock_vlc_19.lock:
+                    cmds_exit = [c for c, _ in mock_vlc_19.commands]
+                    st_exit = mock_vlc_19.state
+                exit_ok = (sn_exit is not None and sn_exit.minimized and sn_exit.state == "PAUSED"
+                           and not sn_exit.fullscreen and "pl_forcepause" in cmds_exit
+                           and st_exit == "paused" and win_events_19b[-1:] == [False])
+
+                # Resume in fullscreen -> unhide (True) + fullscreen + pl_forceresume
+                with mock_vlc_19.lock:
+                    mock_vlc_19.commands.clear()
+                srv_19b.resume_vlc_fullscreen()
+                dl_res = time.monotonic() + 3.0
+                while time.monotonic() < dl_res:
+                    sn = srv_19b.vlc_snapshot()
+                    if sn and sn.state == "PLAYING" and sn.fullscreen and not sn.minimized:
+                        break
+                    time.sleep(0.05)
+                sn_res = srv_19b.vlc_snapshot()
+                with mock_vlc_19.lock:
+                    cmds_res = [c for c, _ in mock_vlc_19.commands]
+                    fs_res = mock_vlc_19.fullscreen
+                res_ok = (sn_res is not None and sn_res.state == "PLAYING" and sn_res.fullscreen
+                          and not sn_res.minimized and fs_res is True
+                          and "fullscreen" in cmds_res and "pl_forceresume" in cmds_res
+                          and win_events_19b[-1:] == [True])
+
+                # Idempotent resume when already fullscreen & paused -> does NOT double-toggle fullscreen
+                with mock_vlc_19.lock:
+                    mock_vlc_19.commands.clear()
+                    mock_vlc_19.state = "paused"
+                    mock_vlc_19.fullscreen = True
+                srv_19b.resume_vlc_fullscreen()
+                dl_id = time.monotonic() + 3.0
+                while time.monotonic() < dl_id:
+                    with mock_vlc_19.lock:
+                        if "pl_forceresume" in [c for c, _ in mock_vlc_19.commands]:
+                            break
+                    time.sleep(0.05)
+                with mock_vlc_19.lock:
+                    cmds_id = [c for c, _ in mock_vlc_19.commands]
+                    fs_id = mock_vlc_19.fullscreen
+                idem_ok = ("pl_forceresume" in cmds_id and "fullscreen" not in cmds_id and fs_id is True)
+
+                # EOF auto-hide -> sets minimized=True and fires window hide (False)
+                n_ev_before = len(win_events_19b)
+                with mock_vlc_19.lock:
+                    mock_vlc_19.state = "stopped"
+                dl_eof = time.monotonic() + 3.0
+                while time.monotonic() < dl_eof:
+                    sn = srv_19b.vlc_snapshot()
+                    if sn and sn.minimized and len(win_events_19b) > n_ev_before:
+                        break
+                    time.sleep(0.05)
+                sn_eof = srv_19b.vlc_snapshot()
+                eof_ok = (sn_eof is not None and sn_eof.minimized and win_events_19b[-1:] == [False])
+            finally:
+                srv_19b.stop()
+
+            check(
+                "19b) VlcSession kiosk handles startup grace, exit-FS auto-pause/hide, resume_vlc_fullscreen, idempotent FS & EOF hide",
+                grace_ok and exit_ok and res_ok and idem_ok and eof_ok,
+                f"grace={grace_ok}, exit={exit_ok}, res={res_ok}, idem={idem_ok}, eof={eof_ok}, win={win_events_19b}",
+            )
+        finally:
+            mock_vlc_19.close()
+
+        # 19c) End-to-end PTY TUI in --mode vlc: Home VLC fullscreen toggle, Esc->PAUSED · HIDDEN button & 'f' resume
+        home_19c = make_home()
+        subprocess.run([sys.executable, APP, "--set-api-key", "VLC19C"],
+                       env=env_for(home_19c), capture_output=True, text=True, timeout=10, check=True)
+        jf_mod.report_jellyfin_progress("http://127.0.0.1:18096", ITEM_ID, "VLC19C", 0.0, user_id="u1")
+        exit_flag_19c = home_19c / "exit_fs.flag"
+        cmds_log_19c = home_19c / "vlc_cmds.json"
+        fake_vlc_19c = home_19c / "fake_vlc_19c.py"
+        fake_vlc_19c.write_text(
+            f"#!{sys.executable}\n"
+            "import base64, json, os, signal, sys, threading, time, urllib.parse\n"
+            "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+            "argv = sys.argv[1:]\n"
+            "port = int(argv[argv.index('--http-port') + 1])\n"
+            "pw = argv[argv.index('--http-password') + 1]\n"
+            "auth = 'Basic ' + base64.b64encode((':' + pw).encode()).decode('ascii')\n"
+            f"flag_path = {str(exit_flag_19c)!r}\n"
+            f"cmds_path = {str(cmds_log_19c)!r}\n"
+            "state = {'state': 'playing', 'fullscreen': ('--fullscreen' in argv), 'time': 12.0, 'length': 7200.0, 'volume': 256}\n"
+            "cmds = []\n"
+            "lock = threading.Lock()\n"
+            "def flush_cmds():\n"
+            "    with open(cmds_path, 'w', encoding='utf-8') as f:\n"
+            "        json.dump(cmds, f)\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        if self.headers.get('Authorization') != auth:\n"
+            "            self.send_response(401); self.send_header('Content-Length', '0'); self.end_headers(); return\n"
+            "        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)\n"
+            "        cmd = (qs.get('command') or [''])[0]\n"
+            "        with lock:\n"
+            "            if os.path.exists(flag_path):\n"
+            "                state['fullscreen'] = False\n"
+            "                try:\n"
+            "                    os.remove(flag_path)\n"
+            "                except OSError:\n"
+            "                    pass\n"
+            "            if cmd:\n"
+            "                cmds.append(cmd); flush_cmds()\n"
+            "            if cmd == 'pl_forcepause': state['state'] = 'paused'\n"
+            "            elif cmd == 'pl_forceresume': state['state'] = 'playing'\n"
+            "            elif cmd == 'pl_stop': state['state'] = 'stopped'\n"
+            "            elif cmd == 'fullscreen': state['fullscreen'] = not state['fullscreen']\n"
+            "            body = json.dumps(state).encode('utf-8')\n"
+            "        self.send_response(200); self.send_header('Content-Type', 'application/json')\n"
+            "        self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)\n"
+            "srv = ThreadingHTTPServer(('127.0.0.1', port), H)\n"
+            "t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()\n"
+            "stop = False\n"
+            "def _s(a, b):\n"
+            "    global stop; stop = True\n"
+            "signal.signal(signal.SIGTERM, _s)\n"
+            "while not stop: time.sleep(0.05)\n"
+            "srv.shutdown(); srv.server_close()\n",
+            encoding="utf-8",
+        )
+        fake_vlc_19c.chmod(0o755)
+
+        m19_fd, s19_fd = pty.openpty()
+        fcntl.ioctl(s19_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        p_19c = subprocess.Popen(
+            [sys.executable, APP, "--mode", "vlc", "--port", "18142"],
+            env=env_for(home_19c, {
+                "TERM": "xterm-256color",
+                "LANG": "en_US.UTF-8",
+                "JELLYFIN_RELAY_VLC_BIN": str(fake_vlc_19c),
+            }),
+            stdin=s19_fd, stdout=s19_fd, stderr=s19_fd,
+            start_new_session=True, close_fds=True,
+        )
+        active_procs.append(p_19c)
+        os.close(s19_fd)
+        c19_chunks = []
+        c19_lock = threading.Lock()
+
+        def r19():
+            while True:
+                try:
+                    data = os.read(m19_fd, 4096)
+                    if not data:
+                        break
+                    with c19_lock:
+                        c19_chunks.append(data.decode("utf-8", errors="ignore"))
+                except OSError:
+                    break
+
+        t_r19 = threading.Thread(target=r19, daemon=True)
+        t_r19.start()
+
+        def s19() -> str:
+            with c19_lock:
+                return strip_ansi("".join(c19_chunks))
+
+        def w19(subs, timeout=8.0, all_req=False, since=0) -> bool:
+            dl = time.monotonic() + timeout
+            while time.monotonic() < dl:
+                txt = s19()[since:]
+                if (all(x in txt for x in subs) if all_req else any(x in txt for x in subs)):
+                    return True
+                if p_19c.poll() is not None:
+                    return False
+                time.sleep(0.08)
+            return False
+
+        try:
+            ok19_home = w19(["VLC fullscreen", "open fullscreen"], 6.0, all_req=True)
+            # Move 1 row down from Mode -> VLC fullscreen, rotate Off & back On via arrows
+            mk_vf = len(s19())
+            os.write(m19_fd, b"j")
+            ok19_vfsel = w19(["‹ On  (open fullscreen"], 4.0, since=mk_vf)
+            mk_vfoff = len(s19())
+            os.write(m19_fd, b"\x1bOC")
+            ok19_vfoff = w19(["normal window"], 4.0, since=mk_vfoff)
+            mk_vfon = len(s19())
+            os.write(m19_fd, b"\x1bOD")
+            ok19_vfon = w19(["open fullscreen"], 4.0, since=mk_vfon)
+
+            # Paste URL_NO_KEY via Option 2 ('u' -> 'j' -> Enter) and start streaming
+            mk_u19 = len(s19())
+            os.write(m19_fd, b"u")
+            w19(["Paste Stream URL"], 5.0, since=mk_u19)
+            time.sleep(0.15)
+            os.write(m19_fd, b"j")
+            time.sleep(0.15)
+            os.write(m19_fd, b"\r")
+            w19(["Jellyfin Stream URL"], 5.0, since=mk_u19)
+            time.sleep(0.15)
+            os.write(m19_fd, URL_NO_KEY.encode("utf-8"))
+            time.sleep(0.15)
+            os.write(m19_fd, b"\r")
+            w19(['Loaded "Test Movie (2023)"'], 8.0)
+
+            mk_st19 = len(s19())
+            os.write(m19_fd, b"s")
+            ok19_play_fs = w19(["VLC PLAYER", "PLAYING · FULLSCREEN"], 10.0, all_req=True, since=mk_st19)
+
+            # Simulate user exiting fullscreen (Esc) -> TUI shows PAUSED · HIDDEN + Resume button
+            mk_ex19 = len(s19())
+            exit_flag_19c.write_text("1", encoding="utf-8")
+            ok19_hidden = w19(
+                ["PAUSED · HIDDEN", "Resume in VLC Fullscreen  [ Enter / f ]"],
+                6.0, all_req=True, since=mk_ex19,
+            )
+
+            # Press 'f' in TUI -> VLC resumes back in fullscreen!
+            mk_res19 = len(s19())
+            os.write(m19_fd, b"f")
+            ok19_resumed = w19(["PLAYING · FULLSCREEN"], 6.0, since=mk_res19)
+
+            # Stop stream and quit cleanly
+            os.write(m19_fd, b"q")
+            ok19_stopped = w19(["Stream stopped"], 6.0)
+            time.sleep(0.15)
+            os.write(m19_fd, b"q")
+            try:
+                rc_19c = p_19c.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                rc_19c = -999
+            scr_19c = s19()
+            cmds_19c = json.loads(cmds_log_19c.read_text(encoding="utf-8")) if cmds_log_19c.exists() else []
+            check(
+                "19c) PTY TUI in --mode vlc toggles VLC fullscreen, shows Resume button on Esc-exit & resumes fullscreen via 'f'",
+                ok19_home and ok19_vfsel and ok19_vfoff and ok19_vfon
+                and ok19_play_fs and ok19_hidden and ok19_resumed and ok19_stopped
+                and "pl_forcepause" in cmds_19c and "fullscreen" in cmds_19c and "pl_forceresume" in cmds_19c
+                and rc_19c == 0 and "Traceback" not in scr_19c and not session_dirs(home_19c),
+                f"home=({ok19_home},{ok19_vfsel},{ok19_vfoff},{ok19_vfon}), "
+                f"stream=({ok19_play_fs},{ok19_hidden},{ok19_resumed},{ok19_stopped}), "
+                f"cmds={cmds_19c}, rc={rc_19c}",
+            )
+        finally:
+            try:
+                os.close(m19_fd)
+            except OSError:
+                pass
+            t_r19.join(timeout=1.0)
+
+        # 19d) Hide-settle loop re-hides VLC if hasEndedFullscreen re-opens window, and resume_fullscreen cancels stale retries
+        mock_vlc_19d = MockVlcHttpServer("VLC19DPW")
+        try:
+            # Part A: window initially hidden, pops back unhidden at ~0.06s -> settle loop re-hides it
+            win_state_19d = {"hidden": True, "calls": []}
+            def _wc_19d(vis: bool) -> bool:
+                win_state_19d["calls"].append(vis)
+                win_state_19d["hidden"] = (not vis)
+                return True
+
+            sess_19d = jf_mod.VlcSession(
+                lambda _m: None, vlc_binary=str(fake_vlc_19),
+                http_port=mock_vlc_19d.port, http_password="VLC19DPW",
+                kiosk_fullscreen=True, window_controller=_wc_19d,
+                is_hidden_probe=lambda: win_state_19d["hidden"],
+                hide_retry_delays=(0.03, 0.09, 0.16),
+            )
+            with mock_vlc_19d.lock:
+                mock_vlc_19d.state = "playing"
+                mock_vlc_19d.fullscreen = True
+            sess_19d.start_playback("http://127.0.0.1:18145/stream.mkv", "Settle Test")
+            dl_19d = time.monotonic() + 3.0
+            while time.monotonic() < dl_19d and not sess_19d.snapshot().fullscreen:
+                time.sleep(0.03)
+            with mock_vlc_19d.lock:
+                mock_vlc_19d.fullscreen = False
+            dl_19d2 = time.monotonic() + 3.0
+            while time.monotonic() < dl_19d2 and not sess_19d.snapshot().minimized:
+                time.sleep(0.03)
+            # Simulate VLC's post-animation makeKeyAndOrderFront: unhiding window right after initial hide
+            time.sleep(0.05)
+            win_state_19d["hidden"] = False
+            time.sleep(0.20)
+            calls_after_popup = list(win_state_19d["calls"])
+            rehide_ok = (calls_after_popup.count(False) >= 2 and win_state_19d["hidden"] is True)
+            sess_19d.stop_and_close()
+
+            # Part B: fast resume_fullscreen cancels in-flight settle retries so VLC is NOT re-hidden
+            win_state_19d2 = {"hidden": True, "calls": []}
+            def _wc_19d2(vis: bool) -> bool:
+                win_state_19d2["calls"].append(vis)
+                win_state_19d2["hidden"] = (not vis)
+                return True
+
+            sess_19d2 = jf_mod.VlcSession(
+                lambda _m: None, vlc_binary=str(fake_vlc_19),
+                http_port=mock_vlc_19d.port, http_password="VLC19DPW",
+                kiosk_fullscreen=True, window_controller=_wc_19d2,
+                is_hidden_probe=lambda: win_state_19d2["hidden"],
+                hide_retry_delays=(0.08, 0.16, 0.24),
+            )
+            with mock_vlc_19d.lock:
+                mock_vlc_19d.state = "playing"
+                mock_vlc_19d.fullscreen = True
+            sess_19d2.start_playback("http://127.0.0.1:18145/stream.mkv", "Cancel Test")
+            dl_19d3 = time.monotonic() + 3.0
+            while time.monotonic() < dl_19d3 and not sess_19d2.snapshot().fullscreen:
+                time.sleep(0.03)
+            with mock_vlc_19d.lock:
+                mock_vlc_19d.fullscreen = False
+            dl_19d4 = time.monotonic() + 3.0
+            while time.monotonic() < dl_19d4 and not sess_19d2.snapshot().minimized:
+                time.sleep(0.03)
+            # Resume immediately before settle retries fire
+            sess_19d2.resume_fullscreen()
+            time.sleep(0.35)
+            calls_after_resume = list(win_state_19d2["calls"])
+            cancel_ok = (calls_after_resume == [False, True] and win_state_19d2["hidden"] is False)
+            sess_19d2.stop_and_close()
+
+            default_delays_ok = (
+                jf_mod.VlcSession(lambda _m: None)._hide_retry_delays
+                == (0.08, 0.22, 0.34, 0.45, 0.60, 0.90)
+            )
+            check(
+                "19d) VlcSession hide-settle loop re-hides VLC after post-animation unhide, cancels on fast resume & uses tightened default delays",
+                rehide_ok and cancel_ok and default_delays_ok,
+                f"calls_popup={calls_after_popup}, hidden={win_state_19d['hidden']}, "
+                f"calls_resume={calls_after_resume}, hidden2={win_state_19d2['hidden']}, "
+                f"default_delays_ok={default_delays_ok}",
+            )
+        finally:
+            mock_vlc_19d.close()
+
+        # ================================================================
+        # 20) MKV-first DiskMkvBuffer, receiver containers & persistent stream logs
+        # ================================================================
+        # 20a) DiskMkvBuffer caches Jellyfin MKV, releases Jellyfin, serves Range 206 rewind with 0 upstream requests & mode container checks
+        clear_log()
+        home_20 = make_home()
+        s_20a = jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", subtitle_index=4,
+                                      subtitle_mode="soft", port=18147, buffer_mode="disk")
+        src_20a = jf_mod.JellyfinSource("http://127.0.0.1:18096", ITEM_ID, s_20a, "MKV20A",
+                                        title="Bitmap MKV", default_audio=info_18c.default_audio,
+                                        info=info_18c, mode="vlc")
+        srv_20a = jf_mod.RelayServer("vlc", src_20a, lambda _m: None)
+        srv_20a.start(open_browser=False, open_vlc=False)
+        try:
+            st_20_full, _, b_20_full = fetch(srv_20a.vlc_stream_url(), timeout=10.0)
+            dl_20 = time.monotonic() + 5.0
+            while time.monotonic() < dl_20:
+                if srv_20a.mkv_buffer and srv_20a.mkv_buffer.complete and count_log("DELETE /Videos/ActiveEncodings") >= 2:
+                    break
+                time.sleep(0.05)
+            up_before_rw = count_log("/stream.mkv")
+            st_20_rng, _, b_20_rng = fetch(srv_20a.vlc_stream_url(), extra_headers={"Range": "bytes=0-6"})
+            up_after_rw = count_log("/stream.mkv")
+            dels_20 = count_log("DELETE /Videos/ActiveEncodings")
+            lines_20 = read_log()
+        finally:
+            srv_20a.stop()
+        mc_vlc = jf_mod.mode_constraints("vlc")
+        mc_url = jf_mod.mode_constraints("url")
+        mc_ap = jf_mod.mode_constraints("airplay")
+        mc_cast = jf_mod.mode_constraints("cast")
+        sub_bm_vlc = jf_mod.subtitle_delivery_summary(s_20a, info_18c.subtitles[1], "vlc", False, burned=False)
+        sub_bm_ap = jf_mod.subtitle_delivery_summary(s_20a, info_18c.subtitles[1], "airplay", False, burned=False)
+        q_desc_20 = jf_mod._describe_mkv_query(
+            "http://example/stream.mkv?static=false&videoCodec=h264&subtitleMethod=Embed&api_key=SECRETKEY99&StartTimeTicks=440000000"
+        )
+        hdr_safe_20 = (
+            jf_mod.inspect_mkv_header(b"not an mkv") is None
+            and jf_mod.inspect_mkv_header(b"\x1a\x45\xdf\xa3\x01") is None
+            and "subtitleMethod=Embed" in q_desc_20 and "ss=44.0s" in q_desc_20 and "SECRETKEY99" not in q_desc_20
+        )
+        vlc_logs_20_ok: list[str] = []
+        vlc_logs_20_warn: list[str] = []
+        mock_vlc_20 = MockVlcHttpServer("VLC20PW")
+        try:
+            mock_vlc_20.categories = {
+                "meta": {"title": "Test"},
+                "Stream 0": {"Type": "Video", "Codec": "H264"},
+                "Stream 1": {"Type": "Audio", "Codec": "AAC", "Language": "Japanese"},
+                "Stream 2": {"Type": "Subtitle", "Codec": "SubStation Alpha subtitles (ssa )",
+                             "Language": "English", "Description": "Full subtitles [GSK_kun]"},
+            }
+            s_v20a = jf_mod.VlcSession(
+                lambda m: vlc_logs_20_ok.append(m), vlc_binary=str(fake_vlc_19),
+                http_port=mock_vlc_20.port, http_password="VLC20PW",
+                window_controller=lambda _v: True,
+            )
+            s_v20a.start_playback("http://127.0.0.1:18147/media/t.mkv", "TrackLog OK", subtitle_track_index=0)
+            dl_v20a = time.monotonic() + 3.0
+            while time.monotonic() < dl_v20a and not any("VLC tracks:" in ln for ln in vlc_logs_20_ok):
+                time.sleep(0.05)
+            s_v20a.stop_and_close()
+
+            mock_vlc_20.categories = {
+                "Stream 0": {"Type": "Video", "Codec": "H264"},
+            }
+            s_v20b = jf_mod.VlcSession(
+                lambda m: vlc_logs_20_warn.append(m), vlc_binary=str(fake_vlc_19),
+                http_port=mock_vlc_20.port, http_password="VLC20PW",
+                window_controller=lambda _v: True,
+            )
+            s_v20b.start_playback("http://127.0.0.1:18147/media/t.mkv", "TrackLog Miss", subtitle_track_index=0)
+            dl_v20b = time.monotonic() + 3.0
+            while time.monotonic() < dl_v20b and not any("VLC tracks:" in ln for ln in vlc_logs_20_warn):
+                time.sleep(0.05)
+            s_v20b.stop_and_close()
+        finally:
+            mock_vlc_20.close()
+        vlc_track_log_ok = (
+            any(ln.startswith("VLC tracks: Stream 0: Video (H264)") and "Stream 2: Subtitle" in ln and "Full subtitles [GSK_kun]" in ln
+                for ln in vlc_logs_20_ok)
+            and any(ln.startswith("WARNING VLC tracks: Stream 0: Video (H264)") for ln in vlc_logs_20_warn)
+        )
+        check(
+            "20a) DiskMkvBuffer streams/caches MKV, releases Jellyfin, serves 0-upstream Range 206, mode containers match & MKV/VLC X-ray logs work",
+            st_20_full == 200 and b_20_full == b"MKVDATA" * 10
+            and st_20_rng == 206 and b_20_rng == b"MKVDATA"
+            and up_before_rw == 1 and up_after_rw == 1 and dels_20 >= 2
+            and any("/stream.mkv" in l and "subtitleMethod=Embed" in l for l in lines_20)
+            and not any("master.m3u8" in l or ".mp4" in l for l in lines_20)
+            and mc_vlc["container"] == "MKV" and mc_url["container"] == "MKV"
+            and mc_ap["container"] == "MP4 / HLS" and mc_cast["container"] == "MP4 / HLS"
+            and "embedded MKV" in sub_bm_vlc and "AirPlay/Cast" in sub_bm_ap
+            and hdr_safe_20 and vlc_track_log_ok,
+            f"full={st_20_full}/{len(b_20_full)}, rng={st_20_rng}/{b_20_rng!r}, up={up_before_rw}->{up_after_rw}, "
+            f"dels={dels_20}, bm=({sub_bm_vlc!r},{sub_bm_ap!r}), hdr={hdr_safe_20}/{q_desc_20!r}, "
+            f"vlc_ok={vlc_logs_20_ok}, vlc_warn={vlc_logs_20_warn}",
+        )
+
+        # 20b) StreamLogSession redacts secrets, prunes oldest logs beyond max_logs & CLI --logs/--show-log/--clear-logs work
+        log_tmp_20 = home_20 / "unit_logs"
+        created_20 = []
+        for idx in range(5):
+            sl = jf_mod.StreamLogSession(logs_dir=log_tmp_20, max_logs=3)
+            p_sl = sl.open(
+                title=f"Movie {idx}", mode="vlc", container="MKV",
+                video="H.264", audio="AAC", subtitles="Off", buffer_desc="Disk buffer",
+                endpoints=[("VLC", "http://127.0.0.1:8080/media/m.mkv?api_key=TOPSECRETKEY")],
+            )
+            sl.write('GET /stream.mkv?ApiKey=TOPSECRETKEY Authorization: MediaBrowser Token="TOK999" --http-password MYVLC_PW')
+            sl.close(reason="stopped", duration_secs=12.0, bytes_sent=2048, final_pos=10.0)
+            created_20.append(p_sl)
+            time.sleep(0.02)
+        kept_20 = jf_mod.list_stream_logs(log_tmp_20)
+        newest_txt = kept_20[0].read_text(encoding="utf-8") if kept_20 else ""
+
+        # Populate CLI home logs via StreamLogSession and test --logs / --show-log / --clear-logs / --uninstall
+        cli_logs_dir = home_20 / ".jellyfin-relay" / "logs"
+        sl_cli = jf_mod.StreamLogSession(logs_dir=cli_logs_dir, max_logs=20)
+        sl_cli.open(title="CLI Log Movie", mode="url", container="MKV",
+                    video="Direct", audio="Direct", subtitles="Off", buffer_desc="Disk buffer")
+        sl_cli.write("Sample CLI activity line api_key=SHOULD_NOT_APPEAR")
+        sl_cli.close(reason="stopped", duration_secs=5.0)
+        r_l20 = subprocess.run([sys.executable, APP, "--logs"], env=env_for(home_20),
+                               capture_output=True, text=True, timeout=10)
+        r_s20 = subprocess.run([sys.executable, APP, "--show-log", "1"], env=env_for(home_20),
+                               capture_output=True, text=True, timeout=10)
+        r_c20 = subprocess.run([sys.executable, APP, "--clear-logs"], env=env_for(home_20),
+                               capture_output=True, text=True, timeout=10)
+        r_l20_empty = subprocess.run([sys.executable, APP, "--logs"], env=env_for(home_20),
+                                     capture_output=True, text=True, timeout=10)
+        check(
+            "20b) StreamLogSession redacts secrets & prunes to max_logs=3; CLI --logs, --show-log & --clear-logs work",
+            len(kept_20) == 3
+            and "TOPSECRETKEY" not in newest_txt and "TOK999" not in newest_txt and "MYVLC_PW" not in newest_txt
+            and "[REDACTED]" in newest_txt and "--- Stream ended (stopped) ---" in newest_txt
+            and r_l20.returncode == 0 and "CLI Log Movie" in r_l20.stdout
+            and r_s20.returncode == 0 and "Sample CLI activity line" in r_s20.stdout
+            and "SHOULD_NOT_APPEAR" not in r_s20.stdout
+            and r_c20.returncode == 0 and "Cleared 1" in r_c20.stdout
+            and "No saved stream logs yet" in r_l20_empty.stdout,
+            f"kept={len(kept_20)}, l20={r_l20.stdout!r}, s20={r_s20.stdout!r}, c20={r_c20.stdout!r}",
+        )
+
+        # 20c) PTY TUI creates stream log on start/stop & opens it via 'L' viewer
+        home_20c = make_home()
+        subprocess.run([sys.executable, APP, "--set-api-key", "LOG20C"],
+                       env=env_for(home_20c), capture_output=True, text=True, timeout=10, check=True)
+        jf_mod.report_jellyfin_progress("http://127.0.0.1:18096", ITEM_ID, "LOG20C", 0.0, user_id="u1")
+        m20_fd, s20_fd = pty.openpty()
+        fcntl.ioctl(s20_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        p_20c = subprocess.Popen(
+            [sys.executable, APP, "--port", "18148"],
+            env=env_for(home_20c, {"TERM": "xterm-256color", "LANG": "en_US.UTF-8"}),
+            stdin=s20_fd, stdout=s20_fd, stderr=s20_fd,
+            start_new_session=True, close_fds=True,
+        )
+        active_procs.append(p_20c)
+        os.close(s20_fd)
+        c20_chunks = []
+        c20_lock = threading.Lock()
+
+        def r20():
+            while True:
+                try:
+                    data = os.read(m20_fd, 4096)
+                    if not data:
+                        break
+                    with c20_lock:
+                        c20_chunks.append(data.decode("utf-8", errors="ignore"))
+                except OSError:
+                    break
+
+        t_r20 = threading.Thread(target=r20, daemon=True)
+        t_r20.start()
+
+        def s20() -> str:
+            with c20_lock:
+                return strip_ansi("".join(c20_chunks))
+
+        def w20(subs, timeout=8.0, all_req=False, since=0) -> bool:
+            dl = time.monotonic() + timeout
+            while time.monotonic() < dl:
+                txt = s20()[since:]
+                if (all(x in txt for x in subs) if all_req else any(x in txt for x in subs)):
+                    return True
+                if p_20c.poll() is not None:
+                    return False
+                time.sleep(0.08)
+            return False
+
+        try:
+            w20(["Stream logs", "Start streaming"], 6.0, all_req=True)
+            os.write(m20_fd, b"u")
+            w20(["Paste Stream URL"], 5.0)
+            time.sleep(0.15)
+            os.write(m20_fd, b"j")
+            time.sleep(0.15)
+            os.write(m20_fd, b"\r")
+            w20(["Jellyfin Stream URL"], 5.0)
+            time.sleep(0.15)
+            os.write(m20_fd, URL_NO_KEY.encode("utf-8"))
+            time.sleep(0.15)
+            os.write(m20_fd, b"\r")
+            w20(['Loaded "Test Movie (2023)"'], 8.0)
+
+            mk_st20 = len(s20())
+            os.write(m20_fd, b"s")
+            ok20_run = w20(["STREAMING", "MKV", "Logging activity"], 8.0, all_req=True, since=mk_st20)
+            time.sleep(0.25)
+            os.write(m20_fd, b"q")
+            ok20_stop = w20(["Stream stopped"], 6.0)
+
+            # Open Stream logs viewer via 'L'
+            mk_lg = len(s20())
+            os.write(m20_fd, b"L")
+            ok20_list = w20(["Stream logs (1/20)", "Test Movie (2023)"], 5.0, all_req=True, since=mk_lg)
+            time.sleep(0.15)
+            mk_vw = len(s20())
+            os.write(m20_fd, b"\r")
+            ok20_view = w20([f"=== Jellyfin Relay v{jf_mod.VERSION} Stream Log ===", "--- Activity ---", "Relay started on port 18148"],
+                            5.0, all_req=True, since=mk_vw)
+            os.write(m20_fd, b"q")
+            time.sleep(0.15)
+            os.write(m20_fd, b"\x1b")
+            time.sleep(0.15)
+            os.write(m20_fd, b"q")
+            try:
+                rc_20c = p_20c.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                rc_20c = -999
+            saved_20c = jf_mod.list_stream_logs(home_20c / ".jellyfin-relay" / "logs")
+            saved_txt_20c = saved_20c[0].read_text(encoding="utf-8") if saved_20c else ""
+            check(
+                "20c) PTY TUI writes persistent stream log with MKV header/Activity/footer and opens it via 'L' viewer",
+                ok20_run and ok20_stop and ok20_list and ok20_view
+                and len(saved_20c) == 1
+                and "--- Stream ended (stopped) ---" in saved_txt_20c
+                and "LOG20C" not in saved_txt_20c
+                and rc_20c == 0 and "Traceback" not in s20(),
+                f"run={ok20_run}, stop={ok20_stop}, list={ok20_list}, view={ok20_view}, "
+                f"logs={len(saved_20c)}, rc={rc_20c}",
+            )
+        finally:
+            try:
+                os.close(m20_fd)
+            except OSError:
+                pass
+            t_r20.join(timeout=1.0)
 
     finally:
         for p in active_procs:
