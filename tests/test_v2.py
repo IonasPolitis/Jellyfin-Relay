@@ -954,8 +954,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.17.5'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.17.5",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.18'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.18",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -6684,7 +6684,7 @@ def main():
             f"dir={dir_ok}({t_dir!r}), unk={unk_ok}, cap={cap_ok}({t_cap!r}), tui={tui_row_ok}",
         )
 
-        # 20h) Disk Buffer VLC --adaptive-maxbuffer 8000 (applied only to buffered HLS VOD)
+        # 20h) Disk Buffer VLC --adaptive-maxbuffer 6000 & --network-caching 300 (applied only to buffered HLS VOD)
         home_20h = make_home()
         args_20h_log = home_20h / "args.jsonl"
         fake_vlc_20h = home_20h / "fake_vlc_20h.py"
@@ -6740,28 +6740,257 @@ def main():
             "disk-mkv",
         )
 
-        ok_20h_const = (jf_mod.VLC_DISK_ADAPTIVE_MAXBUFFER_MS == 8000)
+        ok_20h_const = (
+            jf_mod.VLC_DISK_ADAPTIVE_MAXBUFFER_MS == 6000
+            and jf_mod.VLC_DISK_NETWORK_CACHING_MS == 300
+            and jf_mod.VLC_DISK_PREBUFFER_SECS == 9
+        )
         idx_mb = argv_disk_hls.index("--adaptive-maxbuffer") if "--adaptive-maxbuffer" in argv_disk_hls else -1
+        idx_nc = argv_disk_hls.index("--network-caching") if "--network-caching" in argv_disk_hls else -1
         ok_20h_disk_hls = (
             idx_mb >= 0
             and idx_mb + 1 < len(argv_disk_hls)
-            and argv_disk_hls[idx_mb + 1] == "8000"
-            and any("maxbuf=8000ms" in ln for ln in logs_disk_hls)
+            and argv_disk_hls[idx_mb + 1] == "6000"
+            and idx_nc >= 0
+            and idx_nc + 1 < len(argv_disk_hls)
+            and argv_disk_hls[idx_nc + 1] == "300"
+            and any("maxbuf=6000ms" in ln and "netcache=300ms" in ln for ln in logs_disk_hls)
         )
         ok_20h_live_hls = (
             "--adaptive-maxbuffer" not in argv_live_hls
-            and all("maxbuf=" not in ln for ln in logs_live_hls)
+            and "--network-caching" not in argv_live_hls
+            and all("maxbuf=" not in ln and "netcache=" not in ln for ln in logs_live_hls)
         )
         ok_20h_disk_mkv = (
             "--adaptive-maxbuffer" not in argv_disk_mkv
-            and all("maxbuf=" not in ln for ln in logs_disk_mkv)
+            and "--network-caching" not in argv_disk_mkv
+            and all("maxbuf=" not in ln and "netcache=" not in ln for ln in logs_disk_mkv)
         )
         check(
-            "20h) Direct VLC passes --adaptive-maxbuffer 8000 only for Disk Buffer HLS VOD (omitted for Live Proxy & Direct MKV)",
+            "20h) Direct VLC passes --adaptive-maxbuffer 6000 & --network-caching 300 only for Disk Buffer HLS VOD (omitted for Live Proxy & Direct MKV)",
             ok_20h_const and ok_20h_disk_hls and ok_20h_live_hls and ok_20h_disk_mkv,
             f"const={ok_20h_const}, disk_hls={ok_20h_disk_hls}({argv_disk_hls}), "
             f"live_hls={ok_20h_live_hls}({argv_live_hls}), disk_mkv={ok_20h_disk_mkv}({argv_disk_mkv})",
         )
+
+        # 20i) Non-blocking VLC Disk Buffer pre-buffering (9s / 3 segs), hold_prefetch release, cancellation & Live Proxy bypass
+        home_20i = make_home()
+        args_20i_log = home_20i / "args.jsonl"
+        fake_vlc_20i = home_20i / "fake_vlc_20i.py"
+        fake_vlc_20i.write_text(
+            f"#!{sys.executable}\nimport json, pathlib, sys, time\n"
+            f"pathlib.Path({str(args_20i_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+            "time.sleep(0.2)\n",
+            encoding="utf-8",
+        )
+        fake_vlc_20i.chmod(0o755)
+        i20_iid = "aaaa2099bbbb3099cccc4099dddd5099"
+        gate_seg2 = threading.Event()
+        seg_payload_20i = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"V" * 2048)
+        init_payload_20i = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x01isom"
+        ass_payload_20i = (
+            "[Script Info]\nTitle: Test\n\n[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello\n"
+        ).encode("utf-8")
+        font_payload_20i = b"OTTO" + (b"F" * 128)
+        master_20i = (
+            "#EXTM3U\n#EXT-X-VERSION:7\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\n"
+            "main.m3u8\n"
+        ).encode("utf-8")
+        main_20i = (
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:3\n"
+            "#EXT-X-PLAYLIST-TYPE:VOD\n"
+            '#EXT-X-MAP:URI="init.mp4"\n'
+            + "".join(f"#EXTINF:3.000,\nseg_{idx:05d}.mp4\n" for idx in range(5))
+            + "#EXT-X-ENDLIST\n"
+        ).encode("utf-8")
+
+        class _Hls20iHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                p = urllib.parse.urlsplit(self.path).path
+                if p.endswith("/master.m3u8"):
+                    body, ct = master_20i, "application/vnd.apple.mpegurl"
+                elif p.endswith("/main.m3u8"):
+                    body, ct = main_20i, "application/vnd.apple.mpegurl"
+                elif p.endswith("/init.mp4"):
+                    body, ct = init_payload_20i, "video/mp4"
+                elif p.endswith("/seg_00002.mp4"):
+                    gate_seg2.wait(timeout=10.0)
+                    body, ct = seg_payload_20i, "video/mp4"
+                elif "/seg_" in p and p.endswith(".mp4"):
+                    body, ct = seg_payload_20i, "video/mp4"
+                elif p.endswith("/Stream.ass"):
+                    body, ct = ass_payload_20i, "text/plain; charset=utf-8"
+                elif "/Attachments/" in p:
+                    body, ct = font_payload_20i, "font/otf"
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv_20i = ThreadingHTTPServer(("127.0.0.1", 0), _Hls20iHandler)
+        port_20i = srv_20i.server_address[1]
+        threading.Thread(target=srv_20i.serve_forever, daemon=True).start()
+        try:
+            sub_20i = jf_mod.Track(
+                2, "English ASS", is_default=True, codec="ass",
+                is_text=True, language="eng", title="Full Subtitles",
+            )
+            att_20i = jf_mod.MediaAttachment(
+                10, "TestFont.otf", "font/otf",
+                f"/Videos/{i20_iid}/{i20_iid}/Attachments/10",
+            )
+            inf_20i = jf_mod.ItemInfo(
+                "Prebuf Test", i20_iid, [], [sub_20i], None, 2,
+                jf_mod.VideoInfo(0, "hevc", 1920, 1080), 15.0,
+                attachments=[att_20i],
+            )
+            orig_font_dir = jf_mod.FONT_CACHE_DIR
+            jf_mod.FONT_CACHE_DIR = home_20i / "fonts-cache"
+            try:
+                # 1) Cold sidecar+font + Disk Buffer pre-buffer waits for 9s (3x3s) without blocking start()
+                logs_20i: list[str] = []
+                sr_20i = jf_mod.RelayServer(
+                    "vlc",
+                    jf_mod.JellyfinSource(
+                        f"http://127.0.0.1:{port_20i}", i20_iid,
+                        jf_mod.StreamSettings(
+                            video_codec="hevc", audio_codec="direct", port=_fp_20(),
+                            buffer_mode="disk", subtitle_index=2, subtitle_mode="soft",
+                        ),
+                        "K", info=inf_20i, mode="vlc",
+                    ),
+                    lambda m: logs_20i.append(m),
+                    vlc_binary=str(fake_vlc_20i),
+                )
+                try:
+                    t0_20i = time.monotonic()
+                    sr_20i.start(open_browser=False, open_vlc=True)
+                    start_elapsed = time.monotonic() - t0_20i
+                    snap_init = sr_20i.vlc_snapshot()
+                    alive_init = sr_20i.vlc_session is not None and sr_20i.vlc_session.is_alive()
+                    sr_20i.resume_vlc_fullscreen()
+                    dl_6s = time.monotonic() + 5.0
+                    snap_prog = snap_init
+                    while time.monotonic() < dl_6s:
+                        snap_prog = sr_20i.vlc_snapshot()
+                        if snap_prog and ("6s /" in snap_prog.state or "7s /" in snap_prog.state or "8s /" in snap_prog.state):
+                            break
+                        time.sleep(0.05)
+                    not_spawned_before_gate = not args_20i_log.exists()
+                    gate_seg2.set()
+                    dl_sp = time.monotonic() + 5.0
+                    while not args_20i_log.exists() and time.monotonic() < dl_sp:
+                        time.sleep(0.03)
+                    argv_20i = json.loads(args_20i_log.read_text(encoding="utf-8")) if args_20i_log.exists() else []
+                    ok_20i_start = (
+                        start_elapsed < 1.5
+                        and snap_init is not None and snap_init.state.startswith("Pre-buffering")
+                        and alive_init
+                        and snap_prog is not None and snap_prog.state.startswith("Pre-buffering")
+                        and ("6s / 9s" in snap_prog.state)
+                        and not_spawned_before_gate
+                        and "--adaptive-maxbuffer" in argv_20i and "6000" in argv_20i
+                        and "--network-caching" in argv_20i and "300" in argv_20i
+                        and "--sub-file" in argv_20i
+                        and "--ssa-fontsdir" in argv_20i
+                        and any("VLC pre-buffer ready (9s cached) — launching VLC" in ln for ln in logs_20i)
+                    )
+                finally:
+                    gate_seg2.set()
+                    sr_20i.stop(skip_sync=True)
+
+                # 2) Cancel during pre-buffering stops promptly without ever spawning VLC
+                gate_seg2.clear()
+                if args_20i_log.exists():
+                    args_20i_log.unlink()
+                sr_20i_c = jf_mod.RelayServer(
+                    "vlc",
+                    jf_mod.JellyfinSource(
+                        f"http://127.0.0.1:{port_20i}", i20_iid,
+                        jf_mod.StreamSettings(
+                            video_codec="hevc", audio_codec="direct", port=_fp_20(),
+                            buffer_mode="disk", subtitle_index=None,
+                        ),
+                        "K", info=inf_20i, mode="vlc",
+                    ),
+                    lambda _m: None,
+                    vlc_binary=str(fake_vlc_20i),
+                )
+                try:
+                    sr_20i_c.start(open_browser=False, open_vlc=True)
+                    time.sleep(0.25)
+                    snap_c = sr_20i_c.vlc_snapshot()
+                    t0_stop = time.monotonic()
+                    sr_20i_c.stop_vlc()
+                    stop_vlc_elapsed = time.monotonic() - t0_stop
+                    gate_seg2.set()
+                    sr_20i_c.stop(skip_sync=True)
+                    stop_elapsed = time.monotonic() - t0_stop
+                    time.sleep(0.2)
+                    ok_20i_cancel = (
+                        snap_c is not None and snap_c.state.startswith("Pre-buffering")
+                        and stop_vlc_elapsed < 1.0
+                        and stop_elapsed < 3.0
+                        and not args_20i_log.exists()
+                    )
+                finally:
+                    gate_seg2.set()
+
+                # 3) Live Proxy HLS VOD does not pre-buffer (spawns stub VLC immediately)
+                if args_20i_log.exists():
+                    args_20i_log.unlink()
+                logs_20i_l: list[str] = []
+                sr_20i_l = jf_mod.RelayServer(
+                    "vlc",
+                    jf_mod.JellyfinSource(
+                        f"http://127.0.0.1:{port_20i}", i20_iid,
+                        jf_mod.StreamSettings(
+                            video_codec="hevc", audio_codec="direct", port=_fp_20(),
+                            buffer_mode="live", subtitle_index=None,
+                        ),
+                        "K", info=inf_20i, mode="vlc",
+                    ),
+                    lambda m: logs_20i_l.append(m),
+                    vlc_binary=str(fake_vlc_20i),
+                )
+                try:
+                    sr_20i_l.start(open_browser=False, open_vlc=True)
+                    dl_l = time.monotonic() + 3.0
+                    while not args_20i_log.exists() and time.monotonic() < dl_l:
+                        time.sleep(0.02)
+                    ok_20i_live = (
+                        args_20i_log.exists()
+                        and all("pre-buffer" not in ln.lower() for ln in logs_20i_l)
+                    )
+                finally:
+                    sr_20i_l.stop(skip_sync=True)
+
+                check(
+                    "20i) VLC Disk Buffer pre-buffers 9s non-blockingly after cold sidecar/font download, cancels cleanly & skips Live Proxy",
+                    ok_20i_start and ok_20i_cancel and ok_20i_live,
+                    f"start={ok_20i_start}(el={start_elapsed:.2f}s, init={snap_init}, prog={snap_prog}, "
+                    f"pre_gate={not_spawned_before_gate}, argv={argv_20i}), "
+                    f"cancel={ok_20i_cancel}(stop_el={stop_elapsed:.2f}s, snap={snap_c}), "
+                    f"live={ok_20i_live}",
+                )
+            finally:
+                jf_mod.FONT_CACHE_DIR = orig_font_dir
+        finally:
+            gate_seg2.set()
+            srv_20i.shutdown()
+            srv_20i.server_close()
 
     finally:
         for p in active_procs:

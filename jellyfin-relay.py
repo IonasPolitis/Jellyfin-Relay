@@ -71,7 +71,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.17.5"
+VERSION = "2.18"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -92,7 +92,10 @@ DEVICE_ID = "mac-relay"
 KEEP = ("content-type", "content-length", "content-range", "accept-ranges")
 CHUNK = 65536
 STREAM_CHUNK = 16384
-VLC_DISK_ADAPTIVE_MAXBUFFER_MS = 8000
+VLC_DISK_ADAPTIVE_MAXBUFFER_MS = 6000
+VLC_DISK_NETWORK_CACHING_MS = 300
+VLC_DISK_PREBUFFER_SECS = 9
+VLC_DISK_PREBUFFER_TIMEOUT_SECS = 20.0
 UPSTREAM_TIMEOUT = 60
 MIN_FREE_DISK_BYTES = 1_000_000_000
 FILE_BLOCK = 256 * 1024
@@ -7073,7 +7076,7 @@ def _find_loopback_port() -> int:
 
 @dataclass
 class VlcSnapshot:
-    state: str = "Starting"       # Starting | PLAYING | PAUSED | Stopped | Error
+    state: str = "Starting"       # Starting | Pre-buffering ... | PLAYING | PAUSED | Stopped | Error
     connected: bool = False
     current_time: Optional[float] = None
     duration: Optional[float] = None
@@ -7133,10 +7136,14 @@ class VlcSession:
         self._sub_temp_dir: Optional[Path] = None
         self._logged_vlc_tracks: bool = False
         self._expect_embedded_sub: bool = False
+        self._launching: bool = False
 
     def is_alive(self) -> bool:
         proc = self._proc
-        return proc is not None and proc.poll() is None
+        if proc is not None and proc.poll() is None:
+            return True
+        with self._lock:
+            return self._launching and not self._stop_event.is_set()
 
     def _set_window_visible(self, visible: bool) -> bool:
         if self._window_controller is not None:
@@ -7520,7 +7527,11 @@ class VlcSession:
                        subtitle_lang: Optional[str] = None,
                        font_attachments: Optional[list[tuple[MediaAttachment, str]]] = None,
                        asset_cache_key: Optional[str] = None,
-                       adaptive_maxbuffer_ms: Optional[int] = None) -> None:
+                       adaptive_maxbuffer_ms: Optional[int] = None,
+                       network_caching_ms: Optional[int] = None,
+                       hls_buffer: Optional[DiskHlsBuffer] = None,
+                       prebuffer_secs: float = 0.0,
+                       prebuffer_timeout_secs: float = VLC_DISK_PREBUFFER_TIMEOUT_SECS) -> None:
         binary = self._vlc_binary or find_vlc_binary()
         with self._lock:
             self.title = title or "Jellyfin Relay"
@@ -7533,6 +7544,8 @@ class VlcSession:
                 self.current_time = self._time_offset
                 self.last_update = time.monotonic()
         if not binary:
+            if hls_buffer is not None:
+                hls_buffer.release_prefetch()
             msg = "VLC not found — install VLC in /Applications/VLC.app (or put vlc on PATH)."
             with self._lock:
                 self.state = "Error"
@@ -7562,99 +7575,210 @@ class VlcSession:
             if (adaptive_maxbuffer_ms is not None and int(adaptive_maxbuffer_ms) > 0)
             else None
         )
+        netcache_ms = (
+            int(network_caching_ms)
+            if (network_caching_ms is not None and int(network_caching_ms) > 0)
+            else None
+        )
         if maxbuf_ms is not None:
             cmd.extend(["--adaptive-maxbuffer", str(maxbuf_ms)])
-        sub_path: Optional[Path] = None
-        fonts_dir: Optional[Path] = None
-        fonts_loaded = 0
-        failed_fonts = 0
+        if netcache_ms is not None:
+            cmd.extend(["--network-caching", str(netcache_ms)])
         clean_sub_desc = re.sub(r"[\r\n]+", " ", (subtitle_name or "")).strip()
-        if subtitle_vtt_url:
-            sub_path, fonts_dir, fonts_loaded, failed_fonts, fonts_cached_hits, sub_cached = (
-                self._prepare_sidecar_and_fonts(
-                    subtitle_vtt_url, subtitle_headers,
-                    offset_secs=subtitle_offset_secs,
-                    subtitle_name=subtitle_name,
-                    subtitle_lang=subtitle_lang,
-                    font_attachments=font_attachments,
-                    asset_cache_key=asset_cache_key,
+
+        def _prepare_and_spawn() -> bool:
+            nonlocal stream_url, subtitle_track_index
+            sub_path: Optional[Path] = None
+            fonts_dir: Optional[Path] = None
+            fonts_loaded = 0
+            failed_fonts = 0
+            if subtitle_vtt_url:
+                try:
+                    sub_path, fonts_dir, fonts_loaded, failed_fonts, fonts_cached_hits, sub_cached = (
+                        self._prepare_sidecar_and_fonts(
+                            subtitle_vtt_url, subtitle_headers,
+                            offset_secs=subtitle_offset_secs,
+                            subtitle_name=subtitle_name,
+                            subtitle_lang=subtitle_lang,
+                            font_attachments=font_attachments,
+                            asset_cache_key=asset_cache_key,
+                        )
+                    )
+                finally:
+                    if hls_buffer is not None:
+                        hls_buffer.release_prefetch()
+                if sub_path is not None:
+                    cmd.extend(["--sub-file", str(sub_path)])
+                    if clean_sub_desc:
+                        cmd.extend(["--sub-description", clean_sub_desc])
+                    if fonts_dir is not None and fonts_loaded > 0:
+                        cmd.extend(["--ssa-fontsdir", str(fonts_dir)])
+                    font_note = (
+                        f"{fonts_loaded} font(s) via --ssa-fontsdir"
+                        if fonts_loaded > 0 else "0 fonts"
+                    )
+                    all_fonts_cached = (fonts_loaded > 0 and fonts_cached_hits == fonts_loaded and failed_fonts == 0)
+                    if sub_cached and (fonts_loaded == 0 or all_fonts_cached):
+                        cache_note = " · cached"
+                    elif all_fonts_cached:
+                        cache_note = " · fonts cached"
+                    elif fonts_cached_hits > 0:
+                        cache_note = f" · {fonts_cached_hits} font(s) cached"
+                    elif sub_cached:
+                        cache_note = " · sub cached"
+                    else:
+                        cache_note = ""
+                    self.log(
+                        f"VLC sidecar subtitle: {sub_path.name} "
+                        f"(title={clean_sub_desc or 'default'!r}, lang={subtitle_lang or 'und'}, {font_note}{cache_note})"
+                    )
+                    if failed_fonts > 0:
+                        self.log(f"WARNING Skipped {failed_fonts} unavailable font attachment(s)")
+                elif "sub=sidecar" in stream_url:
+                    parts = urllib.parse.urlsplit(stream_url)
+                    pairs = [
+                        (k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+                        if not (k == "sub" and v == "sidecar")
+                    ]
+                    stream_url = urllib.parse.urlunsplit(
+                        (parts.scheme, parts.netloc, parts.path,
+                         urllib.parse.urlencode(pairs), parts.fragment)
+                    )
+                    if subtitle_track_index is None:
+                        subtitle_track_index = 0
+            elif hls_buffer is not None:
+                hls_buffer.release_prefetch()
+
+            if self._stop_event.is_set():
+                if self._sub_temp_dir is not None:
+                    shutil.rmtree(self._sub_temp_dir, ignore_errors=True)
+                    self._sub_temp_dir = None
+                return False
+
+            if hls_buffer is not None and prebuffer_secs > 0:
+                need_lbl = max(1, int(round(prebuffer_secs)))
+                with self._lock:
+                    self.state = f"Pre-buffering 0s / {need_lbl}s"
+                self.log(f"VLC waiting for {need_lbl}s disk buffer before launching...")
+
+                def _on_progress(have_s: float, need_s: float) -> None:
+                    need_i = max(1, int(round(need_s))) if need_s > 0 else need_lbl
+                    have_i = min(need_i, int(have_s))
+                    with self._lock:
+                        if not self._stop_event.is_set():
+                            self.state = f"Pre-buffering {have_i}s / {need_i}s"
+
+                ready, buffered_s = hls_buffer.wait_buffered_secs(
+                    prebuffer_secs,
+                    timeout=prebuffer_timeout_secs,
+                    stop_event=self._stop_event,
+                    progress_cb=_on_progress,
                 )
-            )
-            if sub_path is not None:
-                cmd.extend(["--sub-file", str(sub_path)])
-                if clean_sub_desc:
-                    cmd.extend(["--sub-description", clean_sub_desc])
-                if fonts_dir is not None and fonts_loaded > 0:
-                    cmd.extend(["--ssa-fontsdir", str(fonts_dir)])
-                font_note = (
-                    f"{fonts_loaded} font(s) via --ssa-fontsdir"
-                    if fonts_loaded > 0 else "0 fonts"
-                )
-                all_fonts_cached = (fonts_loaded > 0 and fonts_cached_hits == fonts_loaded and failed_fonts == 0)
-                if sub_cached and (fonts_loaded == 0 or all_fonts_cached):
-                    cache_note = " · cached"
-                elif all_fonts_cached:
-                    cache_note = " · fonts cached"
-                elif fonts_cached_hits > 0:
-                    cache_note = f" · {fonts_cached_hits} font(s) cached"
-                elif sub_cached:
-                    cache_note = " · sub cached"
+                if self._stop_event.is_set():
+                    if self._sub_temp_dir is not None:
+                        shutil.rmtree(self._sub_temp_dir, ignore_errors=True)
+                        self._sub_temp_dir = None
+                    return False
+                if ready:
+                    self.log(f"VLC pre-buffer ready ({int(round(buffered_s))}s cached) — launching VLC")
                 else:
-                    cache_note = ""
-                self.log(
-                    f"VLC sidecar subtitle: {sub_path.name} "
-                    f"(title={clean_sub_desc or 'default'!r}, lang={subtitle_lang or 'und'}, {font_note}{cache_note})"
-                )
-                if failed_fonts > 0:
-                    self.log(f"WARNING Skipped {failed_fonts} unavailable font attachment(s)")
-            elif "sub=sidecar" in stream_url:
-                parts = urllib.parse.urlsplit(stream_url)
-                pairs = [
-                    (k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-                    if not (k == "sub" and v == "sidecar")
-                ]
-                stream_url = urllib.parse.urlunsplit(
-                    (parts.scheme, parts.netloc, parts.path,
-                     urllib.parse.urlencode(pairs), parts.fragment)
-                )
-                if subtitle_track_index is None:
-                    subtitle_track_index = 0
-        if subtitle_track_index is not None:
-            cmd.extend(["--sub-track", str(subtitle_track_index)])
-        with self._lock:
-            self._logged_vlc_tracks = False
-            self._expect_embedded_sub = (
-                (subtitle_track_index is not None and subtitle_track_index >= 0)
-                or sub_path is not None
-            )
-        cmd.append(stream_url)
-        try:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except Exception as e:
-            if self._sub_temp_dir is not None:
-                shutil.rmtree(self._sub_temp_dir, ignore_errors=True)
-                self._sub_temp_dir = None
-            msg = f"Failed to launch VLC: {e}"
+                    self.log(f"WARNING VLC pre-buffer ended early ({int(round(buffered_s))}s cached) — launching VLC")
+                with self._lock:
+                    self.state = "Starting"
+
+            if subtitle_track_index is not None:
+                cmd.extend(["--sub-track", str(subtitle_track_index)])
             with self._lock:
-                self.state = "Error"
-                self.error = msg
-            self.log(f"WARNING {msg}")
-            return
-        transport = "HLS VOD" if "master.m3u8" in stream_url else "MKV"
-        maxbuf_note = f", maxbuf={maxbuf_ms}ms" if maxbuf_ms is not None else ""
-        self.log(
-            f"Opened {title or 'stream'} in VLC ({transport}, url={_sanitize_log_line(stream_url)}, "
-            f"sub-track={subtitle_track_index}, sub-file={sub_path.name if sub_path else 'none'}, "
-            f"fonts={fonts_loaded}{maxbuf_note})"
-        )
-        self._thread = threading.Thread(target=self._run, name="vlc-poll", daemon=True)
-        self._thread.start()
+                self._logged_vlc_tracks = False
+                self._expect_embedded_sub = (
+                    (subtitle_track_index is not None and subtitle_track_index >= 0)
+                    or sub_path is not None
+                )
+            cmd.append(stream_url)
+            with self._lock:
+                if self._stop_event.is_set():
+                    self._launching = False
+                    stopped_before_spawn = True
+                else:
+                    stopped_before_spawn = False
+            if stopped_before_spawn:
+                if self._sub_temp_dir is not None:
+                    shutil.rmtree(self._sub_temp_dir, ignore_errors=True)
+                    self._sub_temp_dir = None
+                return False
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except Exception as e:
+                if self._sub_temp_dir is not None:
+                    shutil.rmtree(self._sub_temp_dir, ignore_errors=True)
+                    self._sub_temp_dir = None
+                msg = f"Failed to launch VLC: {e}"
+                with self._lock:
+                    self._launching = False
+                    self.state = "Error"
+                    self.error = msg
+                self.log(f"WARNING {msg}")
+                return False
+            with self._lock:
+                self._proc = proc
+                self._launching = False
+                stopped_now = self._stop_event.is_set()
+            if stopped_now:
+                if proc.poll() is None:
+                    with contextlib.suppress(Exception):
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    if proc.poll() is None:
+                        with contextlib.suppress(Exception):
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
+                if self._sub_temp_dir is not None:
+                    shutil.rmtree(self._sub_temp_dir, ignore_errors=True)
+                    self._sub_temp_dir = None
+                return False
+            transport = "HLS VOD" if "master.m3u8" in stream_url else "MKV"
+            maxbuf_note = f", maxbuf={maxbuf_ms}ms" if maxbuf_ms is not None else ""
+            netcache_note = f", netcache={netcache_ms}ms" if netcache_ms is not None else ""
+            self.log(
+                f"Opened {title or 'stream'} in VLC ({transport}, url={_sanitize_log_line(stream_url)}, "
+                f"sub-track={subtitle_track_index}, sub-file={sub_path.name if sub_path else 'none'}, "
+                f"fonts={fonts_loaded}{maxbuf_note}{netcache_note})"
+            )
+            return True
+
+        if hls_buffer is not None and prebuffer_secs > 0:
+            need_lbl = max(1, int(round(prebuffer_secs)))
+            with self._lock:
+                self._launching = True
+                self.state = f"Pre-buffering 0s / {need_lbl}s"
+
+            def _bg_launch_and_run() -> None:
+                ok = False
+                try:
+                    ok = _prepare_and_spawn()
+                finally:
+                    with self._lock:
+                        self._launching = False
+                    if hls_buffer is not None:
+                        hls_buffer.release_prefetch()
+                if ok:
+                    self._run()
+
+            self._thread = threading.Thread(target=_bg_launch_and_run, name="vlc-poll", daemon=True)
+            self._thread.start()
+        else:
+            if _prepare_and_spawn():
+                self._thread = threading.Thread(target=self._run, name="vlc-poll", daemon=True)
+                self._thread.start()
 
     def _run(self) -> None:
         poll_secs = 0.15 if self.kiosk_fullscreen else 0.8
@@ -7694,6 +7818,8 @@ class VlcSession:
         threading.Thread(target=_worker, name="vlc-cmd", daemon=True).start()
 
     def resume_fullscreen(self) -> None:
+        if self._proc is None:
+            return
         def _worker():
             with self._lock:
                 self._resuming_until = time.monotonic() + 1.5
@@ -7767,6 +7893,16 @@ class VlcSession:
                     proc.wait(timeout=1.0)
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        late = self._proc
+        self._proc = None
+        if late is not None and late.poll() is None:
+            with contextlib.suppress(Exception):
+                late.terminate()
+                late.wait(timeout=2.0)
+            if late.poll() is None:
+                with contextlib.suppress(Exception):
+                    late.kill()
+                    late.wait(timeout=1.0)
         if self._sub_temp_dir is not None:
             shutil.rmtree(self._sub_temp_dir, ignore_errors=True)
             self._sub_temp_dir = None
@@ -10628,7 +10764,9 @@ class RelayServer:
 
     def start_vlc(self, start_position_secs: Optional[float] = None,
                   http_port: Optional[int] = None, http_password: Optional[str] = None,
-                  window_controller: Any = None, force_fullscreen: bool = False) -> None:
+                  window_controller: Any = None, force_fullscreen: bool = False,
+                  prebuffer_secs: float = 0.0,
+                  prebuffer_timeout_secs: float = VLC_DISK_PREBUFFER_TIMEOUT_SECS) -> None:
         self.stop_vlc()
         start_pos = (self.start_position_secs if start_position_secs is None
                      else max(0.0, float(start_position_secs)))
@@ -10654,9 +10792,10 @@ class RelayServer:
             window_controller=window_controller,
         )
         self.vlc_session = session
-        vlc_maxbuf_ms = (
-            VLC_DISK_ADAPTIVE_MAXBUFFER_MS
-            if (self._vlc_uses_hls() and (self.hls_buffer is not None or self.local_hdr is not None))
+        vlc_disk_hls = self._vlc_uses_hls() and (self.hls_buffer is not None or self.local_hdr is not None)
+        use_hls_prebuf = (
+            self.hls_buffer
+            if (self._vlc_uses_hls() and self.hls_buffer is not None and prebuffer_secs > 0)
             else None
         )
         session.start_playback(
@@ -10673,7 +10812,11 @@ class RelayServer:
             subtitle_lang=(sub.language if sub else None),
             font_attachments=font_atts,
             asset_cache_key=_font_cache_key(self.src.base_url, self.src.media_source_id),
-            adaptive_maxbuffer_ms=vlc_maxbuf_ms,
+            adaptive_maxbuffer_ms=(VLC_DISK_ADAPTIVE_MAXBUFFER_MS if vlc_disk_hls else None),
+            network_caching_ms=(VLC_DISK_NETWORK_CACHING_MS if vlc_disk_hls else None),
+            hls_buffer=use_hls_prebuf,
+            prebuffer_secs=(float(prebuffer_secs) if use_hls_prebuf is not None else 0.0),
+            prebuffer_timeout_secs=prebuffer_timeout_secs,
         )
 
     def seek_vlc_relative(self, delta_secs: float) -> None:
@@ -10787,16 +10930,19 @@ class RelayServer:
                 self.log(f"WARNING couldn't start Mac HDR transcoder: {e}")
         if self.mode == "vlc":
             if open_vlc and self.hls_buffer is not None and self._eager_hls:
-                if self.vlc_subtitle_config()[1] is not None:
+                has_sidecar = self.vlc_subtitle_config()[1] is not None
+                if has_sidecar:
                     self.hls_buffer.hold_prefetch()
-                    self.hls_buffer.start()
-                    try:
-                        self.start_vlc(start_position_secs=self.start_position_secs)
-                    finally:
+                self.hls_buffer.start()
+                try:
+                    self.start_vlc(
+                        start_position_secs=self.start_position_secs,
+                        prebuffer_secs=VLC_DISK_PREBUFFER_SECS,
+                    )
+                except Exception:
+                    if has_sidecar:
                         self.hls_buffer.release_prefetch()
-                else:
-                    self.hls_buffer.start()
-                    self.start_vlc(start_position_secs=self.start_position_secs)
+                    raise
             else:
                 if self.hls_buffer is not None and self._eager_hls:
                     self.hls_buffer.start()
@@ -13949,17 +14095,25 @@ class TUI:
                 v_parts.append(fmt_duration(vlc_snap.current_time))
             if vlc_snap.volume is not None:
                 v_parts.append(f"Vol {int(round(vlc_snap.volume * 100))}%")
+            is_vlc_prebuf = vlc_snap.state.startswith("Pre-buffering")
             v_attr = (self.a("ok") if (vlc_snap.state == "PLAYING" and not vlc_snap.minimized)
                       else self.a("err") if vlc_snap.state == "Error"
-                      else self.a("warn") if (vlc_snap.minimized or vlc_snap.state in ("PAUSED", "Stopped", "Starting"))
+                      else self.a("warn") if (vlc_snap.minimized
+                                              or vlc_snap.state in ("PAUSED", "Stopped", "Starting")
+                                              or is_vlc_prebuf)
                       else curses.A_NORMAL)
             put(scr, y, 4, ell("  ·  ".join(v_parts), w - 6), v_attr)
             y += 1
             if y < h - 4:
-                if (vlc_snap.minimized
+                if (not is_vlc_prebuf and (
+                        vlc_snap.minimized
                         or vlc_snap.state in ("PAUSED", "Stopped")
-                        or (vlc_snap.kiosk_mode and not vlc_snap.fullscreen and vlc_snap.state != "Starting")):
+                        or (vlc_snap.kiosk_mode and not vlc_snap.fullscreen and vlc_snap.state != "Starting"))):
                     put(scr, y, 4, ell(" ▶  Resume in VLC Fullscreen  [ Enter / f ] ", w - 6), self.a("bar"))
+                    y += 1
+                elif is_vlc_prebuf:
+                    put(scr, y, 4, ell("Buffering initial segments to SSD before launching VLC…", w - 6),
+                        self.a("dim"))
                     y += 1
                 elif vlc_snap.kiosk_mode and vlc_snap.fullscreen:
                     put(scr, y, 4, ell("Esc in VLC pauses & returns here  ·  press f to focus VLC", w - 6),
