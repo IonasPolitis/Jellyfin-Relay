@@ -70,7 +70,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.17.1"
+VERSION = "2.17.2"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -89,6 +89,13 @@ CHUNK = 65536
 UPSTREAM_TIMEOUT = 60
 MIN_FREE_DISK_BYTES = 1_000_000_000
 FILE_BLOCK = 256 * 1024
+VIRTUAL_MKV_TOTAL = 64 * 1024 * 1024 * 1024
+VIRTUAL_MKV_HEADROOM = 16 * 1024 * 1024 * 1024
+MAX_RANGE_LOOKAHEAD = 8 * 1024 * 1024
+MKV_HEADER_TAIL_BYTES = 64 * 1024
+LIVE_MKV_PINNED_EXTRA = 2 * 1024 * 1024
+LIVE_MKV_MAX_PINNED = 48 * 1024 * 1024
+LIVE_MKV_ROLLING_BYTES = 16 * 1024 * 1024
 URL_RE = re.compile(
     r"^(https?://.+?)/(?:Items|Videos|Playlists)/([a-fA-F0-9-]{32,36})\b", re.IGNORECASE
 )
@@ -210,9 +217,9 @@ DYNAMIC_RANGE_ALIASES = {
 # Local Mac 10-bit HEVC HDR transcoding (Case 4B) is disabled for now: pulling full
 # high-bitrate 4K HDR remuxes over Tailscale before encoding is too slow for live playback.
 ALLOW_LOCAL_HDR_TRANSCODE = False
-# On-device FFmpeg MKV subtitle remuxing / track-renaming is disabled: stream Jellyfin's
-# own stream.mkv?static=false&subtitleMethod=Embed directly into DiskMkvBuffer / live proxy.
-ALLOW_LOCAL_SUB_MKV_REMUX = False
+# On-device FFmpeg MKV subtitle remuxing preserves font attachments, subtitle track title,
+# and language on transcoded MKVs (paired with growing-MKV Range 206 so VLC uses libmkv).
+ALLOW_LOCAL_SUB_MKV_REMUX = True
 DIRECT_HLS_VIDEO_CODECS = "h264,hevc"
 DIRECT_MKV_VIDEO_CODECS = "h264,hevc,av1,vp9,mpeg4,mpeg2video,vc1"
 DIRECT_HLS_AUDIO_CODECS = "aac,ac3,eac3,opus,alac,mp3"
@@ -1604,6 +1611,316 @@ def _read_ebml_vint(buf: bytes, pos: int, mask_len: bool = True) -> Optional[tup
     return (val, pos + width, width)
 
 
+def _try_read_ebml_elem_hdr(buf: Any, pos: int = 0) -> tuple:
+    """Try to read an EBML element ID + VINT size at buf[pos:].
+    Returns ('need_more',), ('invalid',), or ('ok', eid, esz, unknown, hdr_len).
+    """
+    n_buf = len(buf)
+    if pos >= n_buf:
+        return ("need_more",)
+    b0 = buf[pos]
+    if b0 == 0:
+        return ("invalid",)
+    id_w = 1
+    id_m = 0x80
+    while id_w <= 4 and not (b0 & id_m):
+        id_m >>= 1
+        id_w += 1
+    if id_w > 4:
+        return ("invalid",)
+    if pos + id_w > n_buf:
+        return ("need_more",)
+    eid = b0
+    for i in range(1, id_w):
+        eid = (eid << 8) | buf[pos + i]
+    p2 = pos + id_w
+    if p2 >= n_buf:
+        return ("need_more",)
+    s0 = buf[p2]
+    if s0 == 0:
+        return ("invalid",)
+    sz_w = 1
+    sz_m = 0x80
+    while sz_w <= 8 and not (s0 & sz_m):
+        sz_m >>= 1
+        sz_w += 1
+    if sz_w > 8:
+        return ("invalid",)
+    if p2 + sz_w > n_buf:
+        return ("need_more",)
+    esz = s0 & (sz_m - 1)
+    for i in range(1, sz_w):
+        esz = (esz << 8) | buf[p2 + i]
+    unknown = esz == ((1 << (7 * sz_w)) - 1)
+    return ("ok", eid, esz, unknown, id_w + sz_w)
+
+
+def _parse_mkv_tracks(tracks_payload: bytes) -> tuple[list[str], bool]:
+    """Parse Matroska TrackEntry elements from a Tracks payload -> (entries, has_sub)."""
+    type_names = {1: "video", 2: "audio", 17: "subtitle"}
+    tracks_out: list[str] = []
+    has_sub_track = False
+    tp = 0
+    child_end = len(tracks_payload)
+    while tp < child_end:
+        tid_res = _read_ebml_vint(tracks_payload, tp, mask_len=False)
+        if tid_res is None:
+            break
+        tid, tp2, _ = tid_res
+        tsz_res = _read_ebml_vint(tracks_payload, tp2, mask_len=True)
+        if tsz_res is None:
+            break
+        tsz, tp3, twidth = tsz_res
+        if tsz == ((1 << (7 * twidth)) - 1) or tp3 + tsz > child_end:
+            break
+        if tid == 0xAE:  # TrackEntry
+            ep = tp3
+            eend = tp3 + tsz
+            t_num: Optional[int] = None
+            t_type: Optional[int] = None
+            t_codec = ""
+            t_default: Optional[int] = None
+            t_name = ""
+            t_lang = ""
+            t_priv: Optional[int] = None
+            while ep < eend:
+                fid_res = _read_ebml_vint(tracks_payload, ep, mask_len=False)
+                if fid_res is None:
+                    break
+                fid, ep2, _ = fid_res
+                fsz_res = _read_ebml_vint(tracks_payload, ep2, mask_len=True)
+                if fsz_res is None:
+                    break
+                fsz, ep3, fwidth = fsz_res
+                if fsz == ((1 << (7 * fwidth)) - 1) or ep3 + fsz > eend:
+                    break
+                val = tracks_payload[ep3:ep3 + fsz]
+                if fid == 0xD7:
+                    t_num = int.from_bytes(val, "big")
+                elif fid == 0x83:
+                    t_type = int.from_bytes(val, "big")
+                elif fid == 0x86:
+                    t_codec = val.decode("ascii", errors="replace").strip("\x00")
+                elif fid == 0x88:
+                    t_default = int.from_bytes(val, "big")
+                elif fid == 0x536E:
+                    t_name = val.decode("utf-8", errors="replace").strip("\x00")
+                elif fid == 0x22B59C:
+                    t_lang = val.decode("ascii", errors="replace").strip("\x00")
+                elif fid == 0x63A2:
+                    t_priv = len(val)
+                ep = ep3 + fsz
+            if t_type == 17:
+                has_sub_track = True
+            num_s = f"#{t_num}" if t_num is not None else "#?"
+            type_s = type_names.get(t_type, f"type{t_type}") if t_type is not None else "unknown"
+            meta: list[str] = []
+            if t_lang:
+                meta.append(t_lang)
+            if t_name:
+                meta.append(f"title={t_name!r}")
+            if t_default is not None:
+                meta.append(f"default={t_default}")
+            if t_priv is not None:
+                meta.append(f"priv={t_priv}B")
+            entry = f"{num_s} {type_s} {t_codec or '?'}"
+            if meta:
+                entry += f" ({', '.join(meta)})"
+            tracks_out.append(entry)
+        tp = tp3 + tsz
+    return tracks_out, has_sub_track
+
+
+class MkvHeaderScanner:
+    """Streaming EBML level-1 scanner for Matroska Tracks, Attachments count & first Cluster offset.
+
+    Never buffers multi-MB Attachments payloads in RAM — skips font payloads via VINT sizes.
+    """
+
+    MAX_TRACKS_BYTES = 2 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self._state = "TOP_HDR"
+        self._pos = 0
+        self._pending = bytearray()
+        self._skip_rem = 0
+        self._after_skip = "TOP_HDR"
+        self._seg_end: Optional[int] = None
+        self._att_end: Optional[int] = None
+        self._capture_rem = 0
+        self._tracks_buf = bytearray()
+        self.tracks_bytes: Optional[bytes] = None
+        self.attachments_count: int = 0
+        self.first_cluster_offset: Optional[int] = None
+        self.non_mkv: bool = False
+        self.scan_failed: bool = False
+        self.done: bool = False
+        self.total_fed: int = 0
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self.total_fed += len(chunk)
+        if self.done:
+            return
+        mv = memoryview(chunk)
+        idx = 0
+        n = len(mv)
+        while not self.done:
+            st = self._state
+            if st == "SKIP":
+                if self._pending:
+                    take = min(self._skip_rem, len(self._pending))
+                    del self._pending[:take]
+                    self._pos += take
+                    self._skip_rem -= take
+                if self._skip_rem > 0 and idx < n:
+                    take = min(self._skip_rem, n - idx)
+                    idx += take
+                    self._pos += take
+                    self._skip_rem -= take
+                if self._skip_rem == 0:
+                    self._state = self._after_skip
+                    continue
+                break
+
+            if st == "CAPTURE_TRACKS":
+                if self._pending:
+                    take = min(self._capture_rem, len(self._pending))
+                    self._tracks_buf.extend(self._pending[:take])
+                    del self._pending[:take]
+                    self._pos += take
+                    self._capture_rem -= take
+                if self._capture_rem > 0 and idx < n:
+                    take = min(self._capture_rem, n - idx)
+                    self._tracks_buf.extend(mv[idx:idx + take])
+                    idx += take
+                    self._pos += take
+                    self._capture_rem -= take
+                if self._capture_rem == 0:
+                    self.tracks_bytes = bytes(self._tracks_buf)
+                    self._tracks_buf.clear()
+                    self._state = "SEG_HDR"
+                    continue
+                break
+
+            if st == "ATT_HDR" and self._att_end is not None and self._pos >= self._att_end:
+                self._state = "SEG_HDR"
+                continue
+            if st == "SEG_HDR" and self._seg_end is not None and self._pos >= self._seg_end:
+                self.done = True
+                break
+
+            need = 16 - len(self._pending)
+            if need > 0 and idx < n:
+                take = min(need, n - idx)
+                self._pending.extend(mv[idx:idx + take])
+                idx += take
+
+            if st == "TOP_HDR" and self._pos == 0:
+                if len(self._pending) < 4:
+                    break
+                if not self._pending.startswith(b"\x1a\x45\xdf\xa3"):
+                    self.non_mkv = True
+                    self.done = True
+                    self._pending.clear()
+                    break
+
+            res = _try_read_ebml_elem_hdr(self._pending, 0)
+            tag = res[0]
+            if tag == "need_more":
+                break
+            if tag == "invalid":
+                if st == "ATT_HDR" and self._att_end is not None:
+                    self._skip_rem = max(0, self._att_end - self._pos)
+                    self._after_skip = "SEG_HDR"
+                    self._state = "SKIP"
+                    continue
+                self.scan_failed = True
+                self.done = True
+                self._pending.clear()
+                break
+
+            _, eid, esz, unknown, hdr_len = res
+            if st == "TOP_HDR":
+                del self._pending[:hdr_len]
+                self._pos += hdr_len
+                if eid == 0x18538067:  # Segment
+                    self._seg_end = None if unknown else (self._pos + esz)
+                    self._state = "SEG_HDR"
+                elif unknown:
+                    self.scan_failed = True
+                    self.done = True
+                    self._pending.clear()
+                else:
+                    self._skip_rem = esz
+                    self._after_skip = "TOP_HDR"
+                    self._state = "SKIP"
+            elif st == "SEG_HDR":
+                if eid == 0x1F43B675:  # Cluster
+                    self.first_cluster_offset = self._pos
+                    self.done = True
+                    self._pending.clear()
+                    break
+                del self._pending[:hdr_len]
+                self._pos += hdr_len
+                if unknown:
+                    self.scan_failed = True
+                    self.done = True
+                    self._pending.clear()
+                    break
+                if eid == 0x1654AE6B and esz <= self.MAX_TRACKS_BYTES:  # Tracks
+                    if esz == 0:
+                        self.tracks_bytes = b""
+                    else:
+                        self._tracks_buf.clear()
+                        self._capture_rem = esz
+                        self._state = "CAPTURE_TRACKS"
+                elif eid == 0x1941A469:  # Attachments
+                    if esz > 0:
+                        self._att_end = self._pos + esz
+                        self._state = "ATT_HDR"
+                else:
+                    self._skip_rem = esz
+                    self._after_skip = "SEG_HDR"
+                    self._state = "SKIP"
+            else:  # ATT_HDR
+                if unknown or (self._att_end is not None and self._pos + hdr_len + esz > self._att_end):
+                    self._skip_rem = max(0, (self._att_end or self._pos) - self._pos)
+                    self._after_skip = "SEG_HDR"
+                    self._state = "SKIP"
+                else:
+                    if eid == 0x61A7:  # AttachedFile
+                        self.attachments_count += 1
+                    del self._pending[:hdr_len]
+                    self._pos += hdr_len
+                    self._skip_rem = esz
+                    self._after_skip = "ATT_HDR"
+                    self._state = "SKIP"
+
+    def is_header_ready(self, written: int, complete: bool) -> bool:
+        if complete and written > 0:
+            return True
+        if self.first_cluster_offset is not None:
+            return written >= self.first_cluster_offset + MKV_HEADER_TAIL_BYTES
+        if self.non_mkv or self.scan_failed or self.done:
+            return written >= MKV_HEADER_TAIL_BYTES
+        return False
+
+    def summary(self) -> Optional[str]:
+        if self.tracks_bytes is None:
+            return None
+        try:
+            tracks_out, has_sub = _parse_mkv_tracks(self.tracks_bytes)
+            parts = list(tracks_out)
+            if not has_sub:
+                parts.append("NO subtitle track")
+            parts.append(f"attachments={self.attachments_count}")
+            return " | ".join(parts) if parts else "empty tracks"
+        except Exception:
+            return None
+
+
 def inspect_mkv_header(data: bytes) -> Optional[str]:
     """Parse Matroska Tracks & Attachments from an MKV header prefix; safe on truncated/non-MKV bytes."""
     try:
@@ -1632,11 +1949,11 @@ def inspect_mkv_header(data: bytes) -> Optional[str]:
         if seg_pos is None:
             return None
 
-        type_names = {1: "video", 2: "audio", 17: "subtitle"}
         tracks_out: list[str] = []
         tracks_parsed = False
         has_sub_track = False
         att_note = ""
+        saw_cluster = False
         sp = seg_pos
         while sp < seg_end:
             sid_res = _read_ebml_vint(data, sp, mask_len=False)
@@ -1649,6 +1966,7 @@ def inspect_mkv_header(data: bytes) -> Optional[str]:
             ssz, sp3, swidth = ssz_res
             s_unknown = ssz == ((1 << (7 * swidth)) - 1)
             if sid == 0x1F43B675:  # Cluster
+                saw_cluster = True
                 break
             if s_unknown:
                 break
@@ -1657,73 +1975,7 @@ def inspect_mkv_header(data: bytes) -> Optional[str]:
                 if child_end > len(data):
                     return None
                 tracks_parsed = True
-                tp = sp3
-                while tp < child_end:
-                    tid_res = _read_ebml_vint(data, tp, mask_len=False)
-                    if tid_res is None:
-                        break
-                    tid, tp2, _ = tid_res
-                    tsz_res = _read_ebml_vint(data, tp2, mask_len=True)
-                    if tsz_res is None:
-                        break
-                    tsz, tp3, twidth = tsz_res
-                    if tsz == ((1 << (7 * twidth)) - 1) or tp3 + tsz > child_end:
-                        break
-                    if tid == 0xAE:  # TrackEntry
-                        ep = tp3
-                        eend = tp3 + tsz
-                        t_num: Optional[int] = None
-                        t_type: Optional[int] = None
-                        t_codec = ""
-                        t_default: Optional[int] = None
-                        t_name = ""
-                        t_lang = ""
-                        t_priv: Optional[int] = None
-                        while ep < eend:
-                            fid_res = _read_ebml_vint(data, ep, mask_len=False)
-                            if fid_res is None:
-                                break
-                            fid, ep2, _ = fid_res
-                            fsz_res = _read_ebml_vint(data, ep2, mask_len=True)
-                            if fsz_res is None:
-                                break
-                            fsz, ep3, fwidth = fsz_res
-                            if fsz == ((1 << (7 * fwidth)) - 1) or ep3 + fsz > eend:
-                                break
-                            val = data[ep3:ep3 + fsz]
-                            if fid == 0xD7:
-                                t_num = int.from_bytes(val, "big")
-                            elif fid == 0x83:
-                                t_type = int.from_bytes(val, "big")
-                            elif fid == 0x86:
-                                t_codec = val.decode("ascii", errors="replace").strip("\x00")
-                            elif fid == 0x88:
-                                t_default = int.from_bytes(val, "big")
-                            elif fid == 0x536E:
-                                t_name = val.decode("utf-8", errors="replace").strip("\x00")
-                            elif fid == 0x22B59C:
-                                t_lang = val.decode("ascii", errors="replace").strip("\x00")
-                            elif fid == 0x63A2:
-                                t_priv = len(val)
-                            ep = ep3 + fsz
-                        if t_type == 17:
-                            has_sub_track = True
-                        num_s = f"#{t_num}" if t_num is not None else "#?"
-                        type_s = type_names.get(t_type, f"type{t_type}") if t_type is not None else "unknown"
-                        meta: list[str] = []
-                        if t_lang:
-                            meta.append(t_lang)
-                        if t_name:
-                            meta.append(f"title={t_name!r}")
-                        if t_default is not None:
-                            meta.append(f"default={t_default}")
-                        if t_priv is not None:
-                            meta.append(f"priv={t_priv}B")
-                        entry = f"{num_s} {type_s} {t_codec or '?'}"
-                        if meta:
-                            entry += f" ({', '.join(meta)})"
-                        tracks_out.append(entry)
-                    tp = tp3 + tsz
+                tracks_out, has_sub_track = _parse_mkv_tracks(data[sp3:child_end])
             elif sid == 0x1941A469:  # Attachments
                 if child_end > len(data):
                     att_note = f"attachments=present ({fmt_bytes(ssz)})"
@@ -1756,6 +2008,8 @@ def inspect_mkv_header(data: bytes) -> Optional[str]:
             parts.append("NO subtitle track")
         if att_note:
             parts.append(att_note)
+        elif saw_cluster:
+            parts.append("attachments=0")
         return " | ".join(parts) if parts else "empty tracks"
     except Exception:
         return None
@@ -3428,13 +3682,14 @@ class JellyfinSource:
                 q["subtitleMethod"] = "Embed"
         return q
 
-    def progressive_url(self) -> str:
+    def progressive_url(self, start_secs: Optional[float] = None) -> str:
         if self.is_static_direct():
             return self.raw_static_url()
         q = {"static": "false", **self._stream_params(for_hls=False),
              "playSessionId": self.mkv_session, "api_key": self.api_key}
-        if self.start_position_secs > 0:
-            q["StartTimeTicks"] = int(round(self.start_position_secs * 10_000_000))
+        eff_start = self.start_position_secs if start_secs is None else max(0.0, float(start_secs))
+        if eff_start > 0:
+            q["StartTimeTicks"] = int(round(eff_start * 10_000_000))
         return f"{self.base_url}{self.prefix}stream.mkv?{urllib.parse.urlencode(q)}"
 
     def progressive_url_no_subs(self, start_secs: Optional[float] = None) -> str:
@@ -3680,6 +3935,24 @@ def _parse_range(range_hdr: Optional[str], total: int) -> Optional[tuple[int, in
     if start >= total or start > end:
         return None
     return start, min(end, total - 1), 206
+
+
+def _parse_growing_range(range_hdr: str) -> Optional[tuple[int, Optional[int]]]:
+    """Strictly parse Range: bytes=<start>-<opt_end> for in-progress MKVs; None rejects (416)."""
+    raw = (range_hdr or "").strip()
+    if not raw.lower().startswith("bytes="):
+        return None
+    spec = raw[6:].strip()
+    if not spec or "," in spec:
+        return None
+    m = re.match(r"^(\d+)-(\d*)$", spec)
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) else None
+    if start < 0 or (end is not None and end < start):
+        return None
+    return (start, end)
 
 
 def _open_upstream(url: str, headers: dict, range_start: Optional[int] = None,
@@ -4846,8 +5119,8 @@ class DiskMkvBuffer:
     """
     Sequential disk-backed progressive MKV cache on MacBook SSD.
     Downloads either Jellyfin's stream.mkv or SoftAssMkvRemuxer's piped MKV
-    continuously while streaming HTTP 200 to VLC/URL players, releasing
-    Jellyfin on completion and then serving Range 206 rewinds from SSD.
+    continuously while serving seekable HTTP 206 (or plain 200) to VLC/URL players,
+    releasing Jellyfin on completion and then serving exact RFC 7233 Range 206 from SSD.
     """
 
     def __init__(self, src: JellyfinSource, cache_dir: Path, log,
@@ -4864,6 +5137,8 @@ class DiskMkvBuffer:
         self.stop_event = threading.Event()
         self.started = False
         self.complete = False
+        self.header_ready = False
+        self.first_cluster_offset: Optional[int] = None
         self.written = 0
         self.total_size = 0
         self.reader_pos = 0
@@ -4874,6 +5149,8 @@ class DiskMkvBuffer:
         self.state = "Initializing"
         self.upstream_stats = RelayStats()
         self.bucket = TokenBucket(src.s.download_limit_bps)
+        self._scanner = MkvHeaderScanner()
+        self._hdr_logged = False
         self._active_proc: Optional[subprocess.Popen] = None
         self._fd: Optional[int] = None
         self._fd_users = 0
@@ -4957,7 +5234,8 @@ class DiskMkvBuffer:
                     self.cond.wait(0.5)
                     continue
                 cap = self._cap_bytes()
-                if cap > 0 and self.waiters == 0 and (self.written - self.reader_pos) >= cap:
+                if (cap > 0 and self.header_ready and self.waiters == 0
+                        and (self.written - self.reader_pos) >= cap):
                     self.state = "Paused (buffer full)"
                     if last_pause != self.state:
                         last_pause = self.state
@@ -4968,32 +5246,63 @@ class DiskMkvBuffer:
                 return True
         return False
 
-    def _append_chunk(self, chunk: bytes) -> None:
+    def _append_chunk(self, chunk: bytes, *, expect_emb_sub: bool = False,
+                      used_remux: bool = False) -> None:
         if not chunk:
             return
+        log_msg: Optional[str] = None
         with self._use_fd() as fd:
             with self.cond:
                 off = self.written
                 os.pwrite(fd, chunk, off)
                 self.written += len(chunk)
+                self._scanner.feed(chunk)
+                if self._scanner.first_cluster_offset is not None:
+                    self.first_cluster_offset = self._scanner.first_cluster_offset
+                if not self.header_ready and self._scanner.is_header_ready(self.written, False):
+                    self.header_ready = True
+                if not self._hdr_logged and self._scanner.done:
+                    summary = self._scanner.summary()
+                    if summary is not None:
+                        self._hdr_logged = True
+                        lbl = "MKV header (remuxed)" if used_remux else "MKV header (from Jellyfin)"
+                        pfx = "WARNING " if (expect_emb_sub and "subtitle " not in summary) else ""
+                        log_msg = f"{pfx}{lbl}: {summary}"
                 self.state = "Buffering"
                 self.cond.notify_all()
+        if log_msg:
+            self.log(log_msg)
         self.upstream_stats.sent(len(chunk))
+
+    def _flush_header_log(self, expect_emb_sub: bool, used_remux: bool) -> None:
+        log_msg: Optional[str] = None
+        with self.lock:
+            if not self._hdr_logged:
+                summary = self._scanner.summary()
+                if summary is not None:
+                    self._hdr_logged = True
+                    lbl = "MKV header (remuxed)" if used_remux else "MKV header (from Jellyfin)"
+                    pfx = "WARNING " if (expect_emb_sub and "subtitle " not in summary) else ""
+                    log_msg = f"{pfx}{lbl}: {summary}"
+        if log_msg:
+            self.log(log_msg)
 
     def _run(self) -> None:
         used_remux = False
+        expect_emb_sub = False
         try:
             if self.ass_remux is not None:
                 proc, first = self.ass_remux.spawn_with_retry(self.start_position_secs, use_hls=False)
                 if proc is not None and proc.stdout is not None:
                     used_remux = True
+                    expect_emb_sub = True
                     with self.lock:
                         self._active_proc = proc
                     self.log("Disk MKV buffer: started (MKV + soft subtitle remux)")
                     try:
                         if not self.bucket.consume(len(first), self.stop_event):
                             raise _Stopped()
-                        self._append_chunk(first)
+                        self._append_chunk(first, expect_emb_sub=True, used_remux=True)
                         while not self.stop_event.is_set():
                             if not self._wait_buffer_room():
                                 raise _Stopped()
@@ -5002,7 +5311,7 @@ class DiskMkvBuffer:
                                 break
                             if not self.bucket.consume(len(chunk), self.stop_event):
                                 raise _Stopped()
-                            self._append_chunk(chunk)
+                            self._append_chunk(chunk, expect_emb_sub=True, used_remux=True)
                     finally:
                         with self.lock:
                             if self._active_proc is proc:
@@ -5015,7 +5324,7 @@ class DiskMkvBuffer:
                     )
 
             if not used_remux and not self.stop_event.is_set():
-                url = self.src.progressive_url()
+                url = self.src.progressive_url(self.start_position_secs)
                 req = urllib.request.Request(url, headers=self.src.headers(), method="GET")
                 sel_sub = self.src.selected_subtitle_track()
                 expect_emb_sub = (
@@ -5023,8 +5332,6 @@ class DiskMkvBuffer:
                     and not self.src.subtitle_burned_in()
                     and not (sel_sub is not None and sel_sub.is_external)
                 )
-                hdr_buf = bytearray()
-                hdr_logged = False
                 with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
                     self.log(f"Disk MKV buffer: started (Jellyfin MKV; {_describe_mkv_query(url)})")
                     while not self.stop_event.is_set():
@@ -5033,26 +5340,13 @@ class DiskMkvBuffer:
                         chunk = r.read(CHUNK)
                         if not chunk:
                             break
-                        if not hdr_logged and len(hdr_buf) < 262144:
-                            hdr_buf.extend(chunk[:262144 - len(hdr_buf)])
-                            if b"\x1f\x43\xb6\x75" in hdr_buf or len(hdr_buf) >= 262144:
-                                summary = inspect_mkv_header(bytes(hdr_buf))
-                                if summary is not None:
-                                    hdr_logged = True
-                                    pfx = "WARNING " if (expect_emb_sub and "subtitle " not in summary) else ""
-                                    self.log(f"{pfx}MKV header (from Jellyfin): {summary}")
-                                    hdr_buf.clear()
                         if not self.bucket.consume(len(chunk), self.stop_event):
                             raise _Stopped()
-                        self._append_chunk(chunk)
-                    if not hdr_logged and hdr_buf:
-                        summary = inspect_mkv_header(bytes(hdr_buf))
-                        if summary is not None:
-                            pfx = "WARNING " if (expect_emb_sub and "subtitle " not in summary) else ""
-                            self.log(f"{pfx}MKV header (from Jellyfin): {summary}")
+                        self._append_chunk(chunk, expect_emb_sub=expect_emb_sub, used_remux=False)
 
             if self.stop_event.is_set():
                 return
+            self._flush_header_log(expect_emb_sub, used_remux)
             with self.cond:
                 if self.written <= 0:
                     self.error = "upstream MKV stream returned no data"
@@ -5062,6 +5356,7 @@ class DiskMkvBuffer:
                     return
                 self.complete = True
                 self.total_size = self.written
+                self.header_ready = True
                 self.state = "Complete"
                 disk_bytes = self.written
                 elapsed = time.monotonic() - self.t0
@@ -5092,9 +5387,60 @@ class DiskMkvBuffer:
                 self.cond.wait(min(0.25, rem))
             return self.written > 0
 
-    def read_stream_into(self, wfile, stats: RelayStats, start: int = 0) -> None:
+    def wait_header_ready(self, timeout: float = 45.0) -> bool:
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            self.waiters += 1
+            self.cond.notify_all()
+            try:
+                while (not self.header_ready and not self.complete and not self.error
+                       and not self.stop_event.is_set()):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self.cond.wait(min(0.25, rem))
+                return bool(self.header_ready or (self.complete and self.written > 0))
+            finally:
+                self.waiters = max(0, self.waiters - 1)
+
+    def current_size(self) -> int:
+        with self.lock:
+            return self.total_size if self.complete else self.written
+
+    def check_offset(self, offset: int) -> tuple[int, bool, bool]:
+        with self.lock:
+            return (self.total_size if self.complete else self.written, self.complete, False)
+
+    def has_evictions(self) -> bool:
+        return False
+
+    def is_range_evicted(self, start: int, end: int) -> bool:
+        return False
+
+    def wait_offset(self, offset: int, timeout: float = 5.0) -> tuple[int, bool, bool]:
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            if self.written > offset or self.complete or self.error or self.stop_event.is_set():
+                return (self.total_size if self.complete else self.written, self.complete, False)
+            self.waiters += 1
+            self.cond.notify_all()
+            try:
+                while (self.written <= offset and not self.complete
+                       and not self.error and not self.stop_event.is_set()):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self.cond.wait(min(0.25, rem))
+                return (self.total_size if self.complete else self.written, self.complete, False)
+            finally:
+                self.waiters = max(0, self.waiters - 1)
+
+    def read_stream_into(self, wfile, stats: RelayStats, start: int = 0,
+                         max_end: Optional[int] = None) -> None:
         pos = max(0, int(start))
         while not self.stop_event.is_set():
+            if max_end is not None and pos > max_end:
+                return
             with self.cond:
                 if pos >= self.written:
                     if self.complete or self.error:
@@ -5113,6 +5459,8 @@ class DiskMkvBuffer:
                 else:
                     self.hits += 1
                 avail = min(CHUNK, self.written - pos)
+                if max_end is not None:
+                    avail = min(avail, max_end - pos + 1)
             with self._use_fd() as fd:
                 chunk = os.pread(fd, avail, pos)
             if not chunk:
@@ -5212,6 +5560,431 @@ class DiskMkvBuffer:
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=4.0)
         self._close_fd()
+
+
+class LiveMkvStream:
+    """
+    RAM-only seekable progressive MKV stream for --buffer live (ZERO disk writes).
+    Retains a pinned prefix [0 .. min(first_cluster_offset + 2 MiB, 48 MiB)] plus a
+    bounded rolling window (16 MiB) in RAM so VLC's Range: bytes=0- and backward
+    PreparePlayback -> mkv_jump_to(pos_c1) seeks hit RAM without respawning FFmpeg.
+    """
+
+    def __init__(self, src: JellyfinSource, log,
+                 ass_remux: Optional["SoftAssMkvRemuxer"] = None,
+                 start_position_secs: float = 0.0,
+                 pinned_extra: int = LIVE_MKV_PINNED_EXTRA,
+                 max_pinned: int = LIVE_MKV_MAX_PINNED,
+                 rolling_bytes: int = LIVE_MKV_ROLLING_BYTES):
+        self.src = src
+        self.log = log
+        self.ass_remux = ass_remux
+        self.start_position_secs = max(0.0, float(start_position_secs or 0.0))
+        self.pinned_extra = max(CHUNK, int(pinned_extra))
+        self.max_pinned = max(self.pinned_extra, int(max_pinned))
+        self.rolling_bytes = max(2 * CHUNK, int(rolling_bytes))
+        self.ahead_bytes = max(CHUNK, self.rolling_bytes // 2)
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.stop_event = threading.Event()
+        self.started = False
+        self.complete = False
+        self.header_ready = False
+        self.first_cluster_offset: Optional[int] = None
+        self.written = 0
+        self.total_size = 0
+        self.waiters = 0
+        self.hits = 0
+        self.misses = 0
+        self.error: Optional[str] = None
+        self.bucket = TokenBucket(src.s.download_limit_bps)
+        self._scanner = MkvHeaderScanner()
+        self._hdr_logged = False
+        self._pinned = bytearray()
+        self._pinned_frozen = False
+        self._rolling: collections.deque[tuple[int, bytes]] = collections.deque()
+        self._rolling_start = 0
+        self._rolling_bytes = 0
+        self._evicted_any = False
+        self._active_readers: dict[int, int] = {}
+        self._next_reader_id = 0
+        self._last_reader_pos = 0
+        self._active_proc: Optional[subprocess.Popen] = None
+        self.thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        with self.lock:
+            if self.started or self.stop_event.is_set():
+                return
+            self.started = True
+            self.thread = threading.Thread(target=self._run, name="live-mkv", daemon=True)
+            self.thread.start()
+
+    def _pinned_target_locked(self) -> int:
+        if self.first_cluster_offset is not None:
+            return min(self.first_cluster_offset + self.pinned_extra, self.max_pinned)
+        if self._scanner.non_mkv or self._scanner.scan_failed:
+            return min(self.pinned_extra, self.max_pinned)
+        return self.max_pinned
+
+    def _reader_anchor_locked(self) -> int:
+        if self._active_readers:
+            return min(self._active_readers.values())
+        return self._last_reader_pos
+
+    def _evict_rolling_locked(self) -> None:
+        anchor = self._reader_anchor_locked()
+        while self._rolling and self._rolling_bytes > self.rolling_bytes:
+            off, data = self._rolling[0]
+            if off + len(data) > anchor:
+                break
+            self._rolling.popleft()
+            self._rolling_bytes -= len(data)
+            self._evicted_any = True
+            self._rolling_start = self._rolling[0][0] if self._rolling else self.written
+
+    def _wait_room(self) -> bool:
+        while not self.stop_event.is_set():
+            with self.cond:
+                if not self.header_ready:
+                    return True
+                self._evict_rolling_locked()
+                if self.waiters > 0:
+                    return True
+                anchor = self._reader_anchor_locked()
+                ahead_limit = max(self._pinned_target_locked(), anchor + self.ahead_bytes)
+                if self.written < ahead_limit and self._rolling_bytes < self.rolling_bytes + CHUNK:
+                    return True
+                self.cond.wait(0.25)
+        return False
+
+    def _append_chunk(self, chunk: bytes, *, expect_emb_sub: bool = False,
+                      used_remux: bool = False) -> None:
+        if not chunk:
+            return
+        log_msg: Optional[str] = None
+        with self.cond:
+            off = self.written
+            self.written += len(chunk)
+            self._scanner.feed(chunk)
+            if self._scanner.first_cluster_offset is not None:
+                self.first_cluster_offset = self._scanner.first_cluster_offset
+            if not self.header_ready and self._scanner.is_header_ready(self.written, False):
+                self.header_ready = True
+            if not self._hdr_logged and self._scanner.done:
+                summary = self._scanner.summary()
+                if summary is not None:
+                    self._hdr_logged = True
+                    lbl = "MKV header (remuxed)" if used_remux else "MKV header (from Jellyfin)"
+                    pfx = "WARNING " if (expect_emb_sub and "subtitle " not in summary) else ""
+                    log_msg = f"{pfx}{lbl}: {summary}"
+
+            pinned_cap = self._pinned_target_locked()
+            rem = chunk
+            rem_off = off
+            if not self._pinned_frozen:
+                plen = len(self._pinned)
+                if plen < pinned_cap:
+                    take = min(len(rem), pinned_cap - plen)
+                    self._pinned.extend(rem[:take])
+                    rem = rem[take:]
+                    rem_off += take
+                if len(self._pinned) >= pinned_cap and (
+                    self.first_cluster_offset is not None
+                    or self._scanner.non_mkv
+                    or self._scanner.scan_failed
+                    or len(self._pinned) >= self.max_pinned
+                ):
+                    self._pinned_frozen = True
+            if rem:
+                if not self._rolling and not self._evicted_any:
+                    self._rolling_start = rem_off
+                self._rolling.append((rem_off, rem))
+                self._rolling_bytes += len(rem)
+                self._evict_rolling_locked()
+
+            self.cond.notify_all()
+        if log_msg:
+            self.log(log_msg)
+
+    def _flush_header_log(self, expect_emb_sub: bool, used_remux: bool) -> None:
+        log_msg: Optional[str] = None
+        with self.lock:
+            if not self._hdr_logged:
+                summary = self._scanner.summary()
+                if summary is not None:
+                    self._hdr_logged = True
+                    lbl = "MKV header (remuxed)" if used_remux else "MKV header (from Jellyfin)"
+                    pfx = "WARNING " if (expect_emb_sub and "subtitle " not in summary) else ""
+                    log_msg = f"{pfx}{lbl}: {summary}"
+        if log_msg:
+            self.log(log_msg)
+
+    def _run(self) -> None:
+        used_remux = False
+        expect_emb_sub = False
+        try:
+            if self.ass_remux is not None:
+                proc, first = self.ass_remux.spawn_with_retry(self.start_position_secs, use_hls=False)
+                if proc is not None and proc.stdout is not None:
+                    used_remux = True
+                    expect_emb_sub = True
+                    with self.lock:
+                        self._active_proc = proc
+                    self.log("Live MKV stream: started (MKV + soft subtitle remux)")
+                    try:
+                        if not self.bucket.consume(len(first), self.stop_event):
+                            raise _Stopped()
+                        self._append_chunk(first, expect_emb_sub=True, used_remux=True)
+                        while not self.stop_event.is_set():
+                            if not self._wait_room():
+                                raise _Stopped()
+                            chunk = proc.stdout.read(CHUNK)
+                            if not chunk:
+                                break
+                            if not self.bucket.consume(len(chunk), self.stop_event):
+                                raise _Stopped()
+                            self._append_chunk(chunk, expect_emb_sub=True, used_remux=True)
+                    finally:
+                        with self.lock:
+                            if self._active_proc is proc:
+                                self._active_proc = None
+                        self.ass_remux.release_process(proc)
+                else:
+                    self.log(
+                        f"WARNING Soft subtitle MKV remux failed ({self.ass_remux.last_error_summary()}) "
+                        "— falling back to Jellyfin MKV stream"
+                    )
+
+            if not used_remux and not self.stop_event.is_set():
+                url = self.src.progressive_url(self.start_position_secs)
+                req = urllib.request.Request(url, headers=self.src.headers(), method="GET")
+                sel_sub = self.src.selected_subtitle_track()
+                expect_emb_sub = (
+                    self.src.s.subtitle_index is not None
+                    and not self.src.subtitle_burned_in()
+                    and not (sel_sub is not None and sel_sub.is_external)
+                )
+                with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
+                    self.log(f"Live MKV stream: started (Jellyfin MKV; {_describe_mkv_query(url)})")
+                    while not self.stop_event.is_set():
+                        if not self._wait_room():
+                            raise _Stopped()
+                        chunk = r.read(CHUNK)
+                        if not chunk:
+                            break
+                        if not self.bucket.consume(len(chunk), self.stop_event):
+                            raise _Stopped()
+                        self._append_chunk(chunk, expect_emb_sub=expect_emb_sub, used_remux=False)
+
+            if self.stop_event.is_set():
+                return
+            self._flush_header_log(expect_emb_sub, used_remux)
+            with self.cond:
+                if self.written <= 0:
+                    self.error = "upstream MKV stream returned no data"
+                    self.cond.notify_all()
+                    self.log(f"WARNING Live MKV stream error: {self.error}")
+                    return
+                self.complete = True
+                self.total_size = self.written
+                self.header_ready = True
+                self.cond.notify_all()
+        except _Stopped:
+            return
+        except Exception as e:
+            if self.stop_event.is_set():
+                return
+            err = _short_error(e)
+            with self.cond:
+                self.error = err
+                self.cond.notify_all()
+            self.log(f"WARNING Live MKV stream error: {err}")
+
+    def wait_header_ready(self, timeout: float = 45.0) -> bool:
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            self.waiters += 1
+            self.cond.notify_all()
+            try:
+                while (not self.header_ready and not self.complete and not self.error
+                       and not self.stop_event.is_set()):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self.cond.wait(min(0.25, rem))
+                return bool(self.header_ready or (self.complete and self.written > 0))
+            finally:
+                self.waiters = max(0, self.waiters - 1)
+
+    def current_size(self) -> int:
+        with self.lock:
+            return self.total_size if self.complete else self.written
+
+    def _is_offset_evicted_locked(self, offset: int) -> bool:
+        if not self._evicted_any:
+            return False
+        if offset < len(self._pinned):
+            return False
+        if offset >= self._rolling_start:
+            return False
+        return True
+
+    def has_evictions(self) -> bool:
+        with self.lock:
+            return self._evicted_any
+
+    def is_range_evicted(self, start: int, end: int) -> bool:
+        with self.lock:
+            if not self._evicted_any:
+                return False
+            plen = len(self._pinned)
+            if end < plen:
+                return False
+            if start >= self._rolling_start:
+                return False
+            return True
+
+    def check_offset(self, offset: int) -> tuple[int, bool, bool]:
+        with self.lock:
+            sz = self.total_size if self.complete else self.written
+            return (sz, self.complete, self._is_offset_evicted_locked(offset))
+
+    def wait_offset(self, offset: int, timeout: float = 5.0) -> tuple[int, bool, bool]:
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            if self.written > offset or self.complete or self.error or self.stop_event.is_set():
+                sz = self.total_size if self.complete else self.written
+                return (sz, self.complete, self._is_offset_evicted_locked(offset))
+            self.waiters += 1
+            self.cond.notify_all()
+            try:
+                while (self.written <= offset and not self.complete
+                       and not self.error and not self.stop_event.is_set()):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self.cond.wait(min(0.25, rem))
+                sz = self.total_size if self.complete else self.written
+                return (sz, self.complete, self._is_offset_evicted_locked(offset))
+            finally:
+                self.waiters = max(0, self.waiters - 1)
+
+    def _read_locked(self, pos: int, want: int) -> Optional[bytes]:
+        plen = len(self._pinned)
+        if pos < plen:
+            return bytes(self._pinned[pos:min(plen, pos + want)])
+        if not self._rolling or pos < self._rolling_start or pos >= self.written:
+            return None
+        if pos - self._rolling_start <= self.written - pos:
+            for off, data in self._rolling:
+                cend = off + len(data)
+                if off <= pos < cend:
+                    s = pos - off
+                    return data[s:min(len(data), s + want)]
+        else:
+            for off, data in reversed(self._rolling):
+                cend = off + len(data)
+                if off <= pos < cend:
+                    s = pos - off
+                    return data[s:min(len(data), s + want)]
+        return None
+
+    def read_stream_into(self, wfile, stats: RelayStats, start: int = 0,
+                         max_end: Optional[int] = None) -> None:
+        pos = max(0, int(start))
+        with self.cond:
+            rid = self._next_reader_id
+            self._next_reader_id += 1
+            self._active_readers[rid] = pos
+            self.cond.notify_all()
+        try:
+            while not self.stop_event.is_set():
+                if max_end is not None and pos > max_end:
+                    return
+                with self.cond:
+                    if pos >= self.written:
+                        if self.complete or self.error:
+                            return
+                        self.misses += 1
+                        self.waiters += 1
+                        self.cond.notify_all()
+                        try:
+                            while (pos >= self.written and not self.complete
+                                   and not self.error and not self.stop_event.is_set()):
+                                self.cond.wait(0.25)
+                        finally:
+                            self.waiters = max(0, self.waiters - 1)
+                        if pos >= self.written:
+                            return
+                    else:
+                        self.hits += 1
+                    want = min(CHUNK, self.written - pos)
+                    if max_end is not None:
+                        want = min(want, max_end - pos + 1)
+                    chunk = self._read_locked(pos, want)
+                if not chunk:
+                    return
+                wfile.write(chunk)
+                stats.sent(len(chunk))
+                pos += len(chunk)
+                with self.cond:
+                    self._active_readers[rid] = pos
+                    if pos > self._last_reader_pos:
+                        self._last_reader_pos = pos
+                    self.cond.notify_all()
+        finally:
+            with self.cond:
+                self._active_readers.pop(rid, None)
+                self.cond.notify_all()
+
+    def read_range_into(self, wfile, start: int, end: int, stats: RelayStats) -> None:
+        pos = max(0, int(start))
+        last = int(end)
+        with self.cond:
+            rid = self._next_reader_id
+            self._next_reader_id += 1
+            self._active_readers[rid] = pos
+            self.cond.notify_all()
+        try:
+            while pos <= last and not self.stop_event.is_set():
+                want = min(CHUNK, last - pos + 1)
+                with self.lock:
+                    chunk = self._read_locked(pos, want)
+                    if chunk:
+                        self.hits += 1
+                if not chunk:
+                    raise OSError("unexpected EOF reading live MKV stream")
+                wfile.write(chunk)
+                stats.sent(len(chunk))
+                pos += len(chunk)
+                with self.cond:
+                    self._active_readers[rid] = pos
+                    if pos > self._last_reader_pos:
+                        self._last_reader_pos = pos
+                    self.cond.notify_all()
+        finally:
+            with self.cond:
+                self._active_readers.pop(rid, None)
+                self.cond.notify_all()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        with self.cond:
+            proc = self._active_proc
+            self._active_proc = None
+            self.cond.notify_all()
+        if proc is not None:
+            if self.ass_remux is not None:
+                self.ass_remux.release_process(proc)
+            else:
+                LocalHdrTranscoder._terminate_proc(proc)
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=4.0)
+        with self.lock:
+            self._pinned.clear()
+            self._rolling.clear()
+            self._rolling_bytes = 0
 
 
 class LocalHdrTranscoder:
@@ -5724,6 +6497,11 @@ class SoftAssMkvRemuxer:
         "error", "failed", "invalid", "unable", "could not",
         "no such", "unrecognized", "discarding",
     )
+    _BENIGN_SHUTDOWN_TOKENS = (
+        "immediate exit requested",
+        "error writing trailer",
+        "error closing file",
+    )
 
     def __init__(self, src: JellyfinSource, log,
                  hls_buffer: Optional[DiskHlsBuffer],
@@ -5972,8 +6750,11 @@ class SoftAssMkvRemuxer:
                 if not line:
                     continue
                 with self._lock:
+                    shutting_down = self._stopped or (proc not in self._procs)
                     self._last_stderr.append(line)
                 low = line.lower()
+                if shutting_down and any(tok in low for tok in self._BENIGN_SHUTDOWN_TOKENS):
+                    continue
                 if any(tok in low for tok in self._STDERR_WARN_TOKENS):
                     self.log(f"WARNING ffmpeg (sub-mkv): {line}")
         except Exception:
@@ -6078,7 +6859,7 @@ class SoftAssMkvRemuxer:
         ]
         if lang:
             cmd.extend(["-metadata:s:s:0", f"language={lang}"])
-        cmd.extend(["-disposition:s:0", "default"])
+        cmd.extend(["-disposition:v:0", "default", "-disposition:a:0", "default", "-disposition:s:0", "default"])
         if sel_audio is not None:
             if sel_audio.track_name:
                 cmd.extend(["-metadata:s:a:0", f"title={sel_audio.track_name}"])
@@ -6616,7 +7397,8 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                  raw_token: Optional[str] = None,
                  player_ctrl: Optional[PlayerControlState] = None,
                  ass_remux: Optional[SoftAssMkvRemuxer] = None,
-                 get_mkv_buffer=None):
+                 get_mkv_buffer=None,
+                 get_live_mkv=None):
     html = render_player_html(src, player_ctrl)
     master_path = f"{src.prefix}master.m3u8"
     subtitles_m3u8_path = f"{src.prefix}subtitles.m3u8"
@@ -6935,10 +7717,42 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                 return self._status(502)
             return self._serve_local_file(path, _segment_content_type(name), body)
 
-        def _serve_mkv_buffer(self, body: bool):
-            mb = get_mkv_buffer() if get_mkv_buffer is not None else None
-            if mb is None:
-                return self._proxy(src.progressive_url(), body)
+        def _send_416(self, total_or_written: int):
+            self.send_response(416)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes */{max(0, int(total_or_written))}")
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _serve_completed_mkv(self, mb, range_hdr: Optional[str]):
+            total = mb.total_size
+            parsed_r = _parse_range(range_hdr, total)
+            if parsed_r is None:
+                return self._send_416(total)
+            start, end, status = parsed_r
+            if total > 0 and mb.is_range_evicted(start, end):
+                return self._send_416(total)
+            length = max(0, end - start + 1) if total > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", "video/x-matroska")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            self._send_cors_headers()
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.end_headers()
+            if length == 0:
+                return
+            try:
+                mb.read_range_into(self.wfile, start, end, stats)
+            except (_Stopped, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            except OSError as e:
+                self.close_connection = True
+                log(f"{self.client_address[0]:<15} WARNING MKV buffer error: {e}")
+
+        def _serve_growing_mkv(self, mb, body: bool):
             mb.start()
             if not body:
                 if mb.complete:
@@ -6952,55 +7766,127 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                     self.close_connection = True
                     self.send_response(200)
                     self.send_header("Content-Type", "video/x-matroska")
+                    self.send_header("Accept-Ranges", "bytes")
                     self._send_cors_headers()
                     self.send_header("Connection", "close")
                     self.end_headers()
                 return
+
             if not mb.complete:
-                if not mb.wait_initial(45.0):
+                ready = mb.wait_header_ready(45.0)
+                if not ready and mb.current_size() <= 0:
                     return self._status(502)
+
+            range_hdr = self.headers.get("Range")
             if mb.complete:
-                total = mb.total_size
-                parsed_r = _parse_range(self.headers.get("Range"), total)
-                if parsed_r is None:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{total}")
-                    self._send_cors_headers()
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                start, end, status = parsed_r
-                length = max(0, end - start + 1) if total > 0 else 0
-                self.send_response(status)
+                return self._serve_completed_mkv(mb, range_hdr)
+
+            # Plain non-Range GET on an in-progress MKV -> clean 200 OK (no fake Content-Length)
+            if not range_hdr:
+                if mb.has_evictions():
+                    return self._status(502)
+                self.close_connection = True
+                self.send_response(200)
                 self.send_header("Content-Type", "video/x-matroska")
                 self.send_header("Accept-Ranges", "bytes")
+                self._send_cors_headers()
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    mb.read_stream_into(self.wfile, stats, start=0)
+                    with contextlib.suppress(OSError):
+                        self.wfile.flush()
+                except (_Stopped, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+                except OSError as e:
+                    log(f"{self.client_address[0]:<15} WARNING MKV stream error: {e}")
+                return
+
+            # In-progress Range GET -> growing-MKV HTTP 206 / 416 protocol (VLC libhttps + libmkv)
+            parsed_grow = _parse_growing_range(range_hdr)
+            if parsed_grow is None:
+                return self._send_416(mb.current_size())
+            start, req_end = parsed_grow
+
+            written, complete, evicted = mb.check_offset(start)
+            if complete:
+                return self._serve_completed_mkv(mb, range_hdr)
+            if evicted or start > written + MAX_RANGE_LOOKAHEAD:
+                return self._send_416(written)
+            if start >= written:
+                written, complete, evicted = mb.wait_offset(start, timeout=5.0)
+                if complete:
+                    return self._serve_completed_mkv(mb, range_hdr)
+                if evicted or start >= written:
+                    return self._send_416(written)
+
+            virtual_total = max(VIRTUAL_MKV_TOTAL, written + VIRTUAL_MKV_HEADROOM)
+            if req_end is None:
+                if mb.has_evictions() and mb.is_range_evicted(start, max(start, written - 1)):
+                    return self._send_416(written)
+                self.close_connection = True
+                self.send_response(206)
+                self.send_header("Content-Type", "video/x-matroska")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{virtual_total - 1}/{virtual_total}")
+                self._send_cors_headers()
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    mb.read_stream_into(self.wfile, stats, start=start, max_end=virtual_total - 1)
+                    with contextlib.suppress(OSError):
+                        self.wfile.flush()
+                except (_Stopped, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+                except OSError as e:
+                    log(f"{self.client_address[0]:<15} WARNING MKV stream error: {e}")
+                return
+
+            end = min(req_end, virtual_total - 1)
+            if end < written:
+                if mb.is_range_evicted(start, end):
+                    return self._send_416(written)
+                length = end - start + 1
+                self.send_response(206)
+                self.send_header("Content-Type", "video/x-matroska")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{virtual_total}")
                 self.send_header("Content-Length", str(length))
                 self._send_cors_headers()
-                if status == 206:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
                 self.end_headers()
-                if length == 0:
-                    return
                 try:
                     mb.read_range_into(self.wfile, start, end, stats)
                 except (_Stopped, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
                 except OSError as e:
                     self.close_connection = True
-                    log(f"{self.client_address[0]:<15} WARNING disk MKV buffer error: {e}")
+                    log(f"{self.client_address[0]:<15} WARNING MKV stream error: {e}")
                 return
+
+            if mb.has_evictions() and mb.is_range_evicted(start, max(start, written - 1)):
+                return self._send_416(written)
             self.close_connection = True
-            self.send_response(200)
+            self.send_response(206)
             self.send_header("Content-Type", "video/x-matroska")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{virtual_total}")
             self._send_cors_headers()
             self.send_header("Connection", "close")
             self.end_headers()
             try:
-                mb.read_stream_into(self.wfile, stats, start=0)
+                mb.read_stream_into(self.wfile, stats, start=start, max_end=end)
+                with contextlib.suppress(OSError):
+                    self.wfile.flush()
             except (_Stopped, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             except OSError as e:
-                log(f"{self.client_address[0]:<15} WARNING disk MKV buffer error: {e}")
+                log(f"{self.client_address[0]:<15} WARNING MKV stream error: {e}")
+
+        def _serve_mkv_buffer(self, body: bool):
+            mb = get_mkv_buffer() if get_mkv_buffer is not None else None
+            if mb is None:
+                return self._proxy(src.progressive_url(), body)
+            return self._serve_growing_mkv(mb, body)
 
         def _serve_ass_remux_mkv(self, body: bool, start_secs: float = 0.0):
             assert ass_remux is not None
@@ -7153,17 +8039,34 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                 return self._serve_file_buffer(body)
             if get_mkv_buffer is not None and get_mkv_buffer() is not None:
                 return self._serve_mkv_buffer(body)
-            if ass_remux is not None:
+            if local_hdr is not None:
+                return self._serve_local_mkv(body)
+            if get_live_mkv is not None and not src.is_static_direct():
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                ss = 0.0
+                ss: Optional[float] = None
                 if "ss" in qs:
                     try:
                         ss = max(0.0, float(qs["ss"][0]))
                     except ValueError:
-                        ss = 0.0
-                return self._serve_ass_remux_mkv(body, start_secs=ss)
-            if local_hdr is not None:
-                return self._serve_local_mkv(body)
+                        ss = None
+                seq: Optional[int] = None
+                if "v" in qs:
+                    try:
+                        seq = int(qs["v"][0])
+                    except ValueError:
+                        seq = None
+                lm = get_live_mkv(ss, seq)
+                if lm is not None:
+                    return self._serve_growing_mkv(lm, body)
+            if ass_remux is not None:
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                ss_val = 0.0
+                if "ss" in qs:
+                    try:
+                        ss_val = max(0.0, float(qs["ss"][0]))
+                    except ValueError:
+                        ss_val = 0.0
+                return self._serve_ass_remux_mkv(body, start_secs=ss_val)
             return self._proxy(src.progressive_url(), body)
 
         def _serve_vlc_playlist(self, body: bool):
@@ -7197,6 +8100,8 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                     return self._status(302, master_path)
                 if local_hdr is not None:
                     return self._serve_local_mkv(body)
+                if get_live_mkv is not None and not src.is_static_direct():
+                    return self._serve_progressive_mkv(body)
                 return self._proxy(src.progressive_url(), body)   # other players
             if path in ("/player", "/player.html"):
                 if hls_buffer is not None and body:
@@ -7952,13 +8857,17 @@ class VlcSession:
         while not self._stop_event.is_set():
             proc = self._proc
             if proc is not None and proc.poll() is not None:
+                rc = proc.returncode
                 with self._lock:
                     was_running = self.state != "Stopped"
                     self.connected = False
                     if self.state != "Error":
                         self.state = "Stopped"
                 if was_running and not self._stop_event.is_set():
-                    self.log("VLC closed")
+                    if rc not in (None, 0):
+                        self.log(f"VLC closed (exit code {rc})")
+                    else:
+                        self.log("VLC closed")
                 return
             try:
                 data = self._http_request("/requests/status.json", timeout=2.0)
@@ -10702,6 +11611,10 @@ class RelayServer:
         self.file_buffer: Optional[DiskFileBuffer] = None
         self.mkv_buffer: Optional[DiskMkvBuffer] = None
         self._mkv_seq = 0
+        self._live_mkv_lock = threading.Lock()
+        self._live_mkv: Optional[LiveMkvStream] = None
+        self._live_mkv_key: Optional[tuple[float, int]] = None
+        self._live_mkv_seq = 0
         self.local_hdr: Optional[LocalHdrTranscoder] = None
         self.ass_remux: Optional[SoftAssMkvRemuxer] = None
         self._caffeinate: Optional[subprocess.Popen] = None
@@ -10754,10 +11667,12 @@ class RelayServer:
                 make_handler(src, log, self.stats, self.local_hdr,
                              self.hls_buffer, self.file_buffer, self.raw_token,
                              player_ctrl=self.player_ctrl, ass_remux=self.ass_remux,
-                             get_mkv_buffer=lambda: self.mkv_buffer),
+                             get_mkv_buffer=lambda: self.mkv_buffer,
+                             get_live_mkv=self.get_live_mkv),
                 log,
             )
         except Exception:
+            self._stop_live_mkv()
             if self.mkv_buffer:
                 self.mkv_buffer.stop()
             if self.ass_remux:
@@ -10769,6 +11684,42 @@ class RelayServer:
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="relay",
                                        daemon=True)
         self.started_at = time.monotonic()
+
+    def _stop_live_mkv(self) -> None:
+        with self._live_mkv_lock:
+            old = self._live_mkv
+            self._live_mkv = None
+            self._live_mkv_key = None
+        if old is not None:
+            old.stop()
+
+    def get_live_mkv(self, start_secs: Optional[float] = None,
+                     seq: Optional[int] = None) -> Optional[LiveMkvStream]:
+        if (self.mkv_buffer is not None or self.file_buffer is not None
+                or self.local_hdr is not None or self.src.is_static_direct()):
+            return None
+        eff_start = round(
+            max(0.0, float(self.src.start_position_secs if start_secs is None else start_secs)),
+            3,
+        )
+        eff_seq = self._live_mkv_seq if seq is None else int(seq)
+        key = (eff_start, eff_seq)
+        old: Optional[LiveMkvStream] = None
+        with self._live_mkv_lock:
+            if (self._live_mkv is not None and self._live_mkv_key == key
+                    and not self._live_mkv.stop_event.is_set()):
+                return self._live_mkv
+            old = self._live_mkv
+            stream = LiveMkvStream(
+                self.src, self.log,
+                ass_remux=self.ass_remux,
+                start_position_secs=eff_start,
+            )
+            self._live_mkv = stream
+            self._live_mkv_key = key
+        if old is not None:
+            old.stop()
+        return stream
 
     def _remove_session_dir(self) -> None:
         d = self.session_dir
@@ -10932,15 +11883,21 @@ class RelayServer:
         if self.mkv_buffer is not None:
             url = f"{loop}/media/{safe_media_filename(self.src.title, '.mkv')}"
             return f"{url}?v={self._mkv_seq}" if self._mkv_seq > 0 else url
-        if self.ass_remux is not None:
-            url = f"{loop}/media/{safe_media_filename(self.src.title, '.mkv')}"
-            return f"{url}?ss={start_position_secs:.3f}" if start_position_secs >= 1.0 else url
         if self.file_buffer is not None:
             return f"{loop}/media/{safe_media_filename(self.src.title, '.mkv')}"
         if self._vlc_uses_hls():
             base = f"{loop}{self.src.prefix}master.m3u8"
             return f"{base}?sub=sidecar" if self.vlc_subtitle_config()[2] else base
-        return f"{loop}/media/{safe_media_filename(self.src.title, '.mkv')}"
+        url = f"{loop}/media/{safe_media_filename(self.src.title, '.mkv')}"
+        if not self.src.is_static_direct():
+            params: list[str] = []
+            if start_position_secs >= 1.0:
+                params.append(f"ss={start_position_secs:.3f}")
+            if self._live_mkv_seq > 0:
+                params.append(f"v={self._live_mkv_seq}")
+            if params:
+                return f"{url}?{'&'.join(params)}"
+        return url
 
     def start_vlc(self, start_position_secs: Optional[float] = None,
                   http_port: Optional[int] = None, http_password: Optional[str] = None,
@@ -11027,6 +11984,8 @@ class RelayServer:
             target = max(0.0, float(cur or 0.0) + float(delta_secs))
             if dur and dur > 1.0:
                 target = min(target, dur - 1.0)
+            self._stop_live_mkv()
+            self._live_mkv_seq += 1
             self.start_vlc(start_position_secs=target)
             return
         if self.vlc_session is not None:
@@ -11174,6 +12133,7 @@ class RelayServer:
         if self.thread.is_alive():
             self.httpd.shutdown()
         self.httpd.server_close()
+        self._stop_live_mkv()
         if self.mkv_buffer is not None:
             self.mkv_buffer.stop()
         if self.hls_buffer is not None:
