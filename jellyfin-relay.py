@@ -35,6 +35,7 @@ import concurrent.futures
 import contextlib
 import curses
 import errno
+import hashlib
 import hmac
 import html as html_lib
 import http.client
@@ -70,13 +71,17 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.17.3"
+VERSION = "2.17.4"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
 LEGACY_CONFIG_FILE = APP_DIR / "config.json"
 README_FILE = APP_DIR / "README.txt"
 CACHE_DIR = APP_DIR / "cache"
+FONT_CACHE_DIR = CACHE_DIR / "fonts"
+FONT_CACHE_MAX_BYTES = 200 * 1024 * 1024
+FONT_CACHE_MAX_ITEMS = 25
+SIDECAR_CACHE_TTL_SECS = 6 * 3600
 LOGS_DIR = APP_DIR / "logs"
 MAX_STREAM_LOGS = 20
 BIN_DIR = Path.home() / ".local" / "bin"
@@ -86,6 +91,7 @@ LAUNCHER_MARKER = "# jellyfin-relay launcher"
 DEVICE_ID = "mac-relay"
 KEEP = ("content-type", "content-length", "content-range", "accept-ranges")
 CHUNK = 65536
+STREAM_CHUNK = 16384
 UPSTREAM_TIMEOUT = 60
 MIN_FREE_DISK_BYTES = 1_000_000_000
 FILE_BLOCK = 256 * 1024
@@ -1380,6 +1386,7 @@ class Track:
     language: str = ""
     is_forced: bool = False
     title: str = ""
+    bitrate: Optional[int] = None
 
     @property
     def track_name(self) -> str:
@@ -1392,6 +1399,7 @@ class MediaAttachment:
     filename: str
     mimetype: str
     delivery_url: str = ""
+    size_bytes: Optional[int] = None
 
 
 _VTT_CUE_RE = re.compile(
@@ -2287,6 +2295,8 @@ class ItemInfo:
     resume_seconds: float = 0.0
     played: bool = False
     attachments: list = field(default_factory=list)
+    source_bitrate: Optional[int] = None
+    source_size_bytes: Optional[int] = None
 
 
 @dataclass
@@ -2935,6 +2945,8 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str,
             language=str(s.get("Language") or "").strip().lower(),
             is_forced=bool(s.get("IsForced")),
             title=str(s.get("Title") or "").strip(),
+            bitrate=(int(s["BitRate"]) if isinstance(s.get("BitRate"), (int, float))
+                     and s.get("BitRate") > 0 else None),
         )
         for s in streams if s.get("Type") == "Audio" and "Index" in s
     ]
@@ -2970,6 +2982,8 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str,
             filename=fname or f"font_{raw_att['Index']}.ttf",
             mimetype=mime or "application/x-truetype-font",
             delivery_url=str(raw_att.get("DeliveryUrl") or "").strip(),
+            size_bytes=(int(raw_att["Size"]) if isinstance(raw_att.get("Size"), (int, float))
+                        and raw_att.get("Size") > 0 else None),
         ))
     video_streams = [s for s in streams if s.get("Type") == "Video"]
     vs = next((s for s in video_streams if s.get("IsDefault")),
@@ -2992,6 +3006,12 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str,
         )
     ticks = source.get("RunTimeTicks") or ((item or {}).get("RunTimeTicks") if item else None)
     runtime_seconds = (float(ticks) / 10_000_000.0) if isinstance(ticks, (int, float)) and ticks > 0 else None
+    raw_src_size = source.get("Size")
+    source_size_bytes = int(raw_src_size) if isinstance(raw_src_size, (int, float)) and raw_src_size > 0 else None
+    raw_src_br = source.get("Bitrate")
+    source_bitrate = int(raw_src_br) if isinstance(raw_src_br, (int, float)) and raw_src_br > 0 else None
+    if source_bitrate is None and source_size_bytes and runtime_seconds and runtime_seconds > 0:
+        source_bitrate = int(source_size_bytes * 8 / runtime_seconds)
     default_audio = source.get("DefaultAudioStreamIndex")
     if not isinstance(default_audio, int) or all(t.index != default_audio for t in audio):
         default_audio = next((t.index for t in audio if t.is_default),
@@ -3036,7 +3056,300 @@ def fetch_item_info(base_url: str, item_id: str, api_key: str,
         outro_start_seconds=outro_secs, outro_source=outro_src,
         resume_seconds=resume_secs, played=played_flag,
         attachments=attachments,
+        source_bitrate=source_bitrate,
+        source_size_bytes=source_size_bytes,
     )
+
+
+def _estimate_direct_audio_bps(track: Optional[Track]) -> tuple[int, bool]:
+    """Return (bitrate_bps, is_estimated) for a Direct Play audio track."""
+    if track is not None and track.bitrate and track.bitrate > 0:
+        return int(track.bitrate), False
+    codec = (track.codec if track is not None else "").strip().lower()
+    channels = (track.channels if (track is not None and track.channels) else 2)
+    if codec in ("truehd", "mlp"):
+        return 3_000_000, True
+    if codec in ("dts", "dca"):
+        return 1_500_000, True
+    if codec in ("flac", "alac", "pcm", "wav"):
+        return (2_200_000 if channels > 2 else 1_000_000), True
+    if codec in ("eac3", "ec-3"):
+        return (640_000 if channels > 2 else 256_000), True
+    if codec in ("ac3", "ac-3"):
+        return (448_000 if channels > 2 else 192_000), True
+    if codec in ("opus", "aac", "mp3", "vorbis"):
+        return (384_000 if channels > 2 else 192_000), True
+    return 256_000, True
+
+
+def _clean_font_cache_name(att: MediaAttachment) -> str:
+    raw_base = os.path.basename((att.filename or "").replace("\\", "/"))
+    clean_base = re.sub(r'["\\/:*?<>|\r\n\x00-\x1f]+', "_", raw_base).lstrip(" .")
+    ext = Path(clean_base).suffix.lower()
+    if ext not in _FONT_EXTS:
+        clean_base = (clean_base.rstrip(" .") or f"font_{att.index}") + ".ttf"
+    return f"{att.index}_{clean_base}"
+
+
+def _font_cache_key(base_url: str, media_source_id: str) -> str:
+    raw = f"{base_url.rstrip('/')}|{media_source_id}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:20]
+
+
+def _has_cached_fonts(cache_key: str, attachments: list[MediaAttachment],
+                      cache_dir: Path = FONT_CACHE_DIR) -> bool:
+    if not cache_key:
+        return False
+    valid = [a for a in (attachments or []) if _is_font_attachment(a)][:40]
+    if not valid:
+        return False
+    cdir = cache_dir / cache_key
+    if not cdir.is_dir():
+        return False
+    for att in valid:
+        fp = cdir / _clean_font_cache_name(att)
+        try:
+            if not fp.is_file() or fp.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    try:
+        if dst.exists():
+            dst.unlink()
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _prune_font_cache(cache_dir: Path = FONT_CACHE_DIR,
+                      max_bytes: int = FONT_CACHE_MAX_BYTES,
+                      max_items: int = FONT_CACHE_MAX_ITEMS) -> None:
+    if not cache_dir.is_dir():
+        return
+    entries: list[tuple[float, int, Path]] = []
+    for entry in cache_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+            size = 0
+            for child in entry.iterdir():
+                if child.is_file():
+                    with contextlib.suppress(OSError):
+                        size += child.stat().st_size
+            entries.append((mtime, size, entry))
+        except OSError:
+            continue
+    entries.sort(key=lambda t: t[0])
+    total = sum(sz for _, sz, _ in entries)
+    count = len(entries)
+    for _, sz, path in entries:
+        if count <= max_items and total <= max_bytes:
+            break
+        shutil.rmtree(path, ignore_errors=True)
+        total -= sz
+        count -= 1
+
+
+def estimate_required_bandwidth(
+    settings: StreamSettings,
+    info: Optional[ItemInfo],
+    mode: str = "url",
+    cast_device: Optional["CastDevice"] = None,
+    fonts_cached: bool = False,
+) -> dict:
+    """Estimate sustained connection speed needed (bps) plus startup subtitle/font bytes."""
+    video = info.video if info else None
+    dr_plan = resolve_dynamic_range_plan(settings, video)
+    uses_local_hdr = dr_plan == "hdr_local_transcode"
+
+    audio_track: Optional[Track] = None
+    if info and info.audio:
+        target_a = settings.audio_index if settings.audio_index is not None else info.default_audio
+        audio_track = next((t for t in info.audio if t.index == target_a), info.audio[0])
+
+    sub_track: Optional[Track] = None
+    if info and settings.subtitle_index is not None:
+        sub_track = next((t for t in info.subtitles if t.index == settings.subtitle_index), None)
+
+    if uses_local_hdr:
+        video_transcoded = False
+    elif dr_plan == "hdr_to_sdr_tonemap":
+        video_transcoded = True
+    elif dr_plan == "hdr_direct" and (
+        settings.video_codec == "direct" or (video and video.is_dovi_only)
+    ):
+        video_transcoded = False
+    else:
+        video_transcoded = settings.video_codec != "direct"
+
+    burned_in = False
+    if settings.subtitle_index is not None and video_transcoded:
+        if settings.subtitle_mode == "burn":
+            burned_in = True
+        elif settings.subtitle_mode == "auto" and sub_track is not None:
+            if not sub_track.is_text:
+                burned_in = True
+            elif mode != "vlc":
+                burned_in = _is_styled_subtitle_codec(sub_track.codec)
+
+    default_audio = info.default_audio if info else None
+    is_static_direct = True
+    if dr_plan in ("hdr_to_sdr_tonemap", "hdr_local_transcode", "sdr_unknown"):
+        is_static_direct = False
+    elif settings.video_codec != "direct" and not (
+        video and video.is_dovi_only and dr_plan == "hdr_direct"
+    ):
+        is_static_direct = False
+    elif settings.audio_codec != "direct":
+        is_static_direct = False
+    elif sub_track is not None and sub_track.is_external and mode != "vlc":
+        is_static_direct = False
+    elif settings.audio_index is not None and (
+        default_audio is None or settings.audio_index != default_audio
+    ):
+        is_static_direct = False
+
+    eff_vcodec = ("h264" if (dr_plan == "hdr_to_sdr_tonemap" and settings.video_codec == "direct")
+                  else settings.video_codec)
+    if settings.audio_codec == "direct":
+        eff_ac = 6
+    else:
+        eff_ac = resolve_audio_channels(settings.audio_codec, settings.audio_channels)[0]
+    uses_fmp4 = (
+        dr_plan == "hdr_direct"
+        or eff_vcodec in ("direct", "hevc")
+        or settings.audio_codec in ("direct", "opus", "eac3")
+        or (settings.audio_codec != "direct" and eff_ac > 2)
+    )
+    transport_label = "MKV" if is_static_direct else ("fMP4 HLS" if uses_fmp4 else "TS HLS")
+
+    video_unknown = False
+    video_bps: Optional[int]
+    if settings.video_codec != "direct":
+        video_bps = settings.video_bitrate
+    elif dr_plan == "hdr_to_sdr_tonemap":
+        base_v = video.bitrate if (video and video.bitrate) else 20_000_000
+        video_bps = min(max(base_v, 12_000_000), 40_000_000)
+    elif video and video.bitrate:
+        video_bps = video.bitrate
+    elif info and info.source_bitrate:
+        video_bps = info.source_bitrate
+    else:
+        video_bps = None
+        video_unknown = True
+
+    if settings.audio_codec != "direct":
+        audio_bps = effective_audio_bitrate(settings.audio_codec, settings.audio_bitrate)
+        audio_estimated = False
+    else:
+        audio_bps, audio_estimated = _estimate_direct_audio_bps(audio_track)
+
+    font_atts = [a for a in (info.attachments if info else []) if _is_font_attachment(a)]
+    uses_sidecar_fonts = (
+        mode == "vlc"
+        and not is_static_direct
+        and settings.subtitle_index is not None
+        and sub_track is not None
+        and _is_styled_subtitle_codec(sub_track.codec)
+        and not burned_in
+        and len(font_atts) > 0
+    )
+    raw_startup_bytes = 0
+    if uses_sidecar_fonts:
+        raw_startup_bytes = sum(
+            a.size_bytes if (a.size_bytes and a.size_bytes > 0) else 650_000
+            for a in font_atts
+        ) + 150_000
+    elif (mode == "vlc" and not is_static_direct and sub_track is not None
+          and sub_track.is_text and not burned_in):
+        raw_startup_bytes = 150_000
+    startup_bytes = 0 if (uses_sidecar_fonts and fonts_cached) else raw_startup_bytes
+
+    sub_bps = (
+        100_000
+        if (is_static_direct and sub_track is not None and not sub_track.is_text
+            and not (info and info.source_bitrate))
+        else 0
+    )
+
+    used_source_total = False
+    source_bps: Optional[int] = info.source_bitrate if (info and info.source_bitrate) else None
+    if video_unknown or video_bps is None:
+        overhead_pct = 0.0
+        total_bps: Optional[int] = None
+    elif is_static_direct and info and info.source_bitrate:
+        used_source_total = True
+        overhead_pct = 0.08
+        total_bps = int(round(info.source_bitrate * (1.0 + overhead_pct)))
+    else:
+        is_video_from_source = (
+            settings.video_codec == "direct"
+            and info is not None
+            and info.source_bitrate is not None
+            and video_bps == info.source_bitrate
+        )
+        if is_video_from_source:
+            if settings.audio_codec == "direct":
+                raw_bps = video_bps
+            else:
+                direct_a_est, _ = _estimate_direct_audio_bps(audio_track)
+                raw_bps = max(0, video_bps - direct_a_est) + audio_bps
+        else:
+            raw_bps = video_bps + audio_bps + sub_bps
+        overhead_pct = 0.10 if (is_static_direct or uses_fmp4) else 0.16
+        total_bps = int(round(raw_bps * (1.0 + overhead_pct)))
+
+    cap_too_low = (
+        settings.buffer_mode == "disk"
+        and settings.download_limit_bps > 0
+        and total_bps is not None
+        and settings.download_limit_bps < total_bps
+    )
+    return {
+        "total_bps": total_bps,
+        "video_bps": video_bps,
+        "audio_bps": audio_bps,
+        "audio_estimated": audio_estimated,
+        "overhead_pct": overhead_pct,
+        "transport_label": transport_label,
+        "used_source_total": used_source_total,
+        "source_bps": source_bps,
+        "font_count": len(font_atts),
+        "uses_sidecar_fonts": uses_sidecar_fonts,
+        "fonts_cached": bool(fonts_cached and uses_sidecar_fonts),
+        "startup_bytes": startup_bytes,
+        "cap_too_low": cap_too_low,
+        "unknown": video_unknown,
+    }
+
+
+def format_expected_bandwidth(est: dict, settings: StreamSettings) -> tuple[str, str]:
+    """Return (display_text, color_kind) for the Needed bandwidth TUI row."""
+    if est["unknown"] or est["total_bps"] is None:
+        return ("Depends on source  (Video is Direct — select a stream)", "dim")
+    tot_s = f"~{est['total_bps'] / 1_000_000:.1f} Mbps"
+    if est["used_source_total"] and est["source_bps"]:
+        src_mbps = est["source_bps"] / 1_000_000
+        parts = [f"source {src_mbps:.1f} Mbps incl. tracks/subs/fonts + margin"]
+    else:
+        v_s = f"{fmt_mbps(est['video_bps'])} video"
+        a_pfx = "~" if est["audio_estimated"] else ""
+        a_s = f"{a_pfx}{fmt_kbps(est['audio_bps'])} audio"
+        parts = [f"{v_s} + {a_s} + {est['transport_label']}"]
+    if est["uses_sidecar_fonts"] and est["font_count"] > 0:
+        if est["fonts_cached"]:
+            parts.append(f"{est['font_count']} fonts cached")
+        else:
+            mb = max(1, int(round(est["startup_bytes"] / (1024 * 1024))))
+            parts.append(f"+{est['font_count']} fonts (~{mb} MB) at start")
+    if est["cap_too_low"]:
+        parts.append(f"⚠ cap {fmt_mbps(settings.download_limit_bps)} < needed")
+    return (f"{tot_s}  ({' · '.join(parts)})", "warn" if est["cap_too_low"] else "ok")
 
 
 _HDR_ENCODER_CACHE: dict[str, Optional[str]] = {}
@@ -3751,6 +4064,7 @@ class DiskHlsBuffer:
         self.waiters: dict[int, int] = {}
         self.init_waiters = 0
         self.last_miss: Optional[int] = None
+        self._prefetch_held: bool = False
         self.stop_event = threading.Event()
         self.thread: Optional[threading.Thread] = None
         self.started = False
@@ -3904,6 +4218,10 @@ class DiskHlsBuffer:
                         "path": self.cache_dir / init_name,
                         "state": 0,
                         "size": 0,
+                        "written": 0,
+                        "expected_size": None,
+                        "part_path": None,
+                        "dl_gen": 0,
                     }
                     replaced = raw_line[:m.start(1)] + init_name + raw_line[m.end(1):]
                     out_lines.append(replaced)
@@ -3930,6 +4248,10 @@ class DiskHlsBuffer:
                 "path": self.cache_dir / seg_name,
                 "state": 0,
                 "size": 0,
+                "written": 0,
+                "expected_size": None,
+                "part_path": None,
+                "dl_gen": 0,
             })
             out_lines.append(seg_name)
 
@@ -3972,39 +4294,89 @@ class DiskHlsBuffer:
             self.cond.notify_all()
         self.log(f"Disk buffer: HLS ready ({len(segments)} segments, {fmt_duration(total_secs)})")
 
-    def _download(self, url: str, path: Path) -> int:
+    def hold_prefetch(self) -> None:
+        with self.cond:
+            self._prefetch_held = True
+
+    def release_prefetch(self) -> None:
+        with self.cond:
+            self._prefetch_held = False
+            self.cond.notify_all()
+
+    def _download(self, entry: dict) -> int:
+        path = entry["path"]
         part = path.with_suffix(path.suffix + ".part")
         total = 0
+        fd = -1
         try:
-            resp = self._http.open(url, self.src.headers(), timeout=UPSTREAM_TIMEOUT)
-            with part.open("wb") as f:
-                while True:
-                    if self.stop_event.is_set():
-                        raise _Stopped()
-                    chunk = resp.read(CHUNK)
-                    if not chunk:
-                        break
-                    if not self.bucket.consume(len(chunk), self.stop_event):
-                        raise _Stopped()
-                    f.write(chunk)
-                    total += len(chunk)
-                    self.upstream_stats.sent(len(chunk))
+            resp = self._http.open(entry["url"], self.src.headers(), timeout=UPSTREAM_TIMEOUT)
+            cl_hdr = resp.getheader("Content-Length")
+            expected_size = (
+                int(cl_hdr) if (cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > 0) else None
+            )
+            fd = os.open(str(part), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with self.cond:
+                entry["dl_gen"] = entry.get("dl_gen", 0) + 1
+                entry["state"] = 2
+                entry["written"] = 0
+                entry["expected_size"] = expected_size
+                entry["part_path"] = part
+                self.cond.notify_all()
+            while True:
+                if self.stop_event.is_set():
+                    raise _Stopped()
+                with self.cond:
+                    has_w = self._has_active_waiter_locked()
+                chunk = resp.read(STREAM_CHUNK if has_w else CHUNK)
+                if not chunk:
+                    break
+                if not self.bucket.consume(len(chunk), self.stop_event):
+                    raise _Stopped()
+                mv = memoryview(chunk)
+                off = 0
+                while off < len(mv):
+                    off += os.write(fd, mv[off:])
+                total += len(chunk)
+                self.upstream_stats.sent(len(chunk))
+                with self.cond:
+                    entry["written"] = total
+                    self.cond.notify_all()
+            os.close(fd)
+            fd = -1
             if resp.will_close:
                 self._http.close()
+            if expected_size is not None and total < expected_size:
+                raise http.client.IncompleteRead(b"", expected_size - total)
             os.replace(part, path)
+            with self.cond:
+                entry["state"] = 1
+                entry["size"] = total
+                entry["written"] = total
+                entry["part_path"] = None
+                self.cond.notify_all()
             return total
         except BaseException:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
             self._http.close()
             try:
                 part.unlink()
             except OSError:
                 pass
+            with self.cond:
+                entry["dl_gen"] = entry.get("dl_gen", 0) + 1
+                entry["state"] = 0
+                entry["written"] = 0
+                entry["expected_size"] = None
+                entry["part_path"] = None
+                self.cond.notify_all()
             raise
 
     def _has_active_waiter_locked(self) -> bool:
-        if self.init and self.init["state"] == 0 and self.init_waiters > 0:
+        if self.init and self.init["state"] in (0, 2) and self.init_waiters > 0:
             return True
-        return any(cnt > 0 and self.segments[idx]["state"] == 0
+        return any(cnt > 0 and self.segments[idx]["state"] in (0, 2)
                    for idx, cnt in self.waiters.items())
 
     def _next_locked(self):
@@ -4054,6 +4426,9 @@ class DiskHlsBuffer:
                     break
 
                 if not self._has_active_waiter_locked():
+                    if self._prefetch_held and nxt != "init" and nxt != self.start_idx:
+                        self.cond.wait(0.25)
+                        continue
                     cap = self.src.s.buffer_ahead_mins * 60
                     ahead = self._ahead_secs_locked()
                     if cap > 0 and ahead >= cap:
@@ -4074,7 +4449,7 @@ class DiskHlsBuffer:
                 last_pause_state = ""
                 self.state = "Buffering"
                 entry = self.init if nxt == "init" else self.segments[nxt]
-                url, path, label = entry["url"], entry["path"], entry["name"]
+                label = entry["name"]
 
             backoffs = (1, 2, 4, 8)
             size = 0
@@ -4084,7 +4459,7 @@ class DiskHlsBuffer:
                 if self.stop_event.is_set():
                     return
                 try:
-                    size = self._download(url, path)
+                    size = self._download(entry)
                     ok = True
                     break
                 except _Stopped:
@@ -4094,7 +4469,7 @@ class DiskHlsBuffer:
                     if e.code < 500 or attempt >= len(backoffs):
                         break
                     self.stop_event.wait(backoffs[attempt])
-                except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+                except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as e:
                     err_msg = _short_error(e)
                     if attempt >= len(backoffs):
                         break
@@ -4143,7 +4518,7 @@ class DiskHlsBuffer:
             self.waiters[0] = self.waiters.get(0, 0) + 1
             self.cond.notify_all()
             try:
-                while seg0["state"] == 0 and not self._ts_pts_probed and not self.stop_event.is_set():
+                while seg0["state"] in (0, 2) and not self._ts_pts_probed and not self.stop_event.is_set():
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
@@ -4217,6 +4592,94 @@ class DiskHlsBuffer:
             with self.cond:
                 self.cond.wait(min(0.25, max(0.05, deadline - time.monotonic())))
 
+    def release_segment_waiter(self, wait_key: Any) -> None:
+        if wait_key is None:
+            return
+        with self.cond:
+            if wait_key == "init":
+                self.init_waiters = max(0, self.init_waiters - 1)
+            else:
+                rem_w = self.waiters.get(wait_key, 1) - 1
+                if rem_w <= 0:
+                    self.waiters.pop(wait_key, None)
+                else:
+                    self.waiters[wait_key] = rem_w
+            self.cond.notify_all()
+
+    def open_segment_stream(self, name: str, timeout: float = 90.0):
+        """Return completed ('file', path, ...) or live in-flight ('stream', rfd, entry, expected_size, dl_gen, wait_key)."""
+        if not self.wait_ready(timeout=min(30.0, timeout)):
+            return None
+        deadline = time.monotonic() + timeout
+        returned_stream = False
+        wait_key: Any = None
+        with self.cond:
+            if self.init and name == self.init["name"]:
+                entry = self.init
+                if entry["state"] == 1:
+                    self.hits += 1
+                    self.cond.notify_all()
+                    return ("file", entry["path"], None, None, None, None)
+                if entry["state"] == -1:
+                    entry["state"] = 0
+                self.misses += 1
+                self.init_waiters += 1
+                wait_key = "init"
+                self.cond.notify_all()
+            else:
+                m = re.match(r"^seg_(\d+)\.[^/\\]+$", name)
+                if not m:
+                    raise KeyError(name)
+                idx = int(m.group(1))
+                if not (0 <= idx < len(self.segments)) or self.segments[idx]["name"] != name:
+                    raise KeyError(name)
+                entry = self.segments[idx]
+                self.playback_idx = idx
+                self.has_served_segment = True
+                if entry["state"] == 1:
+                    self.hits += 1
+                    self.cond.notify_all()
+                    return ("file", entry["path"], None, None, None, None)
+                if entry["state"] == -1:
+                    entry["state"] = 0
+                self.misses += 1
+                self.waiters[idx] = self.waiters.get(idx, 0) + 1
+                self.last_miss = idx
+                wait_key = idx
+                self.cond.notify_all()
+            try:
+                while not self.stop_event.is_set():
+                    if entry["state"] == 1:
+                        return ("file", entry["path"], None, None, None, None)
+                    if entry["state"] == -1:
+                        return None
+                    part_p = entry.get("part_path")
+                    if entry["state"] == 2 and entry.get("written", 0) > 0 and part_p is not None:
+                        try:
+                            rfd = os.open(str(part_p), os.O_RDONLY)
+                        except FileNotFoundError:
+                            if entry["path"].exists():
+                                return ("file", entry["path"], None, None, None, None)
+                        else:
+                            returned_stream = True
+                            return ("stream", rfd, entry, entry.get("expected_size"),
+                                    entry.get("dl_gen", 0), wait_key)
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return None
+                    self.cond.wait(min(0.25, rem))
+                return None
+            finally:
+                if not returned_stream:
+                    if wait_key == "init":
+                        self.init_waiters = max(0, self.init_waiters - 1)
+                    elif wait_key is not None:
+                        rem_w = self.waiters.get(wait_key, 1) - 1
+                        if rem_w <= 0:
+                            self.waiters.pop(wait_key, None)
+                        else:
+                            self.waiters[wait_key] = rem_w
+
     def get_segment(self, name: str, timeout: float = 90.0) -> Optional[Path]:
         if not self.wait_ready(timeout=min(30.0, timeout)):
             return None
@@ -4233,7 +4696,7 @@ class DiskHlsBuffer:
                 self.init_waiters += 1
                 self.cond.notify_all()
                 try:
-                    while self.init["state"] == 0 and not self.stop_event.is_set():
+                    while self.init["state"] in (0, 2) and not self.stop_event.is_set():
                         rem = deadline - time.monotonic()
                         if rem <= 0:
                             return None
@@ -4262,7 +4725,7 @@ class DiskHlsBuffer:
             self.last_miss = idx
             self.cond.notify_all()
             try:
-                while seg["state"] == 0 and not self.stop_event.is_set():
+                while seg["state"] in (0, 2) and not self.stop_event.is_set():
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         return None
@@ -4279,8 +4742,12 @@ class DiskHlsBuffer:
         with self.lock:
             total_n = len(self.segments)
             buffered_secs = sum(s["dur"] for s in self.segments if s["state"] == 1)
-            disk_bytes = (sum(s["size"] for s in self.segments if s["state"] == 1)
-                          + (self.init["size"] if self.init and self.init["state"] == 1 else 0))
+            disk_bytes = (
+                sum(s["size"] if s["state"] == 1 else (s.get("written", 0) if s["state"] == 2 else 0)
+                    for s in self.segments)
+                + (self.init["size"] if self.init and self.init["state"] == 1
+                   else (self.init.get("written", 0) if self.init and self.init["state"] == 2 else 0))
+            )
             progress = (buffered_secs / self.total_secs) if self.total_secs > 0 else (
                 (sum(1 for s in self.segments if s["state"] == 1) / total_n) if total_n else 0.0
             )
@@ -5994,13 +6461,70 @@ def make_handler(src: JellyfinSource, log, stats: RelayStats,
                 return self._send_bytes(200, "application/vnd.apple.mpegurl",
                                         hls_buffer.index_bytes, body,
                                         {"Cache-Control": "no-cache"})
+            if not body or "Range" in self.headers:
+                try:
+                    path = hls_buffer.get_segment(name)
+                except KeyError:
+                    return self._status(404)
+                if not path:
+                    return self._status(502)
+                return self._serve_local_file(path, _segment_content_type(name), body)
             try:
-                path = hls_buffer.get_segment(name)
+                res = hls_buffer.open_segment_stream(name)
             except KeyError:
                 return self._status(404)
-            if not path:
+            if res is None:
                 return self._status(502)
-            return self._serve_local_file(path, _segment_content_type(name), body)
+            kind, payload, entry, expected_size, dl_gen, wait_key = res
+            if kind == "file":
+                return self._serve_local_file(payload, _segment_content_type(name), body)
+            rfd = payload
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", _segment_content_type(name))
+                self._send_cors_headers()
+                if expected_size is not None and expected_size > 0:
+                    self.send_header("Content-Length", str(expected_size))
+                else:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                pos = 0
+                while True:
+                    with hls_buffer.cond:
+                        while (
+                            entry.get("written", 0) <= pos
+                            and entry["state"] == 2
+                            and entry.get("dl_gen", 0) == dl_gen
+                            and not hls_buffer.stop_event.is_set()
+                        ):
+                            hls_buffer.cond.wait(0.25)
+                        avail = entry.get("written", 0)
+                        st = entry["state"]
+                        gen_ok = (entry.get("dl_gen", 0) == dl_gen)
+                        final_size = entry["size"]
+                    if not gen_ok:
+                        self.close_connection = True
+                        break
+                    while pos < avail:
+                        data = os.pread(rfd, min(CHUNK, avail - pos), pos)
+                        if not data:
+                            break
+                        self.wfile.write(data)
+                        stats.sent(len(data))
+                        pos += len(data)
+                    self.wfile.flush()
+                    if st == 1 and gen_ok and pos >= final_size:
+                        break
+                    if st == -1 or hls_buffer.stop_event.is_set():
+                        self.close_connection = True
+                        break
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.close_connection = True
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(rfd)
+                hls_buffer.release_segment_waiter(wait_key)
 
         def _proxy(self, upstream, body, playlist=False, is_master=False, strip_subs=False):
             hdrs = src.headers()
@@ -6565,16 +7089,18 @@ class VlcSession:
 
     MAX_FONT_ATTACHMENTS = 40
     MAX_TOTAL_FONT_BYTES = 40 * 1024 * 1024
-    FONT_DOWNLOAD_TIMEOUT = 3.5
-    FONT_TOTAL_BUDGET_SECS = 8.0
+    FONT_DOWNLOAD_TIMEOUT = 8.0
+    FONT_TOTAL_BUDGET_SECS = 15.0
 
     def __init__(self, log, vlc_binary: Optional[str] = None,
                  http_port: Optional[int] = None, http_password: Optional[str] = None,
                  kiosk_fullscreen: bool = False, window_controller: Any = None,
                  is_hidden_probe: Any = None,
-                 hide_retry_delays: tuple[float, ...] = (0.08, 0.22, 0.34, 0.45, 0.60, 0.90)):
+                 hide_retry_delays: tuple[float, ...] = (0.08, 0.22, 0.34, 0.45, 0.60, 0.90),
+                 asset_cache_dir: Optional[Path] = None):
         self.log = log
         self._vlc_binary = vlc_binary
+        self._asset_cache_dir: Path = Path(asset_cache_dir) if asset_cache_dir is not None else FONT_CACHE_DIR
         self.http_port = int(http_port) if http_port else _find_loopback_port()
         self.http_password = http_password if http_password is not None else secrets.token_urlsafe(16)
         self._auth_header = "Basic " + base64.b64encode(
@@ -6773,10 +7299,60 @@ class VlcSession:
             self._set_window_visible(False)
             self._schedule_hide_settle()
 
-    def _download_subtitle_file(self, url: str, headers: Optional[dict],
-                                offset_secs: float = 0.0,
-                                subtitle_name: Optional[str] = None,
-                                subtitle_lang: Optional[str] = None) -> Optional[Path]:
+    def _fetch_raw_subtitle_bytes(self, url: str, headers: Optional[dict],
+                                  cache_path: Optional[Path] = None) -> bytes:
+        req = urllib.request.Request(url, headers=headers or {}, method="GET")
+        with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
+            data = r.read()
+        if not data:
+            raise RuntimeError("empty subtitle response")
+        if cache_path is not None:
+            with contextlib.suppress(OSError):
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_c = cache_path.parent / f".{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                tmp_c.write_bytes(data)
+                os.replace(tmp_c, cache_path)
+        return data
+
+    def _download_single_font(self, att: MediaAttachment, url: str,
+                              headers: Optional[dict], fonts_dir: Path,
+                              deadline: float,
+                              cache_dir: Optional[Path] = None) -> Optional[Path]:
+        if self._stop_event.is_set() or time.monotonic() >= deadline:
+            return None
+        try:
+            req = urllib.request.Request(url, headers=headers or {}, method="GET")
+            with urllib.request.urlopen(req, timeout=self.FONT_DOWNLOAD_TIMEOUT) as r:
+                fbytes = r.read(self.MAX_TOTAL_FONT_BYTES + 1)
+            if not fbytes or len(fbytes) > self.MAX_TOTAL_FONT_BYTES or self._stop_event.is_set():
+                return None
+            flat_name = _clean_font_cache_name(att)
+            fpath = fonts_dir / flat_name
+            fpath.write_bytes(fbytes)
+            if cache_dir is not None:
+                with contextlib.suppress(OSError):
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_c = cache_dir / f".{flat_name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    tmp_c.write_bytes(fbytes)
+                    os.replace(tmp_c, cache_dir / flat_name)
+            return fpath
+        except Exception:
+            return None
+
+    def _prepare_sidecar_and_fonts(
+        self,
+        url: str,
+        headers: Optional[dict],
+        offset_secs: float = 0.0,
+        subtitle_name: Optional[str] = None,
+        subtitle_lang: Optional[str] = None,
+        font_attachments: Optional[list[tuple[MediaAttachment, str]]] = None,
+        asset_cache_key: Optional[str] = None,
+    ) -> tuple[Optional[Path], Optional[Path], int, int, int, bool]:
+        """Fetch sidecar subtitle & font attachments in parallel with persistent SSD caching.
+
+        Returns (sub_path, fonts_dir, fonts_loaded, failed_fonts, fonts_cached_hits, sub_cached).
+        """
         tmp = Path(tempfile.mkdtemp(prefix="jellyfin-relay-sub-"))
         self._sub_temp_dir = tmp
         low_path = urllib.parse.urlsplit(url).path.lower()
@@ -6787,111 +7363,149 @@ class VlcSession:
         else:
             ext, kind = ".vtt", "vtt"
         lang_tag = re.sub(r"[^a-zA-Z0-9]+", "", (subtitle_lang or "")).strip().lower()
-        if lang_tag in ("", "und", "unknown", "none"):
-            fname = f"sub{ext}"
-        else:
-            fname = f"sub.{lang_tag}{ext}"
+        fname = f"sub{ext}" if lang_tag in ("", "und", "unknown", "none") else f"sub.{lang_tag}{ext}"
         sub_path = tmp / fname
+
+        cdir = (self._asset_cache_dir / asset_cache_key) if asset_cache_key else None
+        raw_sub_cache = (
+            cdir / f"raw_{hashlib.sha256(urllib.parse.urlsplit(url).path.encode('utf-8')).hexdigest()[:12]}{ext}"
+            if cdir is not None else None
+        )
+        raw_sub_bytes: Optional[bytes] = None
+        sub_cached = False
+        if raw_sub_cache is not None:
+            try:
+                st = raw_sub_cache.stat()
+                if st.st_size > 0 and (time.time() - st.st_mtime) < SIDECAR_CACHE_TTL_SECS:
+                    raw_sub_bytes = raw_sub_cache.read_bytes()
+                    if raw_sub_bytes:
+                        sub_cached = True
+            except OSError:
+                raw_sub_bytes = None
+
+        valid_fonts = [
+            (att, f_url) for att, f_url in (font_attachments or []) if _is_font_attachment(att)
+        ][:self.MAX_FONT_ATTACHMENTS]
+        fonts_dir: Optional[Path] = None
+        missing_fonts: list[tuple[MediaAttachment, str]] = []
+        fonts_loaded = 0
+        fonts_cached_hits = 0
+        failed_fonts = 0
+        total_bytes = 0
+        if valid_fonts:
+            fonts_dir = tmp / "fonts"
+            fonts_dir.mkdir(parents=True, exist_ok=True)
+            for att, f_url in valid_fonts:
+                flat_name = _clean_font_cache_name(att)
+                cached_fp = (cdir / flat_name) if cdir is not None else None
+                hit_ok = False
+                if cached_fp is not None:
+                    try:
+                        fsize = cached_fp.stat().st_size
+                        if 0 < fsize <= self.MAX_TOTAL_FONT_BYTES:
+                            if total_bytes + fsize > self.MAX_TOTAL_FONT_BYTES:
+                                failed_fonts += 1
+                                hit_ok = True
+                            else:
+                                _link_or_copy(cached_fp, fonts_dir / flat_name)
+                                total_bytes += fsize
+                                fonts_loaded += 1
+                                fonts_cached_hits += 1
+                                hit_ok = True
+                    except OSError:
+                        hit_ok = False
+                if not hit_ok:
+                    missing_fonts.append((att, f_url))
+
+        any_new_cached = False
+        sub_err: Optional[Exception] = None
+        if raw_sub_bytes is None or missing_fonts:
+            deadline = time.monotonic() + self.FONT_TOTAL_BUDGET_SECS
+            task_count = (1 if raw_sub_bytes is None else 0) + len(missing_fonts)
+            workers = min(8, max(1, task_count))
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            try:
+                sub_fut = (
+                    pool.submit(self._fetch_raw_subtitle_bytes, url, headers, raw_sub_cache)
+                    if raw_sub_bytes is None else None
+                )
+                font_futs = [
+                    pool.submit(self._download_single_font, att, f_url, headers, fonts_dir, deadline, cdir)
+                    for att, f_url in missing_fonts
+                ] if fonts_dir is not None else []
+                if sub_fut is not None:
+                    try:
+                        raw_sub_bytes = sub_fut.result(timeout=UPSTREAM_TIMEOUT)
+                        if raw_sub_cache is not None:
+                            any_new_cached = True
+                    except Exception as e:
+                        sub_err = e
+                if raw_sub_bytes is not None and font_futs:
+                    for fut in font_futs:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0 or self._stop_event.is_set():
+                            failed_fonts += 1
+                            continue
+                        try:
+                            fpath = fut.result(timeout=rem)
+                        except Exception:
+                            failed_fonts += 1
+                            continue
+                        if fpath is None:
+                            failed_fonts += 1
+                            continue
+                        try:
+                            fsize = fpath.stat().st_size
+                        except OSError:
+                            failed_fonts += 1
+                            continue
+                        if total_bytes + fsize > self.MAX_TOTAL_FONT_BYTES:
+                            with contextlib.suppress(OSError):
+                                fpath.unlink()
+                            failed_fonts += 1
+                            continue
+                        total_bytes += fsize
+                        fonts_loaded += 1
+                        if cdir is not None:
+                            any_new_cached = True
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+        if raw_sub_bytes is None:
+            self.log(f"WARNING VLC subtitle download failed: {_short_error(sub_err or RuntimeError('empty subtitle response'))}")
+            shutil.rmtree(tmp, ignore_errors=True)
+            self._sub_temp_dir = None
+            return (None, None, 0, 0, 0, False)
+
         try:
-            req = urllib.request.Request(url, headers=headers or {}, method="GET")
-            with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
-                data = r.read()
-            if not data:
-                raise RuntimeError("empty subtitle response")
             if kind == "ass":
-                raw = prepare_ass_bytes(data, title=subtitle_name or "", offset_secs=offset_secs)
+                raw = prepare_ass_bytes(raw_sub_bytes, title=subtitle_name or "", offset_secs=offset_secs)
             elif kind == "srt":
-                raw = (shift_srt_bytes(data, offset_secs) if offset_secs > 0
-                       else _decode_subtitle_bytes(data).encode("utf-8"))
+                raw = (shift_srt_bytes(raw_sub_bytes, offset_secs) if offset_secs > 0
+                       else _decode_subtitle_bytes(raw_sub_bytes).encode("utf-8"))
             else:
-                raw = clean_webvtt_bytes(data, add_ts_map=False)
+                raw = clean_webvtt_bytes(raw_sub_bytes, add_ts_map=False)
                 if offset_secs > 0:
                     raw = shift_webvtt_bytes(raw, offset_secs)
             sub_path.write_bytes(raw)
-            return sub_path
         except Exception as e:
             self.log(f"WARNING VLC subtitle download failed: {_short_error(e)}")
             shutil.rmtree(tmp, ignore_errors=True)
             self._sub_temp_dir = None
-            return None
+            return (None, None, 0, 0, 0, False)
 
-    def _download_single_font(self, att: MediaAttachment, url: str,
-                              headers: Optional[dict], fonts_dir: Path,
-                              deadline: float) -> Optional[Path]:
-        if self._stop_event.is_set() or time.monotonic() >= deadline:
-            return None
-        try:
-            req = urllib.request.Request(url, headers=headers or {}, method="GET")
-            with urllib.request.urlopen(req, timeout=self.FONT_DOWNLOAD_TIMEOUT) as r:
-                fbytes = r.read(self.MAX_TOTAL_FONT_BYTES + 1)
-            if not fbytes or len(fbytes) > self.MAX_TOTAL_FONT_BYTES or self._stop_event.is_set():
-                return None
-            raw_base = os.path.basename((att.filename or "").replace("\\", "/"))
-            clean_base = re.sub(r'["\\/:*?<>|\r\n\x00-\x1f]+', "_", raw_base).lstrip(" .")
-            ext = Path(clean_base).suffix.lower()
-            if ext not in _FONT_EXTS:
-                clean_base = (clean_base.rstrip(" .") or f"font_{att.index}") + ".ttf"
-            flat_name = f"{att.index}_{clean_base}"
-            fpath = fonts_dir / flat_name
-            fpath.write_bytes(fbytes)
-            return fpath
-        except Exception:
-            return None
-
-    def _download_font_attachments(
-        self,
-        font_attachments: list[tuple[MediaAttachment, str]],
-        headers: Optional[dict],
-    ) -> tuple[Optional[Path], int, int]:
-        valid = [(att, url) for att, url in font_attachments if _is_font_attachment(att)][:self.MAX_FONT_ATTACHMENTS]
-        if not valid:
-            return (None, 0, 0)
-        if self._sub_temp_dir is None:
-            self._sub_temp_dir = Path(tempfile.mkdtemp(prefix="jellyfin-relay-sub-"))
-        fonts_dir = self._sub_temp_dir / "fonts"
-        fonts_dir.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + self.FONT_TOTAL_BUDGET_SECS
-        downloaded = 0
-        failed = 0
-        total_bytes = 0
-        workers = min(6, len(valid))
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
-        try:
-            futs = [
-                pool.submit(self._download_single_font, att, url, headers, fonts_dir, deadline)
-                for att, url in valid
-            ]
-            for fut in futs:
-                rem = deadline - time.monotonic()
-                if rem <= 0 or self._stop_event.is_set():
-                    failed += 1
-                    continue
-                try:
-                    fpath = fut.result(timeout=rem)
-                except Exception:
-                    failed += 1
-                    continue
-                if fpath is None:
-                    failed += 1
-                    continue
-                try:
-                    fsize = fpath.stat().st_size
-                except OSError:
-                    failed += 1
-                    continue
-                if total_bytes + fsize > self.MAX_TOTAL_FONT_BYTES:
-                    with contextlib.suppress(OSError):
-                        fpath.unlink()
-                    failed += 1
-                    continue
-                total_bytes += fsize
-                downloaded += 1
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-        if downloaded <= 0:
+        if fonts_dir is not None and fonts_loaded <= 0:
             shutil.rmtree(fonts_dir, ignore_errors=True)
-            return (None, 0, failed)
-        return (fonts_dir, downloaded, failed)
+            fonts_dir = None
+
+        if cdir is not None and (sub_cached or fonts_cached_hits > 0) and cdir.is_dir():
+            with contextlib.suppress(OSError):
+                os.utime(cdir, None)
+        if any_new_cached:
+            with contextlib.suppress(Exception):
+                _prune_font_cache(self._asset_cache_dir)
+
+        return (sub_path, fonts_dir, fonts_loaded, failed_fonts, fonts_cached_hits, sub_cached)
 
     def start_playback(self, stream_url: str, title: str,
                        start_position_secs: float = 0.0,
@@ -6903,7 +7517,8 @@ class VlcSession:
                        subtitle_offset_secs: float = 0.0,
                        subtitle_name: Optional[str] = None,
                        subtitle_lang: Optional[str] = None,
-                       font_attachments: Optional[list[tuple[MediaAttachment, str]]] = None) -> None:
+                       font_attachments: Optional[list[tuple[MediaAttachment, str]]] = None,
+                       asset_cache_key: Optional[str] = None) -> None:
         binary = self._vlc_binary or find_vlc_binary()
         with self._lock:
             self.title = title or "Jellyfin Relay"
@@ -6946,29 +7561,40 @@ class VlcSession:
         failed_fonts = 0
         clean_sub_desc = re.sub(r"[\r\n]+", " ", (subtitle_name or "")).strip()
         if subtitle_vtt_url:
-            sub_path = self._download_subtitle_file(
-                subtitle_vtt_url, subtitle_headers,
-                offset_secs=subtitle_offset_secs,
-                subtitle_name=subtitle_name,
-                subtitle_lang=subtitle_lang,
+            sub_path, fonts_dir, fonts_loaded, failed_fonts, fonts_cached_hits, sub_cached = (
+                self._prepare_sidecar_and_fonts(
+                    subtitle_vtt_url, subtitle_headers,
+                    offset_secs=subtitle_offset_secs,
+                    subtitle_name=subtitle_name,
+                    subtitle_lang=subtitle_lang,
+                    font_attachments=font_attachments,
+                    asset_cache_key=asset_cache_key,
+                )
             )
             if sub_path is not None:
                 cmd.extend(["--sub-file", str(sub_path)])
                 if clean_sub_desc:
                     cmd.extend(["--sub-description", clean_sub_desc])
-                if font_attachments:
-                    fonts_dir, fonts_loaded, failed_fonts = self._download_font_attachments(
-                        font_attachments, subtitle_headers,
-                    )
-                    if fonts_dir is not None and fonts_loaded > 0:
-                        cmd.extend(["--ssa-fontsdir", str(fonts_dir)])
+                if fonts_dir is not None and fonts_loaded > 0:
+                    cmd.extend(["--ssa-fontsdir", str(fonts_dir)])
                 font_note = (
                     f"{fonts_loaded} font(s) via --ssa-fontsdir"
                     if fonts_loaded > 0 else "0 fonts"
                 )
+                all_fonts_cached = (fonts_loaded > 0 and fonts_cached_hits == fonts_loaded and failed_fonts == 0)
+                if sub_cached and (fonts_loaded == 0 or all_fonts_cached):
+                    cache_note = " · cached"
+                elif all_fonts_cached:
+                    cache_note = " · fonts cached"
+                elif fonts_cached_hits > 0:
+                    cache_note = f" · {fonts_cached_hits} font(s) cached"
+                elif sub_cached:
+                    cache_note = " · sub cached"
+                else:
+                    cache_note = ""
                 self.log(
                     f"VLC sidecar subtitle: {sub_path.name} "
-                    f"(title={clean_sub_desc or 'default'!r}, lang={subtitle_lang or 'und'}, {font_note})"
+                    f"(title={clean_sub_desc or 'default'!r}, lang={subtitle_lang or 'und'}, {font_note}{cache_note})"
                 )
                 if failed_fonts > 0:
                     self.log(f"WARNING Skipped {failed_fonts} unavailable font attachment(s)")
@@ -10031,6 +10657,7 @@ class RelayServer:
             subtitle_name=(sub.track_name if sub else None),
             subtitle_lang=(sub.language if sub else None),
             font_attachments=font_atts,
+            asset_cache_key=_font_cache_key(self.src.base_url, self.src.media_source_id),
         )
 
     def seek_vlc_relative(self, delta_secs: float) -> None:
@@ -10137,25 +10764,44 @@ class RelayServer:
         self.stats.reset_clock()
         self._caffeinate = start_caffeinate()
         self.thread.start()
-        if self.hls_buffer is not None and self._eager_hls:
-            self.hls_buffer.start()
         if self.src.s.buffer_mode == "disk" and self.local_hdr is not None:
             try:
                 self.local_hdr.ensure_hls_started()
             except Exception as e:
                 self.log(f"WARNING couldn't start Mac HDR transcoder: {e}")
         if self.mode == "vlc":
-            if open_vlc:
-                self.start_vlc(start_position_secs=self.start_position_secs)
+            if open_vlc and self.hls_buffer is not None and self._eager_hls:
+                if self.vlc_subtitle_config()[1] is not None:
+                    self.hls_buffer.hold_prefetch()
+                    self.hls_buffer.start()
+                    try:
+                        self.start_vlc(start_position_secs=self.start_position_secs)
+                    finally:
+                        self.hls_buffer.release_prefetch()
+                else:
+                    self.hls_buffer.start()
+                    self.start_vlc(start_position_secs=self.start_position_secs)
+            else:
+                if self.hls_buffer is not None and self._eager_hls:
+                    self.hls_buffer.start()
+                if open_vlc:
+                    self.start_vlc(start_position_secs=self.start_position_secs)
         elif self.mode == "airplay":
+            if self.hls_buffer is not None and self._eager_hls:
+                self.hls_buffer.start()
             if self.airplay_device is not None:
                 self.start_airplay(self.airplay_device, self.airplay_credential,
                                    credentials_by_key=self.airplay_credentials,
                                    start_position_secs=self.start_position_secs)
             elif open_browser:
                 open_in_safari(self.player_url)
-        elif self.mode == "cast" and self.cast_device is not None:
-            self.start_cast(self.cast_device, start_position_secs=self.start_position_secs)
+        elif self.mode == "cast":
+            if self.hls_buffer is not None and self._eager_hls:
+                self.hls_buffer.start()
+            if self.cast_device is not None:
+                self.start_cast(self.cast_device, start_position_secs=self.start_position_secs)
+        elif self.hls_buffer is not None and self._eager_hls:
+            self.hls_buffer.start()
         self.progress_sync.start()
 
     def stop(self, skip_sync: bool = False, force_watched: bool = False) -> str:
@@ -10285,7 +10931,7 @@ LABEL_W = 18
 CHOICE_KEYS = {"mode", "vlcfs", "castbuf", "codec", "resolution", "vbitrate", "drange",
                "acodec", "achannels", "abitrate", "buffer", "bahead", "dlcap", "lidawake",
                "sync", "audio", "subs", "submode"}
-STATIC_KEYS = {"header", "title"}
+STATIC_KEYS = {"header", "title", "bandwidth"}
 
 
 def put(win, y, x, text, attr=0):
@@ -10636,6 +11282,19 @@ class TUI:
             return "On  (open fullscreen; Esc pauses & hides VLC back to terminal)"
         return "Off  (open VLC in a normal window)"
 
+    def expected_bandwidth_info(self, settings: Optional[StreamSettings] = None) -> tuple[str, str]:
+        eff_s = settings or self.settings
+        fonts_cached = False
+        if self.parsed and self.info and self.info.attachments:
+            ck = _font_cache_key(self.parsed[0], self.info.media_source_id)
+            fonts_cached = _has_cached_fonts(ck, self.info.attachments)
+        est = estimate_required_bandwidth(
+            eff_s, self.info, mode=self.mode,
+            cast_device=(self.cast_device if self.mode == "cast" else None),
+            fonts_cached=fonts_cached,
+        )
+        return format_expected_bandwidth(est, eff_s)
+
     def _is_locked_by_direct(self, key: str) -> bool:
         if key in ("resolution", "vbitrate") and self.settings.video_codec == "direct":
             return True
@@ -10695,6 +11354,7 @@ class TUI:
             ("acodec", "Audio codec", AUDIO_CODECS[s.audio_codec]),
             ("achannels", "Audio channels", self.audio_channels_label()),
             ("abitrate", "Audio bitrate", abit_val),
+            ("bandwidth", "Needed bandwidth", self.expected_bandwidth_info()[0]),
             ("port", "Port", str(s.port)),
             ("buffer", "Buffer", BUFFER_MODES[s.buffer_mode]),
             ("bahead", "Buffer ahead", bahead_val),
@@ -10774,13 +11434,17 @@ class TUI:
                 put(scr, y, 0, " " * w, self.a("sel"))
             else:
                 lab_attr = (self.a("accent") if key == "start"
-                            else self.a("dim") if (key == "title" or locked) else curses.A_NORMAL)
+                            else self.a("dim") if (key in ("title", "bandwidth") or locked) else curses.A_NORMAL)
                 dim_val = ((key == "stream" and not self.parsed)
                            or (key == "castdev" and not self.cast_device)
                            or key in ("presets", "server", "apikey", "user", "logs", "uninstall")
                            or locked)
-                val_attr = (self.a("warn") if (key == "apikey" and not self.effective_api_key())
-                            else self.a("dim") if dim_val else curses.A_NORMAL)
+                if key == "bandwidth":
+                    _, bw_kind = self.expected_bandwidth_info()
+                    val_attr = self.a(bw_kind)
+                else:
+                    val_attr = (self.a("warn") if (key == "apikey" and not self.effective_api_key())
+                                else self.a("dim") if dim_val else curses.A_NORMAL)
             put(scr, y, 2, ("› " if selected else "  ") + label, lab_attr)
             if value:
                 cyclable = key in CHOICE_KEYS and not locked
@@ -12405,6 +13069,7 @@ class TUI:
                 ("acodec", f"Audio codec        {AUDIO_CODECS[draft.audio_codec]}"),
                 ("achannels", f"Audio channels     {'Original (Direct)' if a_direct else AUDIO_CHANNELS[draft.audio_channels]}"),
                 ("abitrate", f"Audio bitrate      {'Original (Direct)' if a_direct else fmt_kbps(effective_audio_bitrate(draft.audio_codec, draft.audio_bitrate))}"),
+                ("bandwidth", f"Needed bandwidth   {self.expected_bandwidth_info(draft)[0]}"),
                 ("buffer", f"Buffer             {BUFFER_MODES[draft.buffer_mode]}"),
             ]
             if self.mode == "vlc":
@@ -12811,7 +13476,7 @@ class TUI:
                 active_log_ref[0] = stream_log
                 if stream_log.path is not None:
                     log(f"Logging activity to {stream_log.path.name}")
-                if not src.is_reachable():
+                if self.info is None and not src.is_reachable():
                     log(f"WARNING can't reach {base_url} - is Tailscale connected?")
                 server.start(open_browser=open_browser)
                 if start_pos > 0:

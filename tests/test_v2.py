@@ -954,8 +954,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.17.3'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.17.3",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.17.4'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.17.4",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -5190,6 +5190,10 @@ def main():
                     f"url={j18_url_labels_ok}({lbl_vlc!r},{lbl_url!r}), clean={j18_cleanup_ok}, logs={logs_j1}"
                 )
             finally:
+                shutil.rmtree(
+                    jf_mod.FONT_CACHE_DIR / jf_mod._font_cache_key(f"http://127.0.0.1:{j_port}", j_iid),
+                    ignore_errors=True,
+                )
                 mock_vlc_j.close()
                 j_srv.shutdown()
                 j_srv.server_close()
@@ -6148,6 +6152,536 @@ def main():
             any("VLC closed (exit code 42)" in ln for ln in vlc_logs_42)
             and any(ln == "VLC closed" for ln in vlc_logs_0),
             f"vlc42={vlc_logs_42}, vlc0={vlc_logs_0}",
+        )
+
+        # 20e) DiskHlsBuffer progressive stream-through (known CL, chunked unknown CL, mid-download retry)
+        seg_256k = bytes((i * 13 + 5) % 256 for i in range(256 * 1024))
+        seg_128k = bytes((i * 7 + 11) % 256 for i in range(128 * 1024))
+        seg_flaky = bytes((i * 3 + 17) % 256 for i in range(128 * 1024))
+        s20e_hits: dict[str, int] = {}
+        s20e_lock = threading.Lock()
+        s20e_mode = {"kind": "normal"}
+        s20e_iid = "bbbb2020cccc3030dddd4040eeee5050"
+
+        class _Hls20eHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                p = urllib.parse.urlsplit(self.path).path
+                with s20e_lock:
+                    s20e_hits[p] = s20e_hits.get(p, 0) + 1
+                    hit_n = s20e_hits[p]
+                if p.endswith("/master.m3u8"):
+                    b = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\nindex.m3u8\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+                if p.endswith("/index.m3u8"):
+                    mk = s20e_mode["kind"]
+                    if mk == "normal":
+                        b = b"#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:3\n#EXTINF:2.0,\nseg_0.mp4\n#EXT-X-ENDLIST\n"
+                    elif mk == "chunked":
+                        b = b"#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:3\n#EXTINF:2.0,\nseg_chunked.mp4\n#EXT-X-ENDLIST\n"
+                    else:
+                        b = b"#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:3\n#EXTINF:2.0,\nseg_flaky.mp4\n#EXT-X-ENDLIST\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+                if p.endswith("/seg_0.mp4"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(seg_256k)))
+                    self.end_headers()
+                    for off in range(0, len(seg_256k), 16384):
+                        self.wfile.write(seg_256k[off:off + 16384])
+                        self.wfile.flush()
+                        time.sleep(0.065)
+                    return
+                if p.endswith("/seg_chunked.mp4"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for off in range(0, len(seg_128k), 16384):
+                        self.wfile.write(seg_128k[off:off + 16384])
+                        self.wfile.flush()
+                        time.sleep(0.04)
+                    return
+                if p.endswith("/seg_flaky.mp4"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(seg_flaky)))
+                    self.end_headers()
+                    if hit_n == 1:
+                        self.wfile.write(seg_flaky[:32768])
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return
+                    self.wfile.write(seg_flaky)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def _fp_20():
+            with socket.socket() as sx:
+                sx.bind(("127.0.0.1", 0))
+                return sx.getsockname()[1]
+
+        srv_20e = ThreadingHTTPServer(("127.0.0.1", 0), _Hls20eHandler)
+        port_20e = srv_20e.server_address[1]
+        t_20e = threading.Thread(target=srv_20e.serve_forever, daemon=True)
+        t_20e.start()
+        try:
+            # 1) Normal slow segment streams first bytes immediately (<0.55s vs ~1.04s full download)
+            s20e_mode["kind"] = "normal"
+            s20e_hits.clear()
+            p_r20e1 = _fp_20()
+            inf_20e = jf_mod.ItemInfo("S20e", s20e_iid, [], [], None, None,
+                                      jf_mod.VideoInfo(0, "h264", 1920, 1080), 2.0)
+            sr_20e1 = jf_mod.RelayServer(
+                "vlc",
+                jf_mod.JellyfinSource(f"http://127.0.0.1:{port_20e}", s20e_iid,
+                                      jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", port=p_r20e1, buffer_mode="disk"),
+                                      "K", info=inf_20e, mode="vlc"),
+                lambda _m: None,
+            )
+            sr_20e1.start(open_browser=False, open_vlc=False)
+            try:
+                assert sr_20e1.hls_buffer is not None and sr_20e1.hls_buffer.wait_ready(5.0)
+                t0_20e = time.monotonic()
+                c20e = http.client.HTTPConnection("127.0.0.1", p_r20e1, timeout=10.0)
+                c20e.request("GET", f"/Videos/{s20e_iid}/cached-hls/seg_00000.mp4")
+                r20e = c20e.getresponse()
+                first_chunk = r20e.read(16384)
+                t_first = time.monotonic() - t0_20e
+                rest_chunks = r20e.read()
+                t_total = time.monotonic() - t0_20e
+                cl_hdr = r20e.getheader("Content-Length")
+                st_20e1 = r20e.status
+                c20e.close()
+                got_256k = first_chunk + rest_chunks
+
+                # Rewind hits SSD with 0 extra upstream requests
+                st_rw, _, got_rw = fetch(f"http://127.0.0.1:{p_r20e1}/Videos/{s20e_iid}/cached-hls/seg_00000.mp4", timeout=5.0)
+                with s20e_lock:
+                    seg0_hits = s20e_hits.get(f"/Videos/{s20e_iid}/seg_0.mp4", 0)
+                ok_20e_norm = (
+                    st_20e1 == 200 and st_rw == 200
+                    and cl_hdr == str(len(seg_256k))
+                    and t_first < 0.55 and t_total >= 0.70
+                    and got_256k == seg_256k and got_rw == seg_256k
+                    and seg0_hits == 1
+                )
+            finally:
+                sr_20e1.stop()
+
+            # 2) Unknown Content-Length (Connection: close) progressive stream
+            s20e_mode["kind"] = "chunked"
+            p_r20e2 = _fp_20()
+            sr_20e2 = jf_mod.RelayServer(
+                "vlc",
+                jf_mod.JellyfinSource(f"http://127.0.0.1:{port_20e}", s20e_iid,
+                                      jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", port=p_r20e2, buffer_mode="disk"),
+                                      "K", info=inf_20e, mode="vlc"),
+                lambda _m: None,
+            )
+            sr_20e2.start(open_browser=False, open_vlc=False)
+            try:
+                assert sr_20e2.hls_buffer is not None and sr_20e2.hls_buffer.wait_ready(5.0)
+                c20c = http.client.HTTPConnection("127.0.0.1", p_r20e2, timeout=10.0)
+                c20c.request("GET", f"/Videos/{s20e_iid}/cached-hls/seg_00000.mp4")
+                r20c = c20c.getresponse()
+                body_c = r20c.read()
+                cl_c = r20c.getheader("Content-Length")
+                st_c = r20c.status
+                c20c.close()
+                ok_20e_chunked = (st_c == 200 and cl_c is None and body_c == seg_128k)
+            finally:
+                sr_20e2.stop()
+
+            # 3) Mid-download upstream failure recovers cleanly on retry
+            s20e_mode["kind"] = "flaky"
+            s20e_hits.clear()
+            p_r20e3 = _fp_20()
+            sr_20e3 = jf_mod.RelayServer(
+                "vlc",
+                jf_mod.JellyfinSource(f"http://127.0.0.1:{port_20e}", s20e_iid,
+                                      jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", port=p_r20e3, buffer_mode="disk"),
+                                      "K", info=inf_20e, mode="vlc"),
+                lambda _m: None,
+            )
+            sr_20e3.start(open_browser=False, open_vlc=False)
+            try:
+                assert sr_20e3.hls_buffer is not None and sr_20e3.hls_buffer.wait_ready(5.0)
+                got_flaky_path = sr_20e3.hls_buffer.get_segment("seg_00000.mp4", timeout=10.0)
+                with s20e_lock:
+                    flaky_hits = s20e_hits.get(f"/Videos/{s20e_iid}/seg_flaky.mp4", 0)
+                ok_20e_flaky = (
+                    got_flaky_path is not None
+                    and got_flaky_path.read_bytes() == seg_flaky
+                    and flaky_hits >= 2
+                )
+            finally:
+                sr_20e3.stop()
+        finally:
+            srv_20e.shutdown()
+            srv_20e.server_close()
+
+        check(
+            "20e) DiskHlsBuffer progressive stream-through serves first chunk fast (<0.55s), handles chunked EOF & recovers from mid-download drops",
+            ok_20e_norm and ok_20e_chunked and ok_20e_flaky,
+            f"norm={ok_20e_norm}(t_first={t_first:.3f}s,t_total={t_total:.3f}s,hits={seg0_hits}), "
+            f"chunked={ok_20e_chunked}(cl={cl_c}), flaky={ok_20e_flaky}(hits={flaky_hits})",
+        )
+
+        # 20f) Startup speedups: parallel sub+fonts download, persistent SSD font/sub cache, & DiskHlsBuffer hold_prefetch/release_prefetch
+        home_20f = make_home()
+        fcache_20f = home_20f / "fcache"
+        args_20f_log = home_20f / "args.jsonl"
+        fake_vlc_20f = home_20f / "fake_vlc_20f.py"
+        fake_vlc_20f.write_text(
+            f"#!{sys.executable}\nimport json, pathlib, sys, time\n"
+            f"pathlib.Path({str(args_20f_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+            "time.sleep(0.15)\n",
+            encoding="utf-8",
+        )
+        fake_vlc_20f.chmod(0o755)
+        f20_reqs: list[str] = []
+        f20_lock = threading.Lock()
+        f20_ass = (
+            "[Script Info]\nTitle: Orig\nScriptType: v4.00+\n\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,Cached ASS\n"
+        ).encode("utf-8")
+
+        class _Slow20fHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                p = urllib.parse.urlsplit(self.path).path
+                with f20_lock:
+                    f20_reqs.append(p)
+                if p.endswith("/Stream.ass"):
+                    time.sleep(0.25)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/x-ssa")
+                    self.send_header("Content-Length", str(len(f20_ass)))
+                    self.end_headers()
+                    self.wfile.write(f20_ass)
+                    return
+                if "/Attachments/" in p:
+                    time.sleep(0.25)
+                    fb = b"FONT" + p.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-truetype-font")
+                    self.send_header("Content-Length", str(len(fb)))
+                    self.end_headers()
+                    self.wfile.write(fb)
+                    return
+                if p.endswith("/master.m3u8"):
+                    b = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\nindex.m3u8\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+                if p.endswith("/index.m3u8"):
+                    b = (
+                        "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:2\n"
+                        '#EXT-X-MAP:URI="init.mp4"\n'
+                        "#EXTINF:2.0,\nseg0.mp4\n#EXTINF:2.0,\nseg1.mp4\n"
+                        "#EXTINF:2.0,\nseg2.mp4\n#EXTINF:2.0,\nseg3.mp4\n#EXT-X-ENDLIST\n"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+                if p.endswith(".mp4"):
+                    mb = b"MP4" + p.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(mb)))
+                    self.end_headers()
+                    self.wfile.write(mb)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        srv_20f = ThreadingHTTPServer(("127.0.0.1", 0), _Slow20fHandler)
+        port_20f = srv_20f.server_address[1]
+        threading.Thread(target=srv_20f.serve_forever, daemon=True).start()
+        try:
+            atts_20f = [
+                (jf_mod.MediaAttachment(1, "f1.ttf", "application/x-truetype-font"),
+                 f"http://127.0.0.1:{port_20f}/Attachments/1"),
+                (jf_mod.MediaAttachment(2, "f2.otf", "application/vnd.ms-opentype"),
+                 f"http://127.0.0.1:{port_20f}/Attachments/2"),
+                (jf_mod.MediaAttachment(3, "f3.ttc", "font/collection"),
+                 f"http://127.0.0.1:{port_20f}/Attachments/3"),
+            ]
+            # 1) Cold parallel fetch (<0.75s vs 4*0.25s = 1.0s serial)
+            logs_20f1: list[str] = []
+            sv1_20f = jf_mod.VlcSession(lambda m: logs_20f1.append(m), vlc_binary=str(fake_vlc_20f),
+                                        window_controller=lambda _v: True, asset_cache_dir=fcache_20f)
+            t0_20f = time.monotonic()
+            sv1_20f.start_playback(
+                f"http://127.0.0.1:{port_20f}/Videos/x/master.m3u8?sub=sidecar", "Parallel",
+                subtitle_vtt_url=f"http://127.0.0.1:{port_20f}/Subtitles/2/0/Stream.ass",
+                subtitle_name="Full Subs", subtitle_lang="eng",
+                font_attachments=atts_20f, asset_cache_key="ep-key-1",
+            )
+            dt_cold = time.monotonic() - t0_20f
+            tmp1_20f = sv1_20f._sub_temp_dir
+            dl_a1 = time.monotonic() + 3.0
+            while not args_20f_log.exists() and time.monotonic() < dl_a1:
+                time.sleep(0.02)
+            av1_20f = json.loads(args_20f_log.read_text(encoding="utf-8"))
+            fd1_20f = Path(av1_20f[av1_20f.index("--ssa-fontsdir") + 1])
+            fd1_files = sorted(p.name for p in fd1_20f.iterdir())
+            sv1_20f.stop_and_close()
+            ok_20f_par = (
+                dt_cold < 0.75
+                and fd1_files == ["1_f1.ttf", "2_f2.otf", "3_f3.ttc"]
+                and (tmp1_20f is None or not tmp1_20f.exists())
+                and (fcache_20f / "ep-key-1").is_dir()
+            )
+
+            # 2) Warm cache hit (0 upstream HTTP requests!)
+            args_20f_log.unlink()
+            with f20_lock:
+                f20_reqs.clear()
+            logs_20f2: list[str] = []
+            sv2_20f = jf_mod.VlcSession(lambda m: logs_20f2.append(m), vlc_binary=str(fake_vlc_20f),
+                                        window_controller=lambda _v: True, asset_cache_dir=fcache_20f)
+            sv2_20f.start_playback(
+                f"http://127.0.0.1:{port_20f}/Videos/x/master.m3u8?sub=sidecar", "Cached",
+                subtitle_vtt_url=f"http://127.0.0.1:{port_20f}/Subtitles/2/0/Stream.ass",
+                subtitle_name="Full Subs", subtitle_lang="eng",
+                font_attachments=atts_20f, asset_cache_key="ep-key-1",
+            )
+            tmp2_20f = sv2_20f._sub_temp_dir
+            dl_a2 = time.monotonic() + 3.0
+            while not args_20f_log.exists() and time.monotonic() < dl_a2:
+                time.sleep(0.02)
+            av2_20f = json.loads(args_20f_log.read_text(encoding="utf-8"))
+            fd2_20f = Path(av2_20f[av2_20f.index("--ssa-fontsdir") + 1])
+            sf2_20f = Path(av2_20f[av2_20f.index("--sub-file") + 1])
+            fd2_files = sorted(p.name for p in fd2_20f.iterdir())
+            sf2_ok = sf2_20f.name == "sub.eng.ass" and "Cached ASS" in sf2_20f.read_text(encoding="utf-8")
+            sv2_20f.stop_and_close()
+            with f20_lock:
+                warm_reqs = list(f20_reqs)
+            ok_20f_cache = (
+                warm_reqs == []
+                and sf2_ok
+                and fd2_files == ["1_f1.ttf", "2_f2.otf", "3_f3.ttc"]
+                and any("cached" in ln for ln in logs_20f2)
+                and (tmp2_20f is None or not tmp2_20f.exists())
+                and (fcache_20f / "ep-key-1").is_dir()
+            )
+
+            # 3) DiskHlsBuffer.hold_prefetch() downloads init + start_idx only, then release_prefetch() completes
+            with f20_lock:
+                f20_reqs.clear()
+            h_iid = "cccc2020dddd3030eeee4040ffff5050"
+            h_src = jf_mod.JellyfinSource(
+                f"http://127.0.0.1:{port_20f}", h_iid,
+                jf_mod.StreamSettings(video_codec="h264", audio_codec="aac", buffer_mode="disk"),
+                "K", info=jf_mod.ItemInfo("Hold", h_iid, [], [], None, None,
+                                          jf_mod.VideoInfo(0, "h264", 1920, 1080), 8.0),
+                mode="vlc",
+            )
+            h_buf = jf_mod.DiskHlsBuffer(h_src, home_20f / "hold_hls", lambda _m: None)
+            h_buf.hold_prefetch()
+            h_buf.start()
+            try:
+                assert h_buf.wait_ready(5.0)
+                dl_h = time.monotonic() + 3.0
+                while time.monotonic() < dl_h:
+                    with h_buf.lock:
+                        if h_buf.init["state"] == 1 and h_buf.segments[0]["state"] == 1:
+                            break
+                    time.sleep(0.05)
+                time.sleep(0.4)
+                with f20_lock:
+                    held_reqs = [r for r in f20_reqs if r.endswith(".mp4")]
+                h_buf.release_prefetch()
+                dl_h2 = time.monotonic() + 5.0
+                while time.monotonic() < dl_h2 and not h_buf.complete:
+                    time.sleep(0.05)
+                with f20_lock:
+                    after_reqs = [r for r in f20_reqs if r.endswith(".mp4")]
+                ok_20f_hold = (
+                    all(r.endswith(("init.mp4", "seg0.mp4")) for r in held_reqs)
+                    and any(r.endswith("seg0.mp4") for r in held_reqs)
+                    and h_buf.complete
+                    and any(r.endswith("seg3.mp4") for r in after_reqs)
+                )
+            finally:
+                h_buf.stop()
+        finally:
+            srv_20f.shutdown()
+            srv_20f.server_close()
+
+        check(
+            "20f) Startup speedups: parallel sub+fonts fetch (<0.75s), warm SSD cache (0 upstream GETs, temp cleaned) & DiskHlsBuffer hold/release prefetch",
+            ok_20f_par and ok_20f_cache and ok_20f_hold,
+            f"par={ok_20f_par}(dt={dt_cold:.3f}s,{fd1_files}), cache={ok_20f_cache}(reqs={warm_reqs},logs={logs_20f2}), "
+            f"hold={ok_20f_hold}(held={held_reqs},after={after_reqs})",
+        )
+
+        # 20g) Expected Needed Bandwidth metadata parsing, estimator formula & TUI row integration
+        bw_iid = "dddd2020eeee3030ffff4040aaaa5050"
+
+        class _Bw20gHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                payload = {
+                    "Items": [{
+                        "Id": bw_iid,
+                        "Name": "Bandwidth Test",
+                        "Type": "Movie",
+                        "RunTimeTicks": 10_000_000_000,
+                        "MediaSources": [{
+                            "Id": bw_iid,
+                            "Bitrate": 12_000_000,
+                            "Size": 1_500_000_000,
+                            "DefaultAudioStreamIndex": 1,
+                            "MediaStreams": [
+                                {"Type": "Video", "Index": 0, "Codec": "hevc", "Width": 1920, "Height": 1080,
+                                 "BitRate": 11_000_000, "VideoRange": "SDR", "IsDefault": True},
+                                {"Type": "Audio", "Index": 1, "Codec": "opus", "Channels": 2,
+                                 "BitRate": 256_000, "Language": "jpn", "IsDefault": True},
+                                {"Type": "Subtitle", "Index": 2, "Codec": "ass", "Language": "eng",
+                                 "IsTextSubtitleStream": True, "Title": "Main ASS", "IsDefault": True},
+                            ],
+                            "MediaAttachments": [
+                                {"Index": 5, "FileName": "A.ttf", "MimeType": "font/ttf", "Size": 1_200_000},
+                                {"Index": 6, "FileName": "B.otf", "MimeType": "font/otf", "Size": 1_800_000},
+                            ],
+                        }],
+                    }]
+                }
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv_20g = ThreadingHTTPServer(("127.0.0.1", 0), _Bw20gHandler)
+        port_20g = srv_20g.server_address[1]
+        threading.Thread(target=srv_20g.serve_forever, daemon=True).start()
+        try:
+            inf_20g = jf_mod.fetch_item_info(f"http://127.0.0.1:{port_20g}", bw_iid, "K", fetch_segments=False)
+        finally:
+            srv_20g.shutdown()
+            srv_20g.server_close()
+
+        meta_ok = (
+            inf_20g.source_bitrate == 12_000_000
+            and inf_20g.source_size_bytes == 1_500_000_000
+            and inf_20g.audio[0].bitrate == 256_000
+            and [a.size_bytes for a in inf_20g.attachments] == [1_200_000, 1_800_000]
+        )
+
+        # Case 1: H.264 5 Mbps + AAC 192 kbps -> TS HLS (+16%)
+        s_ts = jf_mod.StreamSettings(video_codec="h264", video_bitrate=5_000_000,
+                                     audio_codec="aac", audio_bitrate=192_000, audio_channels="2.0",
+                                     subtitle_index=None)
+        e_ts = jf_mod.estimate_required_bandwidth(s_ts, inf_20g, mode="url")
+        t_ts, k_ts = jf_mod.format_expected_bandwidth(e_ts, s_ts)
+        ts_ok = (
+            e_ts["transport_label"] == "TS HLS"
+            and e_ts["total_bps"] == int(round(5_192_000 * 1.16))
+            and "~6.0 Mbps" in t_ts and "TS HLS" in t_ts and k_ts == "ok"
+        )
+
+        # Case 2: HEVC 8 Mbps + Direct Opus 256 kbps + ASS fonts (uncached vs cached)
+        s_hevc = jf_mod.StreamSettings(video_codec="hevc", video_bitrate=8_000_000,
+                                       audio_codec="direct", audio_index=1, subtitle_index=2)
+        e_hu = jf_mod.estimate_required_bandwidth(s_hevc, inf_20g, mode="vlc", fonts_cached=False)
+        t_hu, k_hu = jf_mod.format_expected_bandwidth(e_hu, s_hevc)
+        e_hc = jf_mod.estimate_required_bandwidth(s_hevc, inf_20g, mode="vlc", fonts_cached=True)
+        t_hc, _ = jf_mod.format_expected_bandwidth(e_hc, s_hevc)
+        hevc_ok = (
+            e_hu["transport_label"] == "fMP4 HLS"
+            and e_hu["audio_bps"] == 256_000 and not e_hu["audio_estimated"]
+            and e_hu["total_bps"] == int(round(8_256_000 * 1.10))
+            and e_hu["uses_sidecar_fonts"] and "+2 fonts" in t_hu and k_hu == "ok"
+            and e_hc["fonts_cached"] and e_hc["startup_bytes"] == 0 and "2 fonts cached" in t_hc
+        )
+
+        # Case 3: Direct+Direct MKV uses source_bitrate (+8%, no audio double-count)
+        s_dir = jf_mod.StreamSettings(video_codec="direct", audio_codec="direct",
+                                      audio_index=1, subtitle_index=2)
+        e_dir = jf_mod.estimate_required_bandwidth(s_dir, inf_20g, mode="vlc")
+        t_dir, k_dir = jf_mod.format_expected_bandwidth(e_dir, s_dir)
+        dir_ok = (
+            e_dir["used_source_total"] and e_dir["transport_label"] == "MKV"
+            and e_dir["total_bps"] == int(round(12_000_000 * 1.08))
+            and "~13.0 Mbps" in t_dir and k_dir == "ok"
+        )
+
+        # Case 4: Direct Video with info=None -> unknown/dim
+        e_unk = jf_mod.estimate_required_bandwidth(s_dir, None, mode="vlc")
+        t_unk, k_unk = jf_mod.format_expected_bandwidth(e_unk, s_dir)
+        unk_ok = (e_unk["unknown"] and e_unk["total_bps"] is None and k_unk == "dim" and "Depends on source" in t_unk)
+
+        # Case 5: Download cap below needed -> warning
+        s_cap = jf_mod.StreamSettings(video_codec="h264", video_bitrate=5_000_000,
+                                      audio_codec="aac", audio_bitrate=192_000,
+                                      buffer_mode="disk", download_limit_bps=4_000_000)
+        e_cap = jf_mod.estimate_required_bandwidth(s_cap, inf_20g, mode="url")
+        t_cap, k_cap = jf_mod.format_expected_bandwidth(e_cap, s_cap)
+        cap_ok = (e_cap["cap_too_low"] and k_cap == "warn" and "cap 4 Mbps < needed" in t_cap)
+
+        # Case 6: TUI row placement & STATIC_KEYS
+        dummy_tui = object.__new__(jf_mod.TUI)
+        dummy_tui.settings = s_hevc
+        dummy_tui.mode = "vlc"
+        dummy_tui.store = jf_mod.PresetStore(make_home() / "p.json")
+        dummy_tui.cli_api_key = ""
+        dummy_tui.cli_server_url = ""
+        dummy_tui.cli_user = ""
+        dummy_tui.cast_device = None
+        dummy_tui.airplay_device = None
+        dummy_tui.url = ""
+        dummy_tui.url_api_key = ""
+        dummy_tui.stream_origin = "search"
+        dummy_tui.search_summary = ""
+        dummy_tui.parsed = (f"http://127.0.0.1:{port_20g}", bw_iid)
+        dummy_tui.info = inf_20g
+        tui_rows = dummy_tui.rows()
+        row_keys = [r[0] for r in tui_rows]
+        ab_i = row_keys.index("abitrate")
+        tui_row_ok = (
+            "bandwidth" in jf_mod.STATIC_KEYS
+            and row_keys[ab_i + 1] == "bandwidth"
+            and tui_rows[ab_i + 1][1] == "Needed bandwidth"
+            and "Mbps" in tui_rows[ab_i + 1][2]
+        )
+
+        check(
+            "20g) Expected Needed Bandwidth parses BitRate/Size metadata, estimates TS/fMP4/MKV/fonts/cap accurately & sits in TUI Stream settings as static row",
+            meta_ok and ts_ok and hevc_ok and dir_ok and unk_ok and cap_ok and tui_row_ok,
+            f"meta={meta_ok}, ts={ts_ok}({t_ts!r}), hevc={hevc_ok}({t_hu!r}/{t_hc!r}), "
+            f"dir={dir_ok}({t_dir!r}), unk={unk_ok}, cap={cap_ok}({t_cap!r}), tui={tui_row_ok}",
         )
 
     finally:
