@@ -71,7 +71,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 APP_NAME = "jellyfin-relay"
-VERSION = "2.17.4"
+VERSION = "2.17.5"
 APP_DIR = Path.home() / ".jellyfin-relay"
 APP_FILE = APP_DIR / "jellyfin-relay.py"
 PRESETS_FILE = APP_DIR / "presets.json"
@@ -92,6 +92,7 @@ DEVICE_ID = "mac-relay"
 KEEP = ("content-type", "content-length", "content-range", "accept-ranges")
 CHUNK = 65536
 STREAM_CHUNK = 16384
+VLC_DISK_ADAPTIVE_MAXBUFFER_MS = 8000
 UPSTREAM_TIMEOUT = 60
 MIN_FREE_DISK_BYTES = 1_000_000_000
 FILE_BLOCK = 256 * 1024
@@ -4327,7 +4328,7 @@ class DiskHlsBuffer:
                     raise _Stopped()
                 with self.cond:
                     has_w = self._has_active_waiter_locked()
-                chunk = resp.read(STREAM_CHUNK if has_w else CHUNK)
+                chunk = resp.read(STREAM_CHUNK if (total == 0 or has_w) else CHUNK)
                 if not chunk:
                     break
                 if not self.bucket.consume(len(chunk), self.stop_event):
@@ -7518,7 +7519,8 @@ class VlcSession:
                        subtitle_name: Optional[str] = None,
                        subtitle_lang: Optional[str] = None,
                        font_attachments: Optional[list[tuple[MediaAttachment, str]]] = None,
-                       asset_cache_key: Optional[str] = None) -> None:
+                       asset_cache_key: Optional[str] = None,
+                       adaptive_maxbuffer_ms: Optional[int] = None) -> None:
         binary = self._vlc_binary or find_vlc_binary()
         with self._lock:
             self.title = title or "Jellyfin Relay"
@@ -7555,6 +7557,13 @@ class VlcSession:
                 ])
         if start_position_secs >= 1.0:
             cmd.extend(["--start-time", f"{start_position_secs:.2f}"])
+        maxbuf_ms = (
+            int(adaptive_maxbuffer_ms)
+            if (adaptive_maxbuffer_ms is not None and int(adaptive_maxbuffer_ms) > 0)
+            else None
+        )
+        if maxbuf_ms is not None:
+            cmd.extend(["--adaptive-maxbuffer", str(maxbuf_ms)])
         sub_path: Optional[Path] = None
         fonts_dir: Optional[Path] = None
         fonts_loaded = 0
@@ -7638,10 +7647,11 @@ class VlcSession:
             self.log(f"WARNING {msg}")
             return
         transport = "HLS VOD" if "master.m3u8" in stream_url else "MKV"
+        maxbuf_note = f", maxbuf={maxbuf_ms}ms" if maxbuf_ms is not None else ""
         self.log(
             f"Opened {title or 'stream'} in VLC ({transport}, url={_sanitize_log_line(stream_url)}, "
             f"sub-track={subtitle_track_index}, sub-file={sub_path.name if sub_path else 'none'}, "
-            f"fonts={fonts_loaded})"
+            f"fonts={fonts_loaded}{maxbuf_note})"
         )
         self._thread = threading.Thread(target=self._run, name="vlc-poll", daemon=True)
         self._thread.start()
@@ -10644,6 +10654,11 @@ class RelayServer:
             window_controller=window_controller,
         )
         self.vlc_session = session
+        vlc_maxbuf_ms = (
+            VLC_DISK_ADAPTIVE_MAXBUFFER_MS
+            if (self._vlc_uses_hls() and (self.hls_buffer is not None or self.local_hdr is not None))
+            else None
+        )
         session.start_playback(
             stream_url=self.vlc_stream_url(start_position_secs=start_pos),
             title=self.src.title or "Jellyfin Relay",
@@ -10658,6 +10673,7 @@ class RelayServer:
             subtitle_lang=(sub.language if sub else None),
             font_attachments=font_atts,
             asset_cache_key=_font_cache_key(self.src.base_url, self.src.media_source_id),
+            adaptive_maxbuffer_ms=vlc_maxbuf_ms,
         )
 
     def seek_vlc_relative(self, delta_secs: float) -> None:

@@ -954,8 +954,8 @@ def main():
 
         r = subprocess.run([str(launcher_i), "--version"], env=env_for(home_inst),
                            capture_output=True, text=True, timeout=10)
-        check("4b) Installed launcher --version prints 'jellyfin-relay 2.17.4'",
-              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.17.4",
+        check("4b) Installed launcher --version prints 'jellyfin-relay 2.17.5'",
+              r.returncode == 0 and r.stdout.strip() == "jellyfin-relay 2.17.5",
               f"rc={r.returncode}, out={r.stdout!r}")
 
         subprocess.run([str(launcher_i), "--set-api-key", "KEEPME7777"], env=env_for(home_inst),
@@ -6682,6 +6682,85 @@ def main():
             meta_ok and ts_ok and hevc_ok and dir_ok and unk_ok and cap_ok and tui_row_ok,
             f"meta={meta_ok}, ts={ts_ok}({t_ts!r}), hevc={hevc_ok}({t_hu!r}/{t_hc!r}), "
             f"dir={dir_ok}({t_dir!r}), unk={unk_ok}, cap={cap_ok}({t_cap!r}), tui={tui_row_ok}",
+        )
+
+        # 20h) Disk Buffer VLC --adaptive-maxbuffer 8000 (applied only to buffered HLS VOD)
+        home_20h = make_home()
+        args_20h_log = home_20h / "args.jsonl"
+        fake_vlc_20h = home_20h / "fake_vlc_20h.py"
+        fake_vlc_20h.write_text(
+            f"#!{sys.executable}\nimport json, pathlib, sys, time\n"
+            f"pathlib.Path({str(args_20h_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+            "time.sleep(0.15)\n",
+            encoding="utf-8",
+        )
+        fake_vlc_20h.chmod(0o755)
+        h20_iid = "eeee2020ffff3030aaaa4040bbbb5050"
+        inf_20h = jf_mod.ItemInfo(
+            "MaxBuf Test", h20_iid, [], [], None, None,
+            jf_mod.VideoInfo(0, "hevc", 1920, 1080), 60.0,
+        )
+
+        def _capture_vlc_argv(settings_obj, title_tag):
+            if args_20h_log.exists():
+                args_20h_log.unlink()
+            logs_h: list[str] = []
+            sr_h = jf_mod.RelayServer(
+                "vlc",
+                jf_mod.JellyfinSource("http://127.0.0.1:1", h20_iid, settings_obj, "K",
+                                      info=inf_20h, mode="vlc"),
+                lambda m: logs_h.append(m),
+                vlc_binary=str(fake_vlc_20h),
+            )
+            try:
+                sr_h.start_vlc(http_port=_fp_20(), window_controller=lambda _v: True)
+                dl_h = time.monotonic() + 3.0
+                while not args_20h_log.exists() and time.monotonic() < dl_h:
+                    time.sleep(0.02)
+                argv_h = json.loads(args_20h_log.read_text(encoding="utf-8"))
+                return argv_h, logs_h
+            finally:
+                sr_h.stop_vlc()
+                sr_h.httpd.server_close()
+                sr_h._remove_session_dir()
+
+        argv_disk_hls, logs_disk_hls = _capture_vlc_argv(
+            jf_mod.StreamSettings(video_codec="hevc", audio_codec="direct", port=_fp_20(),
+                                  buffer_mode="disk", subtitle_index=None),
+            "disk-hls",
+        )
+        argv_live_hls, logs_live_hls = _capture_vlc_argv(
+            jf_mod.StreamSettings(video_codec="hevc", audio_codec="direct", port=_fp_20(),
+                                  buffer_mode="live", subtitle_index=None),
+            "live-hls",
+        )
+        argv_disk_mkv, logs_disk_mkv = _capture_vlc_argv(
+            jf_mod.StreamSettings(video_codec="direct", audio_codec="direct", port=_fp_20(),
+                                  buffer_mode="disk", subtitle_index=None),
+            "disk-mkv",
+        )
+
+        ok_20h_const = (jf_mod.VLC_DISK_ADAPTIVE_MAXBUFFER_MS == 8000)
+        idx_mb = argv_disk_hls.index("--adaptive-maxbuffer") if "--adaptive-maxbuffer" in argv_disk_hls else -1
+        ok_20h_disk_hls = (
+            idx_mb >= 0
+            and idx_mb + 1 < len(argv_disk_hls)
+            and argv_disk_hls[idx_mb + 1] == "8000"
+            and any("maxbuf=8000ms" in ln for ln in logs_disk_hls)
+        )
+        ok_20h_live_hls = (
+            "--adaptive-maxbuffer" not in argv_live_hls
+            and all("maxbuf=" not in ln for ln in logs_live_hls)
+        )
+        ok_20h_disk_mkv = (
+            "--adaptive-maxbuffer" not in argv_disk_mkv
+            and all("maxbuf=" not in ln for ln in logs_disk_mkv)
+        )
+        check(
+            "20h) Direct VLC passes --adaptive-maxbuffer 8000 only for Disk Buffer HLS VOD (omitted for Live Proxy & Direct MKV)",
+            ok_20h_const and ok_20h_disk_hls and ok_20h_live_hls and ok_20h_disk_mkv,
+            f"const={ok_20h_const}, disk_hls={ok_20h_disk_hls}({argv_disk_hls}), "
+            f"live_hls={ok_20h_live_hls}({argv_live_hls}), disk_mkv={ok_20h_disk_mkv}({argv_disk_mkv})",
         )
 
     finally:
